@@ -1,12 +1,15 @@
 import React, { useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertOctagon,
+  AlertTriangle,
   Bell,
   BookOpen,
   Building2,
   Calendar,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   CreditCard,
   Download,
@@ -17,6 +20,7 @@ import {
   PhoneCall,
   Plus,
   Send,
+  Star,
   Trash2,
   Upload,
   Users,
@@ -93,8 +97,9 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
 
   // --- Payments form state ---
   const [payType, setPayType] = useState<
-    'monthly' | 'founding' | 'tent' | 'chair' | 'special'
+    'monthly' | 'penalty_settlement' | 'founding' | 'tent' | 'chair' | 'special'
   >('monthly');
+  const [includePenaltyInMonthly, setIncludePenaltyInMonthly] = useState(true);
   const [selectedMonths, setSelectedMonths] = useState<string[]>(() => {
     const unpaid = fin.breakdown.monthlyAll.items
       .filter((it) => it.remaining > 0)
@@ -183,10 +188,16 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     (it) => it.remaining > 0
   );
   const unpaidMonthsAll = unpaidMonthItems.map((it) => it.monthKey);
-  const penaltyMonthsCount = selectedMonths.filter((m) =>
-    fin.overdueMonths.includes(m)
-  ).length;
-  const computedPenalty = penaltyMonthsCount * state.billingConfig.latePenaltyFee;
+  const selectedPenaltyItems = fin.penaltyBreakdownItems.filter((it) =>
+    selectedMonths.includes(it.monthKey)
+  );
+  const selectedMonthsPenalty = selectedPenaltyItems.reduce(
+    (sum, it) => sum + it.penalty,
+    0
+  );
+  const effectiveMonthlyPenalty = includePenaltyInMonthly
+    ? selectedMonthsPenalty
+    : 0;
   const selectedSpecial = state.specialContributions.find(
     (s) => s.id === selectedSpecialId
   );
@@ -196,7 +207,9 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
   }, 0);
   const defaultSuggestedAmount =
     payType === 'monthly'
-      ? selectedMonthsBaseRemaining + computedPenalty
+      ? selectedMonthsBaseRemaining + effectiveMonthlyPenalty
+      : payType === 'penalty_settlement'
+      ? fin.autoPenaltyDue
       : payType === 'founding'
       ? fin.breakdown.founding.remaining
       : payType === 'tent'
@@ -278,13 +291,20 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       memberNameAm: currentUser.fullNameAm,
       memberNameEn: currentUser.fullNameEn,
       paymentType: payType,
-      targetMonths: payType === 'monthly' ? selectedMonths : undefined,
+      targetMonths:
+        payType === 'monthly'
+          ? selectedMonths
+          : payType === 'penalty_settlement'
+          ? fin.penalizedMonths
+          : undefined,
       specialContributionId:
         payType === 'special' ? selectedSpecial?.id : undefined,
       amount: computedPayAmount,
       penaltyIncluded:
         payType === 'monthly'
-          ? Math.min(computedPayAmount, computedPenalty)
+          ? Math.min(computedPayAmount, effectiveMonthlyPenalty)
+          : payType === 'penalty_settlement'
+          ? computedPayAmount
           : 0,
       channel,
       referenceNumber: generatedReceiptCode,
@@ -612,32 +632,109 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
 
           {/* 4 Personal KPIs */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 no-print">
-            <div className="bg-white border border-slate-200 border-t-4 border-t-[#064E3B] rounded-xl p-5 shadow-xs">
-              <p className="text-xs text-slate-500 font-medium">
-                {getText(lang, 'የአባልነት ሁኔታ', 'Membership Status')}
-              </p>
-              <div className="mt-2 flex items-center gap-2">
-                {fin.standingStatus === 'overdue' ? (
-                  <AlertCircle className="w-5 h-5 text-red-600 shrink-0" />
-                ) : (
-                  <CheckCircle2 className="w-5 h-5 text-[#047857] shrink-0" />
-                )}
-                <span
-                  className={`text-lg font-bold ${
-                    fin.standingStatus === 'overdue'
-                      ? 'text-red-700'
-                      : 'text-[#064E3B]'
-                  }`}
+            {(() => {
+              const tierMeta =
+                fin.standingTier === 'superstar'
+                  ? {
+                      borderTop: 'border-t-[#064E3B]',
+                      badgeCls:
+                        'bg-[#064E3B] text-[#F59E0B] border border-[#D97706]',
+                      icon: (
+                        <Star className="w-4 h-4 fill-[#F59E0B] text-[#F59E0B] shrink-0" />
+                      ),
+                      label: getText(lang, 'ሱፐር ስታር', 'Superstar'),
+                      note: getText(
+                        lang,
+                        'ሱፐር ስታር — ወር ጠብቆ በትክክል የሚከፍል',
+                        'Superstar — Pays on time every month (0 delayed)'
+                      ),
+                      noteColor: 'text-[#047857]',
+                    }
+                  : fin.standingTier === 'minor_delay'
+                  ? {
+                      borderTop: 'border-t-[#D97706]',
+                      badgeCls:
+                        'bg-amber-100 text-amber-900 border border-amber-300',
+                      icon: <Clock className="w-4 h-4 text-[#D97706] shrink-0" />,
+                      label: getText(lang, 'አነስተኛ መዘግየት', '1–2 Months Delay'),
+                      note: getText(
+                        lang,
+                        `አነስተኛ መዘግየት — እስከ 2 ወር የዘገየ (${fin.delayedMonthsCount} ወር)`,
+                        `Minor Delay — ${fin.delayedMonthsCount} month(s) delayed`
+                      ),
+                      noteColor: 'text-amber-800',
+                    }
+                  : fin.standingTier === 'overdue_warning'
+                  ? {
+                      borderTop: 'border-t-orange-500',
+                      badgeCls:
+                        'bg-orange-100 text-orange-900 border border-orange-300',
+                      icon: (
+                        <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0" />
+                      ),
+                      label: getText(lang, 'የክፍያ ማስጠንቀቂያ', '3–5 Months Unpaid'),
+                      note: getText(
+                        lang,
+                        `የክፍያ ማስጠንቀቂያ — ከ3 እስከ 5 ወር ያልከፈለ (${fin.delayedMonthsCount} ወር)`,
+                        `Overdue Warning — ${fin.delayedMonthsCount} months unpaid`
+                      ),
+                      noteColor: 'text-orange-800',
+                    }
+                  : fin.standingTier === 'long_overdue'
+                  ? {
+                      borderTop: 'border-t-red-600',
+                      badgeCls: 'bg-red-100 text-red-800 border border-red-300',
+                      icon: <AlertOctagon className="w-4 h-4 text-red-600 shrink-0" />,
+                      label: getText(
+                        lang,
+                        'ከፍተኛ ውዝፍ / ብዙ ወር የቆየ',
+                        '5+ Months Unpaid'
+                      ),
+                      note: getText(
+                        lang,
+                        `ከፍተኛ ውዝፍ — ብዙ ወር ያልከፈለ (${fin.delayedMonthsCount} ወር)`,
+                        `Long Overdue — ${fin.delayedMonthsCount} months unpaid`
+                      ),
+                      noteColor: 'text-red-700',
+                    }
+                  : {
+                      borderTop: 'border-t-slate-400',
+                      badgeCls:
+                        'bg-slate-100 text-slate-700 border border-slate-300',
+                      icon: <AlertCircle className="w-4 h-4 text-slate-500 shrink-0" />,
+                      label: getText(lang, 'ማረጋገጫ የሚጠብቅ', 'Pending Approval'),
+                      note: getText(
+                        lang,
+                        'የኮሚቴ ማረጋገጫ በመጠባበቅ ላይ',
+                        'Awaiting Chairman approval'
+                      ),
+                      noteColor: 'text-slate-600',
+                    };
+
+              return (
+                <div
+                  className={`bg-white border border-slate-200 border-t-4 ${tierMeta.borderTop} rounded-xl p-5 shadow-xs`}
                 >
-                  {fin.standingStatus === 'overdue'
-                    ? COPY[lang].overdue
-                    : COPY[lang].active}
-                </span>
-              </div>
-              <p className="text-xs text-slate-500 mt-1.5 font-mono">
-                {currentUser.memberCode} · {ROLE_LABELS[currentUser.role][lang]}
-              </p>
-            </div>
+                  <p className="text-xs text-slate-500 font-medium">
+                    {getText(lang, 'የአባልነት ሁኔታ / ደረጃ', 'Membership Status')}
+                  </p>
+                  <div className="mt-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-extrabold ${tierMeta.badgeCls}`}
+                    >
+                      {tierMeta.icon}
+                      <span>{tierMeta.label}</span>
+                    </span>
+                  </div>
+                  <p className={`text-[11px] font-semibold mt-2 leading-snug ${tierMeta.noteColor}`}>
+                    {tierMeta.note}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-1 font-mono">
+                    {currentUser.memberCode} · {ROLE_LABELS[currentUser.role][lang]}
+                  </p>
+                </div>
+              );
+            })()}
 
             <div className="bg-white border border-slate-200 border-t-4 border-t-[#047857] rounded-xl p-5 shadow-xs">
               <p className="text-xs text-slate-500 font-medium">
@@ -1048,14 +1145,26 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                     {formatETB(computedPayAmount, lang)}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
                   {(
                     [
                       {
                         id: 'monthly',
-                        am: 'ወርሃዊ መዋጮ',
-                        en: 'Monthly Dues',
-                        rem: fin.breakdown.monthlyAll.remaining,
+                        am:
+                          fin.autoPenaltyDue > 0
+                            ? 'ወርሃዊ (+ ቅጣት)'
+                            : 'ወርሃዊ መዋጮ',
+                        en:
+                          fin.autoPenaltyDue > 0
+                            ? 'Monthly (+ Penalty)'
+                            : 'Monthly Dues',
+                        rem: fin.breakdown.monthlyAll.remaining + fin.autoPenaltyDue,
+                      },
+                      {
+                        id: 'penalty_settlement',
+                        am: 'ቅጣት ብቻ',
+                        en: 'Penalty Only',
+                        rem: fin.autoPenaltyDue,
                       },
                       {
                         id: 'founding',
@@ -1111,45 +1220,230 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                 </div>
 
                 {payType === 'monthly' && (
-                  <div className="pt-1">
+                  <div className="pt-1 space-y-3">
                     {unpaidMonthItems.length === 0 ? (
                       <p className="text-xs text-[#047857] font-semibold">
                         {getText(lang, 'ሁሉም ወርሃዊ ክፍያዎች ተከፍለዋል!', 'All active monthly dues are settled!')}
                       </p>
                     ) : (
-                      <div className="flex flex-wrap gap-2">
-                        {unpaidMonthItems.map((item) => {
-                          const m = item.monthKey;
-                          const checked = selectedMonths.includes(m);
-                          const isOverdue = fin.overdueMonths.includes(m);
-                          return (
-                            <button
-                              key={m}
-                              type="button"
-                              onClick={() => {
-                                setCustomAmount('');
-                                setSelectedMonths((prev) =>
-                                  prev.includes(m)
-                                    ? prev.filter((x) => x !== m)
-                                    : [...prev, m]
-                                );
-                              }}
-                              className={`px-3 py-2 text-xs rounded-lg border cursor-pointer font-semibold ${
-                                checked
-                                  ? 'bg-[#064E3B] border-[#064E3B] text-white'
-                                  : item.status === 'partial'
-                                  ? 'bg-[#F59E0B]/10 border-[#D97706]/40 text-[#92400E]'
-                                  : isOverdue
-                                  ? 'bg-red-50 border-red-200 text-red-800'
-                                  : 'bg-white border-slate-200 text-slate-700'
-                              }`}
-                            >
-                              {formatMonthLabel(m, lang)} ({item.remaining} ETB
-                              {isOverdue ? ` +${state.billingConfig.latePenaltyFee}` : ''})
-                            </button>
-                          );
-                        })}
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-slate-600">
+                            {getText(
+                              lang,
+                              'የሚከፈሉ ወራትን ይምረጡ (ብዙ ወር በአንድ ላይ መምረጥ ይችላሉ)፡',
+                              'Select monthly cycles to pay:'
+                            )}
+                          </span>
+                          {unpaidMonthItems.length > 1 && (
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCustomAmount('');
+                                  setSelectedMonths(unpaidMonthsAll);
+                                }}
+                                className="px-2.5 py-1 text-[11px] font-bold bg-[#064E3B]/10 hover:bg-[#064E3B]/20 text-[#064E3B] rounded cursor-pointer"
+                              >
+                                {getText(lang, 'ሁሉንም ያልተከፈሉ ምረጥ', 'Select All Unpaid')}
+                              </button>
+                              {selectedMonths.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCustomAmount('');
+                                    setSelectedMonths([]);
+                                  }}
+                                  className="px-2.5 py-1 text-[11px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-600 rounded cursor-pointer"
+                                >
+                                  {getText(lang, 'አጽዳ', 'Clear')}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {unpaidMonthItems.map((item) => {
+                            const m = item.monthKey;
+                            const checked = selectedMonths.includes(m);
+                            const penItem = fin.penaltyBreakdownItems.find(
+                              (p) => p.monthKey === m
+                            );
+                            const isOverdue = Boolean(penItem);
+                            return (
+                              <button
+                                key={m}
+                                type="button"
+                                onClick={() => {
+                                  setCustomAmount('');
+                                  setSelectedMonths((prev) =>
+                                    prev.includes(m)
+                                      ? prev.filter((x) => x !== m)
+                                      : [...prev, m]
+                                  );
+                                }}
+                                className={`px-3 py-2 text-xs rounded-lg border cursor-pointer font-semibold ${
+                                  checked
+                                    ? 'bg-[#064E3B] border-[#064E3B] text-white'
+                                    : item.status === 'partial'
+                                    ? 'bg-[#F59E0B]/10 border-[#D97706]/40 text-[#92400E]'
+                                    : isOverdue
+                                    ? 'bg-red-50 border-red-200 text-red-800'
+                                    : 'bg-white border-slate-200 text-slate-700'
+                                }`}
+                              >
+                                {formatMonthLabel(m, lang)} ({item.remaining} ETB
+                                {penItem ? ` +${penItem.penalty}` : ''})
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
+
+                    {/* Combined Monthly Dues + Late Penalty Mode Toggle */}
+                    {selectedMonthsPenalty > 0 && (
+                      <div className="p-3 bg-amber-50/70 border border-[#D97706]/40 rounded-lg space-y-2">
+                        <p className="text-[11px] font-bold text-[#064E3B]">
+                          {getText(
+                            lang,
+                            'የክፍያ አማራጭ (ወርሃዊ እና ቅጣት በአንድ ደረሰኝ ወይም ለየብቻ)፡',
+                            'Payment Option (Combined Monthly + Penalty or Dues Only):'
+                          )}
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIncludePenaltyInMonthly(true);
+                              setCustomAmount('');
+                            }}
+                            className={`px-3 py-1.5 text-xs font-bold rounded-lg border cursor-pointer ${
+                              includePenaltyInMonthly
+                                ? 'bg-[#064E3B] border-[#064E3B] text-white'
+                                : 'bg-white border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {getText(
+                              lang,
+                              `ወርሃዊ + ቅጣት በአንድ ላይ (${(selectedMonthsBaseRemaining + selectedMonthsPenalty).toLocaleString()} ብር)`,
+                              `Combined: Monthly + Penalty (${(selectedMonthsBaseRemaining + selectedMonthsPenalty).toLocaleString()} ETB)`
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIncludePenaltyInMonthly(false);
+                              setCustomAmount('');
+                            }}
+                            className={`px-3 py-1.5 text-xs font-bold rounded-lg border cursor-pointer ${
+                              !includePenaltyInMonthly
+                                ? 'bg-[#064E3B] border-[#064E3B] text-white'
+                                : 'bg-white border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {getText(
+                              lang,
+                              `ወርሃዊ ብቻ (${selectedMonthsBaseRemaining.toLocaleString()} ብር)`,
+                              `Monthly Dues Only (${selectedMonthsBaseRemaining.toLocaleString()} ETB)`
+                            )}
+                          </button>
+                        </div>
                       </div>
+                    )}
+
+                    {/* Itemized Breakdown Card before Uploading One Receipt */}
+                    {selectedMonths.length > 0 && (
+                      <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between text-slate-700">
+                          <span>
+                            {getText(
+                              lang,
+                              `የተመረጡ ወራት መዋጮ (${selectedMonths.length} ወር)፡`,
+                              `Selected Monthly Dues (${selectedMonths.length} mo):`
+                            )}
+                          </span>
+                          <span className="font-mono font-bold">
+                            {formatETB(selectedMonthsBaseRemaining, lang)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-slate-700">
+                          <span>
+                            {getText(
+                              lang,
+                              'የዘገየ ክፍያ ቅጣት (EC 2019+)፡',
+                              'Late Penalty Included (EC 2019+):'
+                            )}
+                          </span>
+                          <span
+                            className={`font-mono font-bold ${
+                              effectiveMonthlyPenalty > 0
+                                ? 'text-red-700'
+                                : 'text-[#047857]'
+                            }`}
+                          >
+                            {formatETB(effectiveMonthlyPenalty, lang)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between pt-1.5 border-t border-slate-200 font-bold text-[#064E3B]">
+                          <span>
+                            {getText(
+                              lang,
+                              'ጠቅላላ በአንድ ደረሰኝ የሚከፈል ድምር፡',
+                              'Combined Total (Single Receipt):'
+                            )}
+                          </span>
+                          <span className="font-mono text-sm text-[#D97706]">
+                            {formatETB(
+                              selectedMonthsBaseRemaining + effectiveMonthlyPenalty,
+                              lang
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {payType === 'penalty_settlement' && (
+                  <div className="p-3.5 bg-red-50/60 border border-red-200 rounded-xl space-y-2 text-xs">
+                    {fin.penaltyBreakdownItems.length === 0 ? (
+                      <p className="text-[#047857] font-semibold">
+                        {getText(
+                          lang,
+                          'ምንም የሚከፈል የዘገየ ቅጣት የለብዎትም (0 ብር)።',
+                          'You currently have 0 ETB late penalty due!'
+                        )}
+                      </p>
+                    ) : (
+                      <>
+                        <p className="font-bold text-red-900">
+                          {getText(
+                            lang,
+                            'የዘገየ ክፍያ ቅጣት ዝርዝር (ከመስከረም 2019 ዓ.ም ጀምሮ)፡',
+                            'Itemized Late Penalties (Meskerem 2019 E.C. onwards):'
+                          )}
+                        </p>
+                        <div className="divide-y divide-red-100">
+                          {fin.penaltyBreakdownItems.map((it) => (
+                            <div
+                              key={it.monthKey}
+                              className="py-1 flex items-center justify-between"
+                            >
+                              <span>{formatMonthLabel(it.monthKey, lang)}</span>
+                              <span className="font-mono font-bold text-red-700">
+                                {formatETB(it.penalty, lang)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="flex items-center justify-between pt-1.5 border-t border-red-200 font-bold text-red-900">
+                          <span>{getText(lang, 'ጠቅላላ ቅጣት፡', 'Total Penalty Due:')}</span>
+                          <span className="font-mono text-sm">
+                            {formatETB(fin.autoPenaltyDue, lang)}
+                          </span>
+                        </div>
+                      </>
                     )}
                   </div>
                 )}

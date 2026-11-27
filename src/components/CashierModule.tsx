@@ -419,6 +419,10 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                     {formatETB(pendingReceipts[0].amount, lang)} ·{' '}
                     <span className="font-sans font-bold text-[#D97706]">
                       {receiptTypeLabel(pendingReceipts[0].paymentType, lang)}
+                      {pendingReceipts[0].paymentType === 'monthly' &&
+                      pendingReceipts[0].penaltyIncluded > 0
+                        ? ` (+${formatETB(pendingReceipts[0].penaltyIncluded, lang)} ${getText(lang, 'ቅጣት', 'penalty')})`
+                        : ''}
                     </span>{' '}
                     · {pendingReceipts[0].channel} · Ref:{' '}
                     {pendingReceipts[0].referenceNumber}
@@ -476,6 +480,9 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                         <p className="text-xs text-slate-600 font-mono">
                           <span className="font-sans font-bold text-[#D97706]">
                             {receiptTypeLabel(r.paymentType, lang)}
+                            {r.paymentType === 'monthly' && r.penaltyIncluded > 0
+                              ? ` (+${formatETB(r.penaltyIncluded, lang)} ${getText(lang, 'ቅጣት', 'penalty')})`
+                              : ''}
                           </span>{' '}
                           · {r.channel} · Ref: {r.referenceNumber} · {r.paymentDate} ·{' '}
                           {COPY[lang][r.status]}

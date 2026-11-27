@@ -278,11 +278,20 @@ export interface PenaltyItemDetail {
   penalty: number;
 }
 
+export type StandingTier =
+  | 'superstar'
+  | 'minor_delay'
+  | 'overdue_warning'
+  | 'long_overdue'
+  | 'pending_approval';
+
 export interface MemberFinancialSummary {
   memberId: string;
   paidMonths: string[];
   overdueMonths: string[]; // Unpaid months in 2019+ where Day 1+ of next Ethiopian month has arrived
   penalizedMonths: string[]; // Alias of overdueMonths for clarity
+  delayedMonths: string[]; // All past Ethiopian billing months (< ethToday.monthKey) with remaining > 0
+  delayedMonthsCount: number;
   graceUnpaidMonths: string[]; // Unpaid months through Nehase 2018 E.C. (0 ETB penalty)
   currentMonthUnpaid: boolean; // Current Ethiopian month unpaid (not yet penalized until next month Day 1)
   monthlyFeeDue: number;
@@ -304,6 +313,7 @@ export interface MemberFinancialSummary {
   totalCredit: number;
   breakdown: MemberContributionBreakdown;
   standingStatus: 'good' | 'overdue' | 'pending_approval';
+  standingTier: StandingTier;
 }
 
 export function computeMemberFinancials(
@@ -324,6 +334,8 @@ export function computeMemberFinancials(
       paidMonths: [],
       overdueMonths: [],
       penalizedMonths: [],
+      delayedMonths: [],
+      delayedMonthsCount: 0,
       graceUnpaidMonths: [],
       currentMonthUnpaid: false,
       monthlyFeeDue: 0,
@@ -339,6 +351,7 @@ export function computeMemberFinancials(
       totalCredit: 0,
       breakdown,
       standingStatus: 'pending_approval',
+      standingTier: 'pending_approval',
     };
   }
 
@@ -350,13 +363,75 @@ export function computeMemberFinancials(
     (it) => it.remaining > 0
   );
 
-  const penalizedItems = penaltyEnabled
+  // Past Ethiopian billing months (< current Ethiopian month) that remain unpaid or partial
+  const delayedMonths = unpaidItems
+    .filter((it) => compareEcMonthKeys(it.monthKey, ethToday.monthKey) < 0)
+    .map((it) => it.monthKey);
+  const delayedMonthsCount = delayedMonths.length;
+
+  const standingTier: StandingTier =
+    delayedMonthsCount === 0
+      ? 'superstar'
+      : delayedMonthsCount <= 2
+      ? 'minor_delay'
+      : delayedMonthsCount <= 5
+      ? 'overdue_warning'
+      : 'long_overdue';
+
+  const rawPenalizedItems = penaltyEnabled
     ? unpaidItems.filter((it) =>
         isEcMonthPenalizable(it.monthKey, ethToday, penaltyStartMonthKey)
       )
     : [];
 
-  const penalizedMonths = penalizedItems.map((it) => it.monthKey);
+  // Deduct verified individual penalty_settlement receipts per month
+  const verifiedPenaltyReceipts = (state.paymentReceipts || []).filter(
+    (r) =>
+      r.memberId === member.id &&
+      r.status === 'verified' &&
+      r.paymentType === 'penalty_settlement'
+  );
+  const settledPenaltyByMonth: Record<string, number> = {};
+  let unallocatedPenaltyCredit = 0;
+
+  for (const r of verifiedPenaltyReceipts) {
+    let remAmt = Math.max(0, Number(r.amount) || 0);
+    if (r.targetMonths && r.targetMonths.length > 0) {
+      for (const mk of r.targetMonths) {
+        if (remAmt <= 0) break;
+        const already = settledPenaltyByMonth[mk] || 0;
+        const room = Math.max(0, penaltyPerMonth - already);
+        const take = Math.min(room, remAmt);
+        settledPenaltyByMonth[mk] = already + take;
+        remAmt -= take;
+      }
+      if (remAmt > 0) unallocatedPenaltyCredit += remAmt;
+    } else {
+      unallocatedPenaltyCredit += remAmt;
+    }
+  }
+
+  const penaltyBreakdownItems: PenaltyItemDetail[] = [];
+  for (const it of rawPenalizedItems) {
+    let settled = settledPenaltyByMonth[it.monthKey] || 0;
+    if (settled < penaltyPerMonth && unallocatedPenaltyCredit > 0) {
+      const extra = Math.min(penaltyPerMonth - settled, unallocatedPenaltyCredit);
+      settled += extra;
+      unallocatedPenaltyCredit -= extra;
+    }
+    const netPenalty = Math.max(0, Math.round((penaltyPerMonth - settled) * 100) / 100);
+    if (netPenalty > 0) {
+      penaltyBreakdownItems.push({
+        monthKey: it.monthKey,
+        rate: it.rate,
+        paid: it.paid,
+        remaining: it.remaining,
+        penalty: netPenalty,
+      });
+    }
+  }
+
+  const penalizedMonths = penaltyBreakdownItems.map((it) => it.monthKey);
   const graceUnpaidMonths = unpaidItems
     .filter((it) => compareEcMonthKeys(it.monthKey, penaltyStartMonthKey) < 0)
     .map((it) => it.monthKey);
@@ -365,16 +440,11 @@ export function computeMemberFinancials(
     (it) => it.monthKey === ethToday.monthKey
   );
 
-  const penaltyBreakdownItems: PenaltyItemDetail[] = penalizedItems.map((it) => ({
-    monthKey: it.monthKey,
-    rate: it.rate,
-    paid: it.paid,
-    remaining: it.remaining,
-    penalty: penaltyPerMonth,
-  }));
-
   const monthlyFeeDue = breakdown.monthlyAll.remaining;
-  const autoPenaltyDue = penalizedMonths.length * penaltyPerMonth;
+  const autoPenaltyDue = penaltyBreakdownItems.reduce(
+    (sum, it) => sum + it.penalty,
+    0
+  );
 
   const unpaidSpecialContributions = state.specialContributions
     .filter((sc) => !sc.paidMemberIds.includes(member.id))
@@ -404,6 +474,8 @@ export function computeMemberFinancials(
     paidMonths,
     overdueMonths: penalizedMonths,
     penalizedMonths,
+    delayedMonths,
+    delayedMonthsCount,
     graceUnpaidMonths,
     currentMonthUnpaid,
     monthlyFeeDue,
@@ -419,9 +491,10 @@ export function computeMemberFinancials(
     totalCredit: breakdown.totalCredit,
     breakdown,
     standingStatus:
-      penalizedMonths.length > 0 || breakdown.totalRemaining > 0 || legacyAdj > 0
+      delayedMonthsCount > 0 || breakdown.totalRemaining > 0 || legacyAdj > 0
         ? 'overdue'
         : 'good',
+    standingTier,
   };
 }
 
