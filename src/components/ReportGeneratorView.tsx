@@ -172,43 +172,66 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
       }
 
       case 'monthly_dues_arrears': {
+        let totalPaidSum = 0;
         let totalDueSum = 0;
+        let totalCreditSum = 0;
         let totalPenaltySum = 0;
         const rows = state.members
           .filter((m) => matchesLoc(m.residenceZone))
           .map((m) => ({ m, fin: computeMemberFinancials(m, state) }))
-          .filter((x) => statusFilter === 'all' || x.fin.standingStatus === statusFilter)
+          .filter((x) => {
+            if (statusFilter === 'all') return true;
+            if (
+              statusFilter === 'paid_full' ||
+              statusFilter === 'partial' ||
+              statusFilter === 'unpaid'
+            ) {
+              return x.fin.breakdown.overallStatus === statusFilter;
+            }
+            return x.fin.standingStatus === statusFilter;
+          })
           .map(({ m, fin }) => {
+            const b = fin.breakdown;
+            totalPaidSum += b.totalPaid;
             totalDueSum += fin.totalDue;
+            totalCreditSum += fin.totalCredit;
             totalPenaltySum += fin.autoPenaltyDue;
             return [
               m.memberCode,
               getText(lang, m.fullNameAm, m.fullNameEn),
-              fin.paidMonths.length,
-              fin.overdueMonths.length,
-              fin.autoPenaltyDue,
-              fin.specialDue,
+              `${b.founding.paid}/${b.founding.target}`,
+              `${b.monthly2017.paid}/${b.monthly2017.target}`,
+              `${b.monthly2018Plus.paid}/${b.monthly2018Plus.target}`,
+              `${b.tent.paid}/${b.tent.target}`,
+              `${b.chair.paid}/${b.chair.target}`,
+              b.totalPaid,
               fin.totalDue,
-              fin.standingStatus === 'overdue'
-                ? COPY[lang].overdue
-                : fin.standingStatus === 'pending_approval'
-                ? COPY[lang].pending
-                : COPY[lang].active,
+              fin.totalCredit,
+              fin.autoPenaltyDue,
+              b.overallStatus === 'paid_full'
+                ? COPY[lang].paidFull
+                : b.overallStatus === 'partial'
+                ? COPY[lang].partial
+                : COPY[lang].unpaid,
             ];
           });
         return {
           headers: [
             getText(lang, 'መለያ', 'Member ID'),
-            getText(lang, 'ሙሉ ስም', 'Member Name'),
-            getText(lang, 'የተከፈሉ ወራት', 'Paid Mos'),
-            getText(lang, 'ያለፉባቸው ወራት', 'Overdue Mos'),
-            getText(lang, 'ቅጣት (ETB)', 'Auto Penalty'),
-            getText(lang, 'ልዩ መዋጮ (ETB)', 'Special Due'),
-            getText(lang, 'ጠቅላላ ቀሪ (ETB)', 'Total Due'),
+            getText(lang, 'ሙሉ ስም', 'Full Name'),
+            getText(lang, 'መመስረቻ (1,000)', 'Founding (Paid/1000)'),
+            getText(lang, '2017 ወርሃዊ (900)', '2017 Mo (Paid/900)'),
+            getText(lang, '2018+ ወርሃዊ', '2018+ Mo (Paid)'),
+            getText(lang, 'ድንኳን (3,000)', 'Tent (Paid/3000)'),
+            getText(lang, 'ወንበር (1,300)', 'Chair (Paid/1300)'),
+            getText(lang, 'ጠቅላላ የተከፈለ', 'Total Paid'),
+            getText(lang, 'ቀሪ ዕዳ', 'Remaining Due'),
+            getText(lang, 'ትርፍ ክፍያ', 'Overpayment Credit'),
+            getText(lang, 'ቅጣት', 'Penalties'),
             getText(lang, 'ሁኔታ', 'Standing'),
           ],
           rows,
-          summary: `${getText(lang, 'ጠቅላላ ቅጣት፡ ', 'Total Penalties: ')}${formatETB(totalPenaltySum, lang)} · ${getText(lang, 'ጠቅላላ ቀሪ ተሰብሳቢ፡ ', 'Total Receivables: ')}${formatETB(totalDueSum, lang)}`,
+          summary: `${getText(lang, 'ጠቅላላ የተከፈለ፡ ', 'Total Paid: ')}${formatETB(totalPaidSum, lang)} · ${getText(lang, 'ቀሪ ተሰብሳቢ፡ ', 'Remaining Due: ')}${formatETB(totalDueSum, lang)} · ${getText(lang, 'ትርፍ ክፍያ፡ ', 'Credit: ')}${formatETB(totalCreditSum, lang)} · ${getText(lang, 'ቅጣት፡ ', 'Penalties: ')}${formatETB(totalPenaltySum, lang)}`,
         };
       }
 
@@ -458,6 +481,9 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
       case 'monthly_dues_arrears':
         return [
           { value: 'all', label: getText(lang, 'ሁሉም ሁኔታዎች', 'All Standings') },
+          { value: 'paid_full', label: COPY[lang].paidFull },
+          { value: 'partial', label: COPY[lang].partial },
+          { value: 'unpaid', label: COPY[lang].unpaid },
           { value: 'good', label: COPY[lang].active },
           { value: 'overdue', label: COPY[lang].overdue },
           { value: 'pending_approval', label: COPY[lang].pending },

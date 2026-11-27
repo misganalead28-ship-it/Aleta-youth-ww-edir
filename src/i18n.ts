@@ -65,6 +65,9 @@ export const COPY = {
     verified: 'የተረጋገጠ',
     rejected: 'ውድቅ የተደረገ',
     paid: 'የተከፈለ',
+    paidFull: 'በሙሉ የተከፈለ',
+    partial: 'በከፊል የተከፈለ',
+    unpaid: 'ያልተከፈለ',
     exempt: 'ከስብሰባ ነፃ (ከአለታ ወንዶ ውጪ)',
     aletaWondo: 'አለታ ወንዶ',
     outsideAletaWondo: 'ከአለታ ወንዶ ውጪ',
@@ -128,6 +131,9 @@ export const COPY = {
     verified: 'Verified',
     rejected: 'Rejected',
     paid: 'Paid',
+    paidFull: 'Paid in Full',
+    partial: 'Partially Paid',
+    unpaid: 'Unpaid',
     exempt: 'Exempt (Outside Aleta Wondo)',
     aletaWondo: 'Aleta Wondo',
     outsideAletaWondo: 'Outside Aleta Wondo',
@@ -161,7 +167,33 @@ export function formatETB(amount: number, lang: Language): string {
   return lang === 'am' ? `${formatted} ብር` : `${formatted} ETB`;
 }
 
+const EC_MONTH_MAP: Record<string, { am: string; en: string }> = {
+  '01': { am: 'መስከረም', en: 'Meskerem' },
+  '02': { am: 'ጥቅምት', en: 'Tikimt' },
+  '03': { am: 'ህዳር', en: 'Hidar' },
+  '04': { am: 'ታህሳስ', en: 'Tahsas' },
+  '05': { am: 'ጥር', en: 'Tir' },
+  '06': { am: 'የካቲት', en: 'Yekatit' },
+  '07': { am: 'መጋቢት', en: 'Megabit' },
+  '08': { am: 'ሚያዝያ', en: 'Miyazya' },
+  '09': { am: 'ግንቦት', en: 'Ginbot' },
+  '10': { am: 'ሰኔ', en: 'Sene' },
+  '11': { am: 'ሐምሌ', en: 'Hamle' },
+  '12': { am: 'ነሀሴ', en: 'Nehase' },
+  '13': { am: 'ጳጉሜ', en: 'Pagume' },
+};
+
+export function formatEcMonthLabel(key: string, lang: Language): string {
+  const clean = key.replace(/^EC-/i, '');
+  const [year, month] = clean.split('-');
+  const label = EC_MONTH_MAP[month]?.[lang] ?? month;
+  return `${label} ${year}`;
+}
+
 export function formatMonthLabel(ym: string, lang: Language): string {
+  if (/^EC-/i.test(ym)) {
+    return formatEcMonthLabel(ym, lang);
+  }
   const [year, month] = ym.split('-');
   const monthMap: Record<string, { am: string; en: string }> = {
     '01': { am: 'ጥር / ጃንዋሪ', en: 'Jan' },

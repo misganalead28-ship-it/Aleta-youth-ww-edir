@@ -1,15 +1,73 @@
-import { EdirState } from '../types';
+import { ContributionTargets, EdirState, MonthlyRatePeriod } from '../types';
 import { CSV_IMPORTED_MEMBERS } from './csvImportedMembers';
+
+export const DEFAULT_CONTRIBUTION_TARGETS: ContributionTargets = {
+  foundingFee: 1000,
+  tentFee: 3000,
+  chairFee: 1300,
+};
+
+export const DEFAULT_RATE_TIMELINE: MonthlyRatePeriod[] = [
+  {
+    id: 'rate-2017',
+    labelAm: 'ታህሳስ 2017 – ነሀሴ 2017 (100 ብር/ወር)',
+    labelEn: 'Tahsas 2017 – Nehase 2017 (100 ETB/mo)',
+    startMonthKey: 'EC-2017-04',
+    endMonthKey: 'EC-2017-12',
+    monthlyRate: 100,
+  },
+  {
+    id: 'rate-2018',
+    labelAm: 'መስከረም 2018 ጀምሮ (200 ብር/ወር)',
+    labelEn: 'Meskerem 2018 onwards (200 ETB/mo)',
+    startMonthKey: 'EC-2018-01',
+    monthlyRate: 200,
+  },
+];
+
+export const DEFAULT_EC_ACTIVE_MONTHS: string[] = [
+  // Tahsas 2017 - Nehase 2017 (9 months @ 100 ETB = 900 ETB)
+  'EC-2017-04',
+  'EC-2017-05',
+  'EC-2017-06',
+  'EC-2017-07',
+  'EC-2017-08',
+  'EC-2017-09',
+  'EC-2017-10',
+  'EC-2017-11',
+  'EC-2017-12',
+  // Meskerem 2018 - Nehase 2018 (12 months @ 200 ETB = 2,400 ETB)
+  'EC-2018-01',
+  'EC-2018-02',
+  'EC-2018-03',
+  'EC-2018-04',
+  'EC-2018-05',
+  'EC-2018-06',
+  'EC-2018-07',
+  'EC-2018-08',
+  'EC-2018-09',
+  'EC-2018-10',
+  'EC-2018-11',
+  'EC-2018-12',
+  // Meskerem 2019 - Hidar 2019 (3 months @ 200 ETB = 600 ETB)
+  'EC-2019-01',
+  'EC-2019-02',
+  'EC-2019-03',
+];
 
 export const INITIAL_EDIR_STATE: EdirState = {
   billingConfig: {
     monthlyFee: 200,
     latePenaltyFee: 50,
-    activeBillingMonths: ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'],
+    penaltyStartMonthKey: 'EC-2019-01',
+    autoPenaltyEnabled: true,
+    activeBillingMonths: DEFAULT_EC_ACTIVE_MONTHS,
     openingBalance: 145000,
     cbeAccountNumber: '1000772333898',
     cbeAccountName: 'Aleta Wondo Youth Mutual Aid Edir',
     coopAccountNumber: '1062700129895',
+    contributionTargets: DEFAULT_CONTRIBUTION_TARGETS,
+    rateTimeline: DEFAULT_RATE_TIMELINE,
   },
   members: [
     {
@@ -27,7 +85,7 @@ export const INITIAL_EDIR_STATE: EdirState = {
       residenceCityEn: 'Aleta Wondo',
       kebele: 'ቀበሌ 01',
       joinedDate: '2024-01-15',
-      paidMonths: ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'],
+      paidMonths: [],
       familyMembers: [
         { id: 'fam-1', fullNameAm: 'ሰላማዊት ታደሰ', fullNameEn: 'Selamawit Tadesse', relationship: 'spouse', age: 29 },
         { id: 'fam-2', fullNameAm: 'ናሆም አሚን', fullNameEn: 'Nahom Amin', relationship: 'child', age: 4 },
@@ -51,7 +109,7 @@ export const INITIAL_EDIR_STATE: EdirState = {
       residenceCityEn: 'Aleta Wondo',
       kebele: 'ቀበሌ 02',
       joinedDate: '2024-01-15',
-      paidMonths: ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'],
+      paidMonths: [],
       familyMembers: [
         { id: 'fam-3', fullNameAm: 'ዮናስ ባራሶ', fullNameEn: 'Yonas Baraso', relationship: 'parent', age: 62 },
       ],
@@ -74,7 +132,7 @@ export const INITIAL_EDIR_STATE: EdirState = {
       residenceCityEn: 'Aleta Wondo',
       kebele: 'ቀበሌ 01',
       joinedDate: '2024-01-15',
-      paidMonths: ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'],
+      paidMonths: [],
       familyMembers: [
         { id: 'fam-4', fullNameAm: 'ተሰማ ገላና', fullNameEn: 'Tesema Gelana', relationship: 'parent', age: 65 },
       ],
@@ -97,7 +155,7 @@ export const INITIAL_EDIR_STATE: EdirState = {
       residenceCityEn: 'Aleta Wondo',
       kebele: 'ቀበሌ 03',
       joinedDate: '2024-01-15',
-      paidMonths: ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'],
+      paidMonths: [],
       familyMembers: [
         { id: 'fam-5', fullNameAm: 'ትግስት በቀለ', fullNameEn: 'Tigist Bekele', relationship: 'spouse', age: 27 },
       ],
@@ -120,7 +178,7 @@ export const INITIAL_EDIR_STATE: EdirState = {
       residenceCityEn: 'Aleta Wondo',
       kebele: 'ቦሌ',
       joinedDate: '2024-02-01',
-      paidMonths: ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'],
+      paidMonths: [],
       familyMembers: [
         { id: 'fam-6', fullNameAm: 'ተስፋዬ ዳንኤል', fullNameEn: 'Tesfaye Daniel', relationship: 'parent', age: 60 },
       ],
@@ -146,7 +204,7 @@ export const INITIAL_EDIR_STATE: EdirState = {
       residenceCityEn: 'Aleta Wondo',
       kebele: 'ቀበሌ 02',
       joinedDate: '2024-02-01',
-      paidMonths: ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'],
+      paidMonths: [],
       familyMembers: [
         { id: 'fam-7', fullNameAm: 'ገዛኽኝ ወልዴ', fullNameEn: 'Gezahegn Wolde', relationship: 'parent', age: 58 },
       ],
@@ -169,7 +227,7 @@ export const INITIAL_EDIR_STATE: EdirState = {
       residenceCityEn: 'Aleta Wondo',
       kebele: 'ቀበሌ 04',
       joinedDate: '2024-02-10',
-      paidMonths: ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10'],
+      paidMonths: [],
       familyMembers: [
         { id: 'fam-8', fullNameAm: 'ብርሃኔ ቦንሳ', fullNameEn: 'Birhane Bonsa', relationship: 'sibling', age: 24 },
       ],
@@ -315,4 +373,5 @@ export const INITIAL_EDIR_STATE: EdirState = {
   reconciliations: [],
   auditLogs: [],
   polls: [],
+  notifications: [],
 };

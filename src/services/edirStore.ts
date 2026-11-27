@@ -11,7 +11,12 @@ import {
 import { ref as rtdbRef, set as rtdbSet, onValue } from 'firebase/database';
 import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, rtdb, storage } from '../firebase';
-import { INITIAL_EDIR_STATE } from '../data/seedData';
+import {
+  DEFAULT_CONTRIBUTION_TARGETS,
+  DEFAULT_EC_ACTIVE_MONTHS,
+  DEFAULT_RATE_TIMELINE,
+  INITIAL_EDIR_STATE,
+} from '../data/seedData';
 import {
   COMMITTEE_CSV_CONTACT_UPDATES,
   CSV_IMPORTED_MEMBERS,
@@ -73,6 +78,7 @@ const CLEARABLE_COLLECTIONS = new Set<keyof Omit<EdirState, 'billingConfig'>>([
   'emergencies',
   'reconciliations',
   'polls',
+  'notifications',
 ]);
 
 const COLLECTION_KEYS: (keyof Omit<EdirState, 'billingConfig'>)[] = [
@@ -93,6 +99,7 @@ const COLLECTION_KEYS: (keyof Omit<EdirState, 'billingConfig'>)[] = [
   'reconciliations',
   'auditLogs',
   'polls',
+  'notifications',
 ];
 
 function filterLegacyDummyDocs<T extends { id: string }>(
@@ -247,6 +254,10 @@ export function loadCachedState(): EdirState {
           'polls',
           parsed.polls || INITIAL_EDIR_STATE.polls
         ),
+        notifications: filterLegacyDummyDocs(
+          'notifications',
+          parsed.notifications || INITIAL_EDIR_STATE.notifications
+        ),
         billingConfig: normalizeBillingConfig({
           ...INITIAL_EDIR_STATE.billingConfig,
           ...(parsed.billingConfig || {}),
@@ -272,8 +283,31 @@ export function loadCachedState(): EdirState {
 function normalizeBillingConfig(
   cfg: EdirState['billingConfig']
 ): EdirState['billingConfig'] {
+  const hasEcMonths = (cfg.activeBillingMonths || []).some((m) =>
+    /^EC-/i.test(m)
+  );
   return {
     ...cfg,
+    penaltyStartMonthKey: cfg.penaltyStartMonthKey || 'EC-2019-01',
+    autoPenaltyEnabled: cfg.autoPenaltyEnabled ?? true,
+    activeBillingMonths: hasEcMonths
+      ? cfg.activeBillingMonths
+      : DEFAULT_EC_ACTIVE_MONTHS,
+    contributionTargets: {
+      foundingFee:
+        cfg.contributionTargets?.foundingFee ??
+        DEFAULT_CONTRIBUTION_TARGETS.foundingFee,
+      tentFee:
+        cfg.contributionTargets?.tentFee ??
+        DEFAULT_CONTRIBUTION_TARGETS.tentFee,
+      chairFee:
+        cfg.contributionTargets?.chairFee ??
+        DEFAULT_CONTRIBUTION_TARGETS.chairFee,
+    },
+    rateTimeline:
+      cfg.rateTimeline && cfg.rateTimeline.length > 0
+        ? cfg.rateTimeline
+        : DEFAULT_RATE_TIMELINE,
     cbeAccountNumber:
       !cfg.cbeAccountNumber || cfg.cbeAccountNumber === '1000482910384'
         ? '1000772333898'
@@ -632,7 +666,7 @@ export async function persistBillingConfig(
 }
 
 export async function broadcastLiveAlert(
-  channel: 'emergency' | 'meeting',
+  channel: 'emergency' | 'meeting' | 'notification',
   payload: Record<string, unknown>
 ): Promise<void> {
   try {

@@ -38,6 +38,11 @@ type TargetField =
   | 'city'
   | 'kebele'
   | 'joinedDate'
+  | 'foundingPaid'
+  | 'paid2017Monthly'
+  | 'paid2018Monthly'
+  | 'tentPaid'
+  | 'chairPaid'
   | 'paidMonths'
   | 'legacyPaidBalance'
   | 'legacyBalanceDueAdjustment'
@@ -55,20 +60,20 @@ const TARGET_FIELD_DEFS: {
     key: 'memberCode',
     labelAm: 'የአባል መለያ (Member ID)',
     labelEn: 'Member Code (e.g. EAW-008)',
-    matchers: ['code', 'id', 'መለያ', 'member code', 'member_id'],
+    matchers: ['member_code', 'member code', 'member_id', 'code', 'መለያ'],
   },
   {
     key: 'fullNameAm',
     labelAm: 'ሙሉ ስም (አማርኛ)',
     labelEn: 'Full Name (Amharic)',
     required: true,
-    matchers: ['amharic', 'አማርኛ', 'fullnameam', 'name_am', 'ስም'],
+    matchers: ['full_name_am', 'fullnameam', 'name_am', 'amharic', 'አማርኛ', 'ስም'],
   },
   {
     key: 'fullNameEn',
     labelAm: 'ሙሉ ስም (English)',
     labelEn: 'Full Name (English)',
-    matchers: ['english', 'fullnameen', 'name_en', 'full name', 'name'],
+    matchers: ['full_name_en', 'fullnameen', 'name_en', 'english', 'full name', 'name'],
   },
   {
     key: 'phone',
@@ -91,8 +96,8 @@ const TARGET_FIELD_DEFS: {
   {
     key: 'city',
     labelAm: 'ከተማ / አድራሻ',
-    labelEn: 'City / Location',
-    matchers: ['city', 'location', 'ከተማ', 'አድራሻ'],
+    labelEn: 'City / Address',
+    matchers: ['address', 'city', 'location', 'ከተማ', 'አድራሻ'],
   },
   {
     key: 'kebele',
@@ -107,16 +112,46 @@ const TARGET_FIELD_DEFS: {
     matchers: ['joined', 'date', 'ቀን', 'መመዝገቢያ'],
   },
   {
+    key: 'foundingPaid',
+    labelAm: 'የመመስረቻ ክፍያ (1,000)',
+    labelEn: 'Founding Fee Paid (1,000)',
+    matchers: ['founder_fee_paid', 'founding_paid', 'founder', 'founding', 'መመስረቻ'],
+  },
+  {
+    key: 'paid2017Monthly',
+    labelAm: 'የ2017 ወርሃዊ (900)',
+    labelEn: '2017 Monthly Paid (900)',
+    matchers: ['paid_2017_monthly', '2017_monthly', '2017 monthly', '2017'],
+  },
+  {
+    key: 'paid2018Monthly',
+    labelAm: 'የ2018+ ወርሃዊ (200/ወር)',
+    labelEn: '2018+ Monthly Paid (200/mo)',
+    matchers: ['paid_2018_monthly', '2018_monthly', '2018 monthly', '2018'],
+  },
+  {
+    key: 'tentPaid',
+    labelAm: 'የድንኳን መዋጮ (3,000)',
+    labelEn: 'Tent Contribution Paid (3,000)',
+    matchers: ['tent_paid', 'tent', 'ድንኳን'],
+  },
+  {
+    key: 'chairPaid',
+    labelAm: 'የወንበር መዋጮ (1,300)',
+    labelEn: 'Chair Contribution Paid (1,300)',
+    matchers: ['chair_paid', 'chair', 'ወንበር'],
+  },
+  {
     key: 'paidMonths',
-    labelAm: 'የተከፈሉ ወራት (YYYY-MM)',
-    labelEn: 'Paid Months (YYYY-MM list)',
-    matchers: ['paid months', 'months', 'ወራት'],
+    labelAm: 'የተከፈሉ ወራት (EC-YYYY-MM)',
+    labelEn: 'Paid Months (EC-YYYY-MM list)',
+    matchers: ['paid months', 'paid_months', 'months', 'ወራት'],
   },
   {
     key: 'legacyPaidBalance',
-    labelAm: 'የቀድሞ የተከፈለ ሂሳብ (ETB)',
-    labelEn: 'Legacy Paid Balance (ETB)',
-    matchers: ['paid balance', 'total paid', 'የተከፈለ', 'paid'],
+    labelAm: 'ሌላ የተከፈለ ሂሳብ (ETB)',
+    labelEn: 'Additional Legacy Paid (ETB)',
+    matchers: ['paid balance', 'legacy_paid', 'total paid'],
   },
   {
     key: 'legacyBalanceDueAdjustment',
@@ -138,13 +173,14 @@ const TARGET_FIELD_DEFS: {
   },
 ];
 
-function parseNumericAmount(val: unknown): number {
-  if (typeof val === 'number') return Number.isFinite(val) ? Math.max(0, val) : 0;
-  const cleaned = String(val || '')
-    .replace(/ETB|ብር|,|\s+/gi, '')
-    .trim();
+function parseNumericAmount(val: unknown): number | undefined {
+  const raw = String(val ?? '').trim();
+  if (!raw) return undefined;
+  if (typeof val === 'number') return Number.isFinite(val) ? Math.max(0, val) : undefined;
+  const cleaned = raw.replace(/ETB|ብር|,|\s+/gi, '').trim();
+  if (!cleaned) return undefined;
   const parsed = Number(cleaned);
-  return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : undefined;
 }
 
 function parseFamilyList(raw: string): FamilyMember[] {
@@ -155,7 +191,6 @@ function parseFamilyList(raw: string): FamilyMember[] {
     .map((part) => part.trim())
     .filter(Boolean)
     .map((entry, idx) => {
-      // Match optional "Name (relationship, age)"
       const match = entry.match(/^(.+?)\(([^)]+)\)$/);
       let name = entry;
       let relationship: FamilyMember['relationship'] = 'dependent';
@@ -186,7 +221,7 @@ function parseMonthsList(raw: string): string[] {
   return raw
     .split(/[,;\s]+/)
     .map((m) => m.trim())
-    .filter((m) => /^\d{4}-\d{2}$/.test(m));
+    .filter((m) => /^(EC-)?\d{4}-\d{2}$/i.test(m));
 }
 
 export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
@@ -209,13 +244,18 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
     city: -1,
     kebele: -1,
     joinedDate: -1,
+    foundingPaid: -1,
+    paid2017Monthly: -1,
+    paid2018Monthly: -1,
+    tentPaid: -1,
+    chairPaid: -1,
     paidMonths: -1,
     legacyPaidBalance: -1,
     legacyBalanceDueAdjustment: -1,
     familyMembers: -1,
     legacyImportNote: -1,
   });
-  const [duplicateMode, setDuplicateMode] = useState<'skip' | 'update'>('skip');
+  const [duplicateMode, setDuplicateMode] = useState<'skip' | 'update'>('update');
   const [parseError, setParseError] = useState('');
   const [migrationResult, setMigrationResult] = useState<ExcelMigrationResult | null>(
     null
@@ -225,20 +265,17 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
   const handleDownloadTemplate = () => {
     const wb = XLSX.utils.book_new();
     const headerRow = [
-      'Member Code',
-      'Full Name (Amharic)',
-      'Full Name (English)',
-      'Phone',
-      'Email',
-      'Residence Zone',
-      'City / Location',
-      'Kebele',
-      'Joined Date',
-      'Paid Months',
-      'Legacy Paid Balance (ETB)',
-      'Legacy Arrears / Due (ETB)',
-      'Family Members',
-      'Notes',
+      'member_code',
+      'full_name_am',
+      'full_name_en',
+      'phone',
+      'address',
+      'founder_fee_paid',
+      'paid_2017_monthly',
+      'paid_2018_monthly',
+      'tent_paid',
+      'chair_paid',
+      'notes',
     ];
     const membersSheet = XLSX.utils.aoa_to_sheet([headerRow]);
     membersSheet['!cols'] = headerRow.map((h) => ({ wch: Math.max(18, h.length + 4) }));
@@ -246,31 +283,28 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
 
     const guideRows = [
       ['Column Name', 'Expected Format & Notes'],
-      ['Member Code', 'Optional (e.g. EAW-008). Leave blank to auto-assign sequentially.'],
-      ['Full Name (Amharic)', 'Required if English name is blank.'],
-      ['Full Name (English)', 'Optional (falls back to Amharic name if blank).'],
-      ['Phone', 'Ethiopian or international format (e.g. +251911223344).'],
-      ['Email', 'Optional. Leave blank to auto-generate system ID email.'],
-      ['Residence Zone', 'Use "Aleta Wondo" (local) or "Outside" (exempt from physical attendance).'],
-      ['City / Location', 'e.g. Aleta Wondo, Hawassa, Addis Ababa.'],
-      ['Kebele', 'e.g. Kebele 01'],
-      ['Joined Date', 'YYYY-MM-DD (e.g. 2024-05-12)'],
-      ['Paid Months', 'Comma-separated YYYY-MM values (e.g. 2026-07, 2026-08)'],
-      ['Legacy Paid Balance (ETB)', 'Numeric historical contributions paid before cutover (e.g. 4500).'],
-      ['Legacy Arrears / Due (ETB)', 'Numeric unpaid balance carried forward (e.g. 300).'],
-      ['Family Members', 'Semicolon-separated: Name (spouse, 30); Name (child, 8)'],
-      ['Notes', 'Manual ledger book/page reference.'],
+      ['member_code', 'Optional (e.g. EAW-008). Leave blank to match by phone or name, or auto-assign new ID.'],
+      ['full_name_am', 'Required if English name is blank. Matches existing members cleanly.'],
+      ['full_name_en', 'Optional (falls back to Amharic name if blank).'],
+      ['phone', 'Optional Ethiopian or international phone number.'],
+      ['address', 'City or residence location (e.g. Aleta Wondo, Hawassa, Addis Ababa).'],
+      ['founder_fee_paid', 'Founding Fee paid (ETB out of 1,000 target — supports partial e.g. 500 or 0).'],
+      ['paid_2017_monthly', 'Tahsas 2017 – Nehase 2017 monthly dues paid (ETB out of 900 total @ 100/mo).'],
+      ['paid_2018_monthly', 'Meskerem 2018 onwards monthly dues paid (ETB @ 200/mo).'],
+      ['tent_paid', 'Tent contribution paid (ETB out of 3,000 target — supports partial).'],
+      ['chair_paid', 'Chair contribution paid (ETB out of 1,300 target — supports partial).'],
+      ['notes', 'Optional manual ledger reference. Blank cells never overwrite existing data!'],
     ];
     const guideSheet = XLSX.utils.aoa_to_sheet(guideRows);
-    guideSheet['!cols'] = [{ wch: 28 }, { wch: 68 }];
+    guideSheet['!cols'] = [{ wch: 24 }, { wch: 74 }];
     XLSX.utils.book_append_sheet(wb, guideSheet, 'Instructions');
 
-    XLSX.writeFile(wb, 'aleta_wondo_edir_migration_template.xlsx');
+    XLSX.writeFile(wb, 'aleta_wondo_edir_contributions_template.xlsx');
     onNotice?.(
       getText(
         lang,
         'የExcel መረጃ ማስገቢያ ናሙና (Template) ተወርዷል።',
-        'Downloaded Excel migration template (.xlsx).'
+        'Downloaded Excel contribution migration template (.xlsx).'
       )
     );
   };
@@ -286,6 +320,11 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
       city: -1,
       kebele: -1,
       joinedDate: -1,
+      foundingPaid: -1,
+      paid2017Monthly: -1,
+      paid2018Monthly: -1,
+      tentPaid: -1,
+      chairPaid: -1,
       paidMonths: -1,
       legacyPaidBalance: -1,
       legacyBalanceDueAdjustment: -1,
@@ -383,6 +422,9 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
         .map((m) => m.email.toLowerCase())
         .filter((e) => e && !e.endsWith('@aletawondoedir.org'))
     );
+    const existingAmNames = new Set(
+      existingMembers.map((m) => m.fullNameAm.trim().replace(/\s+/g, ' '))
+    );
 
     const seenInFile = new Set<string>();
 
@@ -395,8 +437,8 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
       const memberCode = getVal('memberCode');
       const fullNameAm = getVal('fullNameAm') || getVal('fullNameEn');
       const fullNameEn = getVal('fullNameEn') || getVal('fullNameAm');
-      const phone = getVal('phone') || '+251900000000';
-      const email = getVal('email');
+      const rawPhone = getVal('phone');
+      const rawEmail = getVal('email');
       const zoneRaw = getVal('residenceZone').toLowerCase();
       const cityVal = getVal('city');
       const isOutside =
@@ -414,24 +456,57 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
         cityVal ||
         (residenceZone === 'aleta_wondo' ? 'Aleta Wondo' : 'Outside Aleta Wondo');
 
+      const foundingVal = parseNumericAmount(getVal('foundingPaid'));
+      const paid2017Val = parseNumericAmount(getVal('paid2017Monthly'));
+      const paid2018Val = parseNumericAmount(getVal('paid2018Monthly'));
+      const tentVal = parseNumericAmount(getVal('tentPaid'));
+      const chairVal = parseNumericAmount(getVal('chairPaid'));
+      const legacyPaidVal = parseNumericAmount(getVal('legacyPaidBalance'));
+      const legacyDueVal = parseNumericAmount(getVal('legacyBalanceDueAdjustment'));
+      const monthsList = parseMonthsList(getVal('paidMonths'));
+      const famList = parseFamilyList(getVal('familyMembers'));
+
       const parsedRow: ExcelMigrationRowInput = {
         memberCode: memberCode || undefined,
         fullNameAm,
         fullNameEn,
-        phone,
-        email,
+        phone: rawPhone,
+        email: rawEmail,
         residenceZone,
         residenceCityAm,
         residenceCityEn,
         kebele: getVal('kebele') || undefined,
         joinedDate: getVal('joinedDate') || undefined,
-        paidMonths: parseMonthsList(getVal('paidMonths')),
-        legacyPaidBalance: parseNumericAmount(getVal('legacyPaidBalance')),
-        legacyBalanceDueAdjustment: parseNumericAmount(
-          getVal('legacyBalanceDueAdjustment')
-        ),
+        paidMonths: mapping.paidMonths >= 0 && monthsList.length > 0 ? monthsList : undefined,
+        legacyPaidBalance: legacyPaidVal,
+        legacyBalanceDueAdjustment: legacyDueVal,
         legacyImportNote: getVal('legacyImportNote') || undefined,
-        familyMembers: parseFamilyList(getVal('familyMembers')),
+        familyMembers: mapping.familyMembers >= 0 && famList.length > 0 ? famList : undefined,
+        foundingPaid: foundingVal,
+        paid2017Monthly: paid2017Val,
+        paid2018Monthly: paid2018Val,
+        tentPaid: tentVal,
+        chairPaid: chairVal,
+        mappedFields: {
+          foundingPaid: mapping.foundingPaid >= 0 && foundingVal !== undefined,
+          paid2017Monthly: mapping.paid2017Monthly >= 0 && paid2017Val !== undefined,
+          paid2018Monthly: mapping.paid2018Monthly >= 0 && paid2018Val !== undefined,
+          tentPaid: mapping.tentPaid >= 0 && tentVal !== undefined,
+          chairPaid: mapping.chairPaid >= 0 && chairVal !== undefined,
+          paidMonths: mapping.paidMonths >= 0 && monthsList.length > 0,
+          legacyPaidBalance: mapping.legacyPaidBalance >= 0 && legacyPaidVal !== undefined,
+          legacyBalanceDueAdjustment:
+            mapping.legacyBalanceDueAdjustment >= 0 && legacyDueVal !== undefined,
+          phone: mapping.phone >= 0 && Boolean(rawPhone),
+          email: mapping.email >= 0 && Boolean(rawEmail),
+          residenceZone: mapping.residenceZone >= 0 && Boolean(zoneRaw),
+          city: mapping.city >= 0 && Boolean(cityVal),
+          kebele: mapping.kebele >= 0 && Boolean(getVal('kebele')),
+          joinedDate: mapping.joinedDate >= 0 && Boolean(getVal('joinedDate')),
+          familyMembers: mapping.familyMembers >= 0 && famList.length > 0,
+          legacyImportNote:
+            mapping.legacyImportNote >= 0 && Boolean(getVal('legacyImportNote')),
+        },
       };
 
       const errors: string[] = [];
@@ -440,18 +515,20 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
       }
 
       const normCode = memberCode.toLowerCase();
-      const normPhone = phone.replace(/\s+/g, '').toLowerCase();
-      const normEmail = email.toLowerCase();
+      const normPhone = rawPhone.replace(/\s+/g, '').toLowerCase();
+      const normEmail = rawEmail.toLowerCase();
+      const normAmName = fullNameAm.trim().replace(/\s+/g, ' ');
 
       const matchesDb =
         (normCode && existingCodes.has(normCode)) ||
         (normPhone && normPhone !== '+251900000000' && existingPhones.has(normPhone)) ||
-        (normEmail && existingEmails.has(normEmail));
+        (normEmail && existingEmails.has(normEmail)) ||
+        (normAmName && existingAmNames.has(normAmName));
 
       const fileKey =
         (normCode && `c:${normCode}`) ||
         (normPhone && normPhone !== '+251900000000' && `p:${normPhone}`) ||
-        `n:${fullNameEn.toLowerCase()}`;
+        `n:${normAmName.toLowerCase()}`;
       const duplicateInFile = Boolean(fileKey && seenInFile.has(fileKey));
       if (fileKey) seenInFile.add(fileKey);
 
@@ -469,8 +546,15 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
     let validCount = 0;
     let duplicateCount = 0;
     let errorCount = 0;
-    let totalLegacyPaid = 0;
-    let totalLegacyDue = 0;
+    let totalImportedAmount = 0;
+
+    const rowTotal = (r: ExcelMigrationRowInput) =>
+      (r.foundingPaid || 0) +
+      (r.paid2017Monthly || 0) +
+      (r.paid2018Monthly || 0) +
+      (r.tentPaid || 0) +
+      (r.chairPaid || 0) +
+      (r.legacyPaidBalance || 0);
 
     for (const r of previewRows) {
       if (r.errors.length > 0 || r.isDuplicateInFile) {
@@ -480,22 +564,19 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
       if (r.isDuplicateDb) {
         duplicateCount++;
         if (duplicateMode === 'update') {
-          totalLegacyPaid += r.parsedRow.legacyPaidBalance || 0;
-          totalLegacyDue += r.parsedRow.legacyBalanceDueAdjustment || 0;
+          totalImportedAmount += rowTotal(r.parsedRow);
         }
         continue;
       }
       validCount++;
-      totalLegacyPaid += r.parsedRow.legacyPaidBalance || 0;
-      totalLegacyDue += r.parsedRow.legacyBalanceDueAdjustment || 0;
+      totalImportedAmount += rowTotal(r.parsedRow);
     }
     return {
       total: previewRows.length,
       validCount,
       duplicateCount,
       errorCount,
-      totalLegacyPaid,
-      totalLegacyDue,
+      totalImportedAmount,
     };
   }, [previewRows, duplicateMode]);
 
@@ -527,16 +608,16 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
             <h3 className="text-base font-bold text-[#064E3B]">
               {getText(
                 lang,
-                'የቀድሞ መዛግብት Excel / CSV ማስገቢያ (Data Migration)',
-                'Historical Excel / CSV Data Migration Tool'
+                'የቀድሞ መዛግብት እና መዋጮ Excel / CSV ማስገቢያ',
+                'Historical Members & Contributions Excel / CSV Importer'
               )}
             </h3>
           </div>
           <p className="text-xs text-slate-600">
             {getText(
               lang,
-              'ነባር አባላትን፣ የቤተሰብ ዝርዝርን እና የቀድሞ የክፍያ ሂሳቦችን ከExcel (.xlsx / .xls) ወይም .csv ፋይል በአንዴ ወደ ቀጥታ ስርዓቱ ያስገቡ።',
-              'Import historical Edir members, family dependents, and opening paid/due balances from Excel (.xlsx / .xls) or CSV with column mapping and duplicate checks.'
+              'አባላትን እና የመመስረቻ (1,000)፣ 2017 ወርሃዊ (900)፣ 2018+ ወርሃዊ (200/ወር)፣ ድንኳን (3,000) እና ወንበር (1,300) ክፍያዎችን ባዶ ያልሆኑ ዓምዶችን ብቻ በማደስ ወደ ሲስተሙ ያስገቡ።',
+              'Import or update Founding, 2017 Monthly, 2018+ Monthly, Tent, and Chair payments (full or partial). Blank or unmapped columns never overwrite existing member data.'
             )}
           </p>
         </div>
@@ -588,7 +669,7 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
               {getText(
                 lang,
                 'የመረጃ ሽግግር በተሳካ ሁኔታ ተከናውኗል!',
-                'Historical Records Successfully Migrated!'
+                'Records Successfully Imported / Updated!'
               )}
             </p>
             <p className="font-mono">
@@ -652,8 +733,8 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
             </div>
           </div>
 
-          {/* Validation Summary & Duplicate Mode */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          {/* Validation Summary */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
               <p className="text-[11px] text-slate-500">{getText(lang, 'ጠቅላላ ረድፎች', 'Total Rows')}</p>
               <p className="text-lg font-bold font-mono text-slate-900">{stats.total}</p>
@@ -663,7 +744,7 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
               <p className="text-lg font-bold font-mono text-[#047857]">{stats.validCount}</p>
             </div>
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-              <p className="text-[11px] text-slate-500">{getText(lang, 'ነባር (ተመሳሳይ)', 'Duplicates')}</p>
+              <p className="text-[11px] text-slate-500">{getText(lang, 'ነባር (ተመሳሳይ)', 'Existing Matches')}</p>
               <p className="text-lg font-bold font-mono text-[#D97706]">{stats.duplicateCount}</p>
             </div>
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
@@ -671,15 +752,9 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
               <p className="text-lg font-bold font-mono text-red-700">{stats.errorCount}</p>
             </div>
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-              <p className="text-[11px] text-slate-500">{getText(lang, 'የቀድሞ የተከፈለ', 'Legacy Paid')}</p>
+              <p className="text-[11px] text-slate-500">{getText(lang, 'ጠቅላላ የገባ ክፍያ', 'Contributions Total')}</p>
               <p className="text-sm font-bold font-mono text-[#064E3B] truncate">
-                {formatETB(stats.totalLegacyPaid, lang)}
-              </p>
-            </div>
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-              <p className="text-[11px] text-slate-500">{getText(lang, 'የቀድሞ ውዝፍ', 'Legacy Due')}</p>
-              <p className="text-sm font-bold font-mono text-[#D97706] truncate">
-                {formatETB(stats.totalLegacyDue, lang)}
+                {formatETB(stats.totalImportedAmount, lang)}
               </p>
             </div>
           </div>
@@ -697,7 +772,7 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
               <div className="flex flex-wrap items-center gap-3">
                 <label className="inline-flex items-center gap-1.5 text-xs text-slate-700">
                   <span className="font-semibold">
-                    {getText(lang, 'ተመሳሳይ አባል ሲገኝ:', 'On Duplicate:')}
+                    {getText(lang, 'ነባር አባል ሲገኝ:', 'On Existing Match:')}
                   </span>
                   <select
                     value={duplicateMode}
@@ -706,11 +781,11 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
                     }
                     className="px-2.5 py-1 text-xs border border-slate-200 rounded-lg bg-white"
                   >
+                    <option value="update">
+                      {getText(lang, 'የተመረጡ ዓምዶችን ብቻ አድስ', 'Update Mapped Non-Blank Fields')}
+                    </option>
                     <option value="skip">
                       {getText(lang, 'ዝለል (Skip)', 'Skip Existing')}
-                    </option>
-                    <option value="update">
-                      {getText(lang, 'አድስ (Update Balances/Info)', 'Update Existing')}
                     </option>
                   </select>
                 </label>
@@ -729,7 +804,7 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
                     {getText(
                       lang,
                       'የተረጋገጡ መረጃዎችን አስገባ',
-                      'Import Validated Records'
+                      'Import / Update Records'
                     )}
                   </span>
                 </button>
@@ -740,15 +815,14 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-[#064E3B] font-bold">
-                    <th className="py-2.5 px-3">#</th>
-                    <th className="py-2.5 px-3">{getText(lang, 'ሁኔታ', 'Status')}</th>
-                    <th className="py-2.5 px-3">{getText(lang, 'መለያ', 'Code')}</th>
-                    <th className="py-2.5 px-3">{getText(lang, 'ሙሉ ስም', 'Name')}</th>
-                    <th className="py-2.5 px-3">{getText(lang, 'ስልክ', 'Phone')}</th>
-                    <th className="py-2.5 px-3">{getText(lang, 'መኖሪያ', 'Zone')}</th>
-                    <th className="py-2.5 px-3 text-right">{getText(lang, 'የተከፈለ', 'Paid')}</th>
-                    <th className="py-2.5 px-3 text-right">{getText(lang, 'ውዝፍ', 'Due')}</th>
-                    <th className="py-2.5 px-3 text-right">{getText(lang, 'ቤተሰብ', 'Family')}</th>
+                    <th className="py-2.5 px-2.5">#</th>
+                    <th className="py-2.5 px-2.5">{getText(lang, 'ሁኔታ', 'Status')}</th>
+                    <th className="py-2.5 px-2.5">{getText(lang, 'ሙሉ ስም', 'Name')}</th>
+                    <th className="py-2.5 px-2.5 text-right">{getText(lang, 'መመስረቻ', 'Founding')}</th>
+                    <th className="py-2.5 px-2.5 text-right">{getText(lang, '2017 ወርሃዊ', '2017 Mo')}</th>
+                    <th className="py-2.5 px-2.5 text-right">{getText(lang, '2018+ ወርሃዊ', '2018+ Mo')}</th>
+                    <th className="py-2.5 px-2.5 text-right">{getText(lang, 'ድንኳን', 'Tent')}</th>
+                    <th className="py-2.5 px-2.5 text-right">{getText(lang, 'ወንበር', 'Chair')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -765,10 +839,10 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
                             : 'hover:bg-slate-50/60'
                         }
                       >
-                        <td className="py-2 px-3 font-mono text-slate-500">
+                        <td className="py-2 px-2.5 font-mono text-slate-500">
                           {item.rowNumber}
                         </td>
-                        <td className="py-2 px-3 whitespace-nowrap">
+                        <td className="py-2 px-2.5 whitespace-nowrap">
                           {hasErr ? (
                             <span className="font-bold text-red-700">
                               {item.isDuplicateInFile
@@ -779,40 +853,35 @@ export const ExcelMigrationTool: React.FC<ExcelMigrationToolProps> = ({
                             <span className="font-bold text-[#D97706]">
                               {duplicateMode === 'update'
                                 ? getText(lang, 'ይታደሳል', 'Will Update')
-                                : getText(lang, 'ተመሳሳይ (ይዘለላል)', 'Duplicate (Skip)')}
+                                : getText(lang, 'ተመሳሳይ (ይዘለላል)', 'Skip')}
                             </span>
                           ) : (
                             <span className="font-bold text-[#047857]">
-                              {getText(lang, 'ዝግጁ', 'Ready')}
+                              {getText(lang, 'ዝግጁ', 'New Ready')}
                             </span>
                           )}
                         </td>
-                        <td className="py-2 px-3 font-mono font-semibold text-[#064E3B]">
-                          {item.parsedRow.memberCode || 'Auto'}
-                        </td>
-                        <td className="py-2 px-3 font-semibold text-slate-900">
+                        <td className="py-2 px-2.5 font-semibold text-slate-900">
                           {getText(
                             lang,
                             item.parsedRow.fullNameAm,
                             item.parsedRow.fullNameEn
                           )}
                         </td>
-                        <td className="py-2 px-3 font-mono text-slate-600">
-                          {item.parsedRow.phone}
+                        <td className="py-2 px-2.5 text-right font-mono">
+                          {item.parsedRow.foundingPaid ?? '—'}
                         </td>
-                        <td className="py-2 px-3 text-slate-600">
-                          {item.parsedRow.residenceZone === 'aleta_wondo'
-                            ? getText(lang, 'አለታ ወንዶ', 'Aleta Wondo')
-                            : getText(lang, 'ውጪ', 'Outside')}
+                        <td className="py-2 px-2.5 text-right font-mono">
+                          {item.parsedRow.paid2017Monthly ?? '—'}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono">
-                          {item.parsedRow.legacyPaidBalance || 0}
+                        <td className="py-2 px-2.5 text-right font-mono">
+                          {item.parsedRow.paid2018Monthly ?? '—'}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono text-[#D97706]">
-                          {item.parsedRow.legacyBalanceDueAdjustment || 0}
+                        <td className="py-2 px-2.5 text-right font-mono">
+                          {item.parsedRow.tentPaid ?? '—'}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono">
-                          {item.parsedRow.familyMembers?.length || 0}
+                        <td className="py-2 px-2.5 text-right font-mono">
+                          {item.parsedRow.chairPaid ?? '—'}
                         </td>
                       </tr>
                     );

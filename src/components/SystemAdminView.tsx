@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   AlertTriangle,
+  Calendar,
   Check,
   CheckCircle2,
   Copy,
@@ -23,19 +24,31 @@ import {
   BenefitRule,
   BillingConfig,
   ClearTestDataOptions,
+  ContributionLedger,
   EdirState,
   ExcelMigrationResult,
   ExcelMigrationRowInput,
   Language,
   MemberRecord,
+  MonthlyRatePeriod,
   Role,
 } from '../types';
-import { COPY, ROLE_LABELS, formatETB, getText } from '../i18n';
+import { COPY, ROLE_LABELS, formatETB, formatMonthLabel, getText } from '../i18n';
 import { DEFAULT_TEMP_PASSWORD } from '../utils/password';
 import { COMMITTEE_MEMBER_IDS } from '../services/edirStore';
+import {
+  compareEcMonthKeys,
+  computeMemberFinancials,
+  getEffectiveBillingConfig,
+} from '../utils/billing';
+import {
+  formatEthiopianDate,
+  getCurrentEthiopianDate,
+} from '../utils/ethiopianCalendar';
 import { EditMemberModal } from './EditMemberModal';
 import { ExcelMigrationTool } from './ExcelMigrationTool';
 import { ClearTestDataModal } from './ClearTestDataModal';
+import { ContributionBulkGrid } from './ContributionBulkGrid';
 
 interface SystemAdminViewProps {
   lang: Language;
@@ -56,6 +69,9 @@ interface SystemAdminViewProps {
   onUpdateBillingConfig: (config: BillingConfig) => void;
   onUpdateBenefitRule: (rule: BenefitRule) => void;
   onUpdateMember: (updatedMember: MemberRecord, changeSummary: string) => void;
+  onBulkSaveContributions: (
+    updates: { memberId: string; contributions: ContributionLedger }[]
+  ) => void;
   onClearTestData: (
     options: ClearTestDataOptions
   ) => Promise<{ ok: boolean; error?: string }>;
@@ -77,11 +93,13 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
   onUpdateBillingConfig,
   onUpdateBenefitRule,
   onUpdateMember,
+  onBulkSaveContributions,
   onClearTestData,
   onMigrateExcelMembers,
   onActivateGoLive,
   onSyncFirebase,
 }) => {
+  const effectiveConfig = getEffectiveBillingConfig(state.billingConfig);
   const [search, setSearch] = useState('');
   const [actionNotice, setActionNotice] = useState('');
   const [tempPasswordInput, setTempPasswordInput] = useState(DEFAULT_TEMP_PASSWORD);
@@ -96,21 +114,41 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
   const [editingMember, setEditingMember] = useState<MemberRecord | null>(null);
   const [showClearModal, setShowClearModal] = useState(false);
 
-  // Technical billing settings state
-  const [monthlyFee, setMonthlyFee] = useState(state.billingConfig.monthlyFee);
+  // Technical billing & contribution schedule settings state
+  const [monthlyFee, setMonthlyFee] = useState(effectiveConfig.monthlyFee);
   const [latePenaltyFee, setLatePenaltyFee] = useState(
-    state.billingConfig.latePenaltyFee
+    effectiveConfig.latePenaltyFee
+  );
+  const [autoPenaltyEnabled, setAutoPenaltyEnabled] = useState(
+    effectiveConfig.autoPenaltyEnabled !== false
+  );
+  const [penaltyStartMonthKey, setPenaltyStartMonthKey] = useState(
+    effectiveConfig.penaltyStartMonthKey || 'EC-2019-01'
   );
   const [openingBalance, setOpeningBalance] = useState(
-    state.billingConfig.openingBalance
+    effectiveConfig.openingBalance
   );
+  const [foundingTarget, setFoundingTarget] = useState(
+    effectiveConfig.contributionTargets?.foundingFee ?? 1000
+  );
+  const [tentTarget, setTentTarget] = useState(
+    effectiveConfig.contributionTargets?.tentFee ?? 3000
+  );
+  const [chairTarget, setChairTarget] = useState(
+    effectiveConfig.contributionTargets?.chairFee ?? 1300
+  );
+  const [rateStartMonth, setRateStartMonth] = useState('EC-2019-04');
+  const [rateAmount, setRateAmount] = useState(200);
+  const [rateLabelAm, setRateLabelAm] = useState('');
+  const [rateLabelEn, setRateLabelEn] = useState('');
   const [cbeAccountNumber, setCbeAccountNumber] = useState(
-    state.billingConfig.cbeAccountNumber || '1000772333898'
+    effectiveConfig.cbeAccountNumber || '1000772333898'
   );
   const [coopAccountNumber, setCoopAccountNumber] = useState(
-    state.billingConfig.coopAccountNumber || '1062700129895'
+    effectiveConfig.coopAccountNumber || '1062700129895'
   );
-  const [newBillingMonth, setNewBillingMonth] = useState('2026-12');
+  const [newEcYear, setNewEcYear] = useState('2019');
+  const [newEcMonth, setNewEcMonth] = useState('04');
 
   // Benefit schedule draft amounts
   const [benefitDrafts, setBenefitDrafts] = useState<Record<string, number>>(() => {
@@ -124,6 +162,13 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
   const [syncing, setSyncing] = useState(false);
   const [showUserList, setShowUserList] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showPenaltyInspector, setShowPenaltyInspector] = useState(false);
+  const [inspectorSearch, setInspectorSearch] = useState('');
+  const [inspectorMemberId, setInspectorMemberId] = useState(
+    state.members[0]?.id || ''
+  );
+
+  const ethToday = getCurrentEthiopianDate();
 
   // Strict UI-level guard: only Misgana Tesfaye (Auditor + IT System Admin)
   const isAuthorizedItAdmin =
@@ -771,50 +816,143 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
             </h3>
           </div>
 
+          <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-lg text-xs flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#064E3B]">
+              <Calendar className="w-4 h-4 text-[#047857]" />
+              <span>{getText(lang, 'የዛሬ የኢትዮጵያ ቀን፡', 'Today (Ethiopian Calendar):')}</span>
+            </span>
+            <span className="font-mono font-bold text-[#064E3B]">
+              {formatEthiopianDate(ethToday, lang)}
+            </span>
+          </div>
+
           <form
             onSubmit={(e) => {
               e.preventDefault();
               onUpdateBillingConfig({
-                ...state.billingConfig,
+                ...effectiveConfig,
                 monthlyFee,
                 latePenaltyFee,
+                autoPenaltyEnabled,
+                penaltyStartMonthKey:
+                  penaltyStartMonthKey.trim().toUpperCase() || 'EC-2019-01',
                 openingBalance,
+                contributionTargets: {
+                  foundingFee: Math.max(0, Number(foundingTarget) || 0),
+                  tentFee: Math.max(0, Number(tentTarget) || 0),
+                  chairFee: Math.max(0, Number(chairTarget) || 0),
+                },
                 cbeAccountNumber: cbeAccountNumber.trim(),
                 coopAccountNumber: coopAccountNumber.trim(),
               });
               setActionNotice(
                 getText(
                   lang,
-                  'የክፍያ እና የባንክ መለያ ቅንብሮች ተቀምጠዋል።',
-                  'Billing rates & official payment accounts updated.'
+                  'የመዋጮ ተመን፣ የቅጣት እና የባንክ መለያ ቅንብሮች ተቀምጠዋል።',
+                  'Contribution targets, billing rates, EC auto-penalty rules & payment accounts updated.'
                 )
               );
             }}
             className="space-y-3"
           >
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                {getText(lang, 'ወርሃዊ መዋጮ (ETB)', 'Monthly Due Rate (ETB)')}
-              </label>
-              <input
-                type="number"
-                min={10}
-                value={monthlyFee}
-                onChange={(e) => setMonthlyFee(Number(e.target.value))}
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-              />
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  {getText(lang, 'መመስረቻ (ብር)', 'Founding (ETB)')}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={foundingTarget}
+                  onChange={(e) => setFoundingTarget(Number(e.target.value))}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  {getText(lang, 'ድንኳን (ብር)', 'Tent (ETB)')}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={tentTarget}
+                  onChange={(e) => setTentTarget(Number(e.target.value))}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  {getText(lang, 'ወንበር (ብር)', 'Chair (ETB)')}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={chairTarget}
+                  onChange={(e) => setChairTarget(Number(e.target.value))}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                {getText(lang, 'አውቶማቲክ የዘገየ ቅጣት (ETB/ወር)', 'Auto Late Penalty Fee (ETB/mo)')}
-              </label>
-              <input
-                type="number"
-                min={0}
-                value={latePenaltyFee}
-                onChange={(e) => setLatePenaltyFee(Number(e.target.value))}
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-200 rounded-lg"
-              />
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  {getText(lang, 'ነባሪ ወርሃዊ (ETB)', 'Default Monthly (ETB)')}
+                </label>
+                <input
+                  type="number"
+                  min={10}
+                  value={monthlyFee}
+                  onChange={(e) => setMonthlyFee(Number(e.target.value))}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  {getText(lang, 'የዘገየ ቅጣት (ETB/ወር)', 'Late Penalty (ETB/mo)')}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={latePenaltyFee}
+                  onChange={(e) => setLatePenaltyFee(Number(e.target.value))}
+                  className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="p-3 bg-amber-50/70 border border-[#D97706]/30 rounded-lg space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-[#064E3B] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoPenaltyEnabled}
+                    onChange={(e) => setAutoPenaltyEnabled(e.target.checked)}
+                    className="rounded border-slate-300 text-[#064E3B]"
+                  />
+                  <span>
+                    {getText(
+                      lang,
+                      'በኢትዮጵያ ቀን አቆጣጠር ራስ-ሰር ቅጣት አንቃ',
+                      'Enable Ethiopian Calendar Auto-Penalty'
+                    )}
+                  </span>
+                </label>
+                <input
+                  type="text"
+                  value={penaltyStartMonthKey}
+                  onChange={(e) => setPenaltyStartMonthKey(e.target.value)}
+                  placeholder="EC-2019-01"
+                  title="Penalty Start Month (e.g. EC-2019-01)"
+                  className="w-28 px-2 py-1 text-xs font-mono font-bold border border-slate-200 rounded bg-white text-center"
+                />
+              </div>
+              <p className="text-[11px] text-slate-600 leading-snug">
+                {getText(
+                  lang,
+                  `እስከ ነሀሴ 2018 ዓ.ም (EC-2018-12) ቅጣት 0 ብር ነው። ከ ${formatMonthLabel(penaltyStartMonthKey || 'EC-2019-01', 'am')} ጀምሮ ወሩ ካለቀ በኋላ ከቀጣዩ ወር ቀን 1 ጀምሮ ላልተከፈለ እያንዳንዱ ወር ቅጣት በራስ-ሰር ይሰላል።`,
+                  `0 ETB through Nehase 2018 E.C. Starting ${formatMonthLabel(penaltyStartMonthKey || 'EC-2019-01', 'en')}, each unpaid month accrues late penalty from Day 1 of the following Ethiopian month.`
+                )}
+              </p>
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -863,37 +1001,147 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
             </button>
           </form>
 
-          <div className="pt-3 border-t border-slate-100 space-y-2">
-            <label className="block text-xs font-semibold text-slate-700">
-              {getText(lang, 'ንቁ የክፍያ ወር ጨምር (YYYY-MM)', 'Add Active Billing Cycle')}
-            </label>
-            <div className="flex gap-2">
+          {/* Dynamic Rate Timeline Periods (Preserves Historical Rates) */}
+          <div className="pt-3 border-t border-slate-100 space-y-2.5">
+            <p className="text-xs font-bold text-[#064E3B]">
+              {getText(
+                lang,
+                'የወርሃዊ መዋጮ የጊዜ ሰሌዳ (Historical & Future Rates)',
+                'Monthly Rate Timeline (Past Rates Preserved)'
+              )}
+            </p>
+            <div className="space-y-1.5">
+              {(effectiveConfig.rateTimeline || []).map((rp) => (
+                <div
+                  key={rp.id}
+                  className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between text-[11px]"
+                >
+                  <span className="font-semibold text-slate-800">
+                    {getText(lang, rp.labelAm, rp.labelEn)}
+                  </span>
+                  <span className="font-mono font-bold text-[#064E3B]">
+                    {formatETB(rp.monthlyRate, lang)}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 pt-1">
               <input
-                type="month"
-                value={newBillingMonth}
-                onChange={(e) => setNewBillingMonth(e.target.value)}
-                className="flex-1 px-3 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+                type="text"
+                value={rateStartMonth}
+                onChange={(e) => setRateStartMonth(e.target.value)}
+                placeholder="EC-2019-04"
+                className="px-2 py-1 text-xs font-mono border border-slate-200 rounded"
+              />
+              <input
+                type="number"
+                min={10}
+                value={rateAmount}
+                onChange={(e) => setRateAmount(Number(e.target.value))}
+                placeholder="New ETB/mo"
+                className="px-2 py-1 text-xs font-mono border border-slate-200 rounded"
+              />
+              <input
+                type="text"
+                value={rateLabelAm}
+                onChange={(e) => setRateLabelAm(e.target.value)}
+                placeholder={getText(lang, 'መግለጫ (አማርኛ)', 'Label (Amharic)')}
+                className="px-2 py-1 text-xs border border-slate-200 rounded"
               />
               <button
                 type="button"
                 onClick={() => {
-                  if (
-                    !newBillingMonth ||
-                    state.billingConfig.activeBillingMonths.includes(newBillingMonth)
-                  )
-                    return;
+                  if (!/^EC-\d{4}-\d{2}$/i.test(rateStartMonth.trim())) return;
+                  const cleanStart = rateStartMonth.trim().toUpperCase();
+                  const newPeriod: MonthlyRatePeriod = {
+                    id: `rate-${Date.now()}`,
+                    labelAm:
+                      rateLabelAm.trim() ||
+                      `${formatMonthLabel(cleanStart, 'am')} ጀምሮ (${rateAmount} ብር/ወር)`,
+                    labelEn:
+                      rateLabelEn.trim() ||
+                      `${formatMonthLabel(cleanStart, 'en')} onwards (${rateAmount} ETB/mo)`,
+                    startMonthKey: cleanStart,
+                    monthlyRate: Math.max(10, Number(rateAmount) || 200),
+                  };
                   onUpdateBillingConfig({
-                    ...state.billingConfig,
+                    ...effectiveConfig,
+                    rateTimeline: [
+                      ...(effectiveConfig.rateTimeline || []),
+                      newPeriod,
+                    ],
+                  });
+                  setRateLabelAm('');
+                  setRateLabelEn('');
+                  setActionNotice(
+                    getText(
+                      lang,
+                      `አዲስ ወርሃዊ ተመን ከ ${cleanStart} ጀምሮ ታክሏል።`,
+                      `Added new monthly rate starting ${cleanStart}.`
+                    )
+                  );
+                }}
+                className="px-3 py-1 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-semibold rounded cursor-pointer"
+              >
+                {getText(lang, '+ አዲስ ተመን ጨምር', '+ Add Rate Period')}
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-3 border-t border-slate-100 space-y-2">
+            <label className="block text-xs font-semibold text-slate-700">
+              {getText(lang, 'ንቁ የኢትዮጵያ ወር ጨምር (EC Month)', 'Add Active Ethiopian Calendar Month')}
+            </label>
+            <div className="flex gap-2">
+              <input
+                type="number"
+                min={2017}
+                max={2030}
+                value={newEcYear}
+                onChange={(e) => setNewEcYear(e.target.value)}
+                className="w-20 px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg"
+              />
+              <select
+                value={newEcMonth}
+                onChange={(e) => setNewEcMonth(e.target.value)}
+                className="flex-1 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+              >
+                {[
+                  '01',
+                  '02',
+                  '03',
+                  '04',
+                  '05',
+                  '06',
+                  '07',
+                  '08',
+                  '09',
+                  '10',
+                  '11',
+                  '12',
+                ].map((m) => (
+                  <option key={m} value={m}>
+                    {formatMonthLabel(`EC-${newEcYear}-${m}`, lang)}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  const key = `EC-${newEcYear}-${newEcMonth}`;
+                  if (effectiveConfig.activeBillingMonths.includes(key)) return;
+                  onUpdateBillingConfig({
+                    ...effectiveConfig,
                     activeBillingMonths: [
-                      ...state.billingConfig.activeBillingMonths,
-                      newBillingMonth,
-                    ].sort(),
+                      ...effectiveConfig.activeBillingMonths,
+                      key,
+                    ].sort(compareEcMonthKeys),
                   });
                   setActionNotice(
                     getText(
                       lang,
-                      `አዲስ የክፍያ ወር ${newBillingMonth} ታክሏል።`,
-                      `Added billing month ${newBillingMonth}.`
+                      `አዲስ የክፍያ ወር ${formatMonthLabel(key, 'am')} ታክሏል።`,
+                      `Added billing month ${formatMonthLabel(key, 'en')}.`
                     )
                   );
                 }}
@@ -903,7 +1151,9 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
               </button>
             </div>
             <p className="text-[11px] font-mono text-slate-500">
-              {state.billingConfig.activeBillingMonths.join(' · ')}
+              {effectiveConfig.activeBillingMonths
+                .map((m) => formatMonthLabel(m, lang))
+                .join(' · ')}
             </p>
           </div>
 
@@ -982,7 +1232,184 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
       </div>
       )}
 
-      {/* 3. Historical Excel / CSV Data Migration Tool */}
+      {/* 2B. On-Demand Ethiopian Calendar Penalty Inspector */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Calendar className="w-4 h-4 text-[#D97706]" />
+              <h3 className="text-sm font-bold text-[#064E3B]">
+                {getText(
+                  lang,
+                  'የኢትዮጵያ ቀን አቆጣጠር የቅጣት ስሌት መመርመሪያ (Meskerem 2019+)',
+                  'Ethiopian Calendar Penalty Inspector (Meskerem 2019+)'
+                )}
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {getText(
+                lang,
+                `ዛሬ: ${ethToday.formattedAm} · እስከ ነሀሴ 2018 ዓ.ም (0 ብር ቅጣት) · ከመስከረም 2019 ጀምሮ የቀጣዩ ወር ቀን 1 ሲገባ ${effectiveConfig.latePenaltyFee} ብር/ወር`,
+                `Today: ${ethToday.formattedEn} · Grace through Nehase 2018 (0 ETB) · ${effectiveConfig.latePenaltyFee} ETB/mo from Day 1 of next EC month starting Meskerem 2019`
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowPenaltyInspector((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-200 hover:bg-slate-50 text-[#064E3B] text-xs font-bold rounded-lg cursor-pointer shrink-0"
+          >
+            {showPenaltyInspector ? (
+              <EyeOff className="w-3.5 h-3.5 text-[#D97706]" />
+            ) : (
+              <Eye className="w-3.5 h-3.5 text-[#047857]" />
+            )}
+            <span>
+              {showPenaltyInspector
+                ? getText(lang, 'መመርመሪያ ደብቅ', 'Hide Inspector')
+                : getText(lang, 'የአባል ቅጣት ስሌት መርምር', 'Inspect Member Penalty')}
+            </span>
+          </button>
+        </div>
+
+        {showPenaltyInspector && (() => {
+          const matchingMembers = state.members.filter((m) => {
+            const q = inspectorSearch.trim().toLowerCase();
+            if (!q) return true;
+            return (
+              m.fullNameAm.toLowerCase().includes(q) ||
+              m.fullNameEn.toLowerCase().includes(q) ||
+              m.memberCode.toLowerCase().includes(q)
+            );
+          });
+          const inspectedMember =
+            matchingMembers.find((m) => m.id === inspectorMemberId) ||
+            matchingMembers[0] ||
+            state.members[0];
+          if (!inspectedMember) return null;
+          const fin = computeMemberFinancials(inspectedMember, state);
+
+          return (
+            <div className="pt-4 border-t border-slate-100 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={inspectorSearch}
+                    onChange={(e) => setInspectorSearch(e.target.value)}
+                    placeholder={COPY[lang].searchPlaceholder}
+                    className="w-full pl-8 pr-3 py-2 text-xs border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <select
+                  value={inspectedMember.id}
+                  onChange={(e) => setInspectorMemberId(e.target.value)}
+                  className="px-3 py-2 text-xs font-semibold border border-slate-200 rounded-lg bg-white"
+                >
+                  {matchingMembers.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.memberCode} — {getText(lang, m.fullNameAm, m.fullNameEn)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <p className="text-[11px] text-slate-500">
+                    {getText(lang, 'የኢትዮጵያ ቀን', 'Current EC Date')}
+                  </p>
+                  <p className="font-bold text-[#064E3B] mt-0.5">
+                    {formatEthiopianDate(fin.ethToday, lang)}
+                  </p>
+                </div>
+                <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-lg">
+                  <p className="text-[11px] text-emerald-800">
+                    {getText(lang, 'ከቅጣት ነፃ (እስከ ነሀሴ 2018)', 'Grace Unpaid (≤2018-12)')}
+                  </p>
+                  <p className="font-mono font-bold text-emerald-900 mt-0.5">
+                    {fin.graceUnpaidMonths.length} {getText(lang, 'ወራት (0 ብር)', 'mos (0 ETB)')}
+                  </p>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <p className="text-[11px] text-slate-500">
+                    {getText(lang, 'የአሁኑ ወር ሁኔታ', 'Current EC Month')}
+                  </p>
+                  <p className="font-bold text-slate-800 mt-0.5">
+                    {fin.currentMonthUnpaid
+                      ? getText(
+                          lang,
+                          `${fin.ethToday.monthNameAm} (ገና ቅጣት የለም)`,
+                          `${fin.ethToday.monthNameEn} (0 penalty yet)`
+                        )
+                      : getText(lang, 'ተከፍሏል', 'Settled')}
+                  </p>
+                </div>
+                <div className="p-3 bg-amber-50/80 border border-[#D97706]/40 rounded-lg">
+                  <p className="text-[11px] text-[#D97706]">
+                    {getText(lang, 'ጠቅላላ የ2019+ ራስ-ሰር ቅጣት', 'Total Auto-Penalty (2019+)')}
+                  </p>
+                  <p className="font-mono font-bold text-red-700 text-sm mt-0.5">
+                    {formatETB(fin.autoPenaltyDue, lang)} ({fin.penalizedMonths.length} ×{' '}
+                    {fin.penaltyPerMonth})
+                  </p>
+                </div>
+              </div>
+
+              {fin.penaltyBreakdownItems.length > 0 ? (
+                <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[#064E3B] font-bold">
+                        <th className="py-2 px-3">{getText(lang, 'የኢትዮጵያ ወር', 'EC Month')}</th>
+                        <th className="py-2 px-3 text-right">{getText(lang, 'ተመን', 'Rate')}</th>
+                        <th className="py-2 px-3 text-right">{getText(lang, 'የተከፈለ', 'Paid')}</th>
+                        <th className="py-2 px-3 text-right">{getText(lang, 'ቀሪ', 'Remaining')}</th>
+                        <th className="py-2 px-3 text-right">{getText(lang, 'ቅጣት', 'Penalty')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {fin.penaltyBreakdownItems.map((it) => (
+                        <tr key={it.monthKey}>
+                          <td className="py-2 px-3 font-semibold text-slate-900">
+                            {formatMonthLabel(it.monthKey, lang)}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono">{it.rate}</td>
+                          <td className="py-2 px-3 text-right font-mono text-[#047857]">{it.paid}</td>
+                          <td className="py-2 px-3 text-right font-mono text-[#D97706]">{it.remaining}</td>
+                          <td className="py-2 px-3 text-right font-mono font-bold text-red-700">
+                            +{formatETB(it.penalty, lang)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <p className="text-xs text-[#047857] font-semibold">
+                  {getText(
+                    lang,
+                    'ለዚህ አባል ከመስከረም 2019 ጀምሮ በቀን 1+ የዘገየ ወርሃዊ ቅጣት የለም (0 ብር)።',
+                    'Zero late penalties accrued from Meskerem 2019 onwards for this member (0 ETB).'
+                  )}
+                </p>
+              )}
+            </div>
+          );
+        })()}
+      </section>
+
+      {/* 3. Fast Contribution Ledger Bulk Grid */}
+      <ContributionBulkGrid
+        lang={lang}
+        state={state}
+        onBulkSaveContributions={onBulkSaveContributions}
+        onOpenMemberEdit={(m) => setEditingMember(m)}
+        onNotice={setActionNotice}
+      />
+
+      {/* 4. Historical Excel / CSV Data Migration Tool */}
       <ExcelMigrationTool
         lang={lang}
         existingMembers={state.members}

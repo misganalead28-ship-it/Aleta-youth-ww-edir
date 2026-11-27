@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   Banknote,
+  BellRing,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -8,19 +9,28 @@ import {
   Plus,
   Receipt,
   Search,
+  Table2,
   XCircle,
 } from 'lucide-react';
 import {
   BankReconciliation,
+  ContributionLedger,
   EdirState,
   Language,
   MemberRecord,
+  PaymentReceipt,
   SpecialContribution,
 } from '../types';
 import { COPY, formatETB, getText } from '../i18n';
 import { computeTreasurySummary } from '../utils/billing';
+import { ContributionBulkGrid } from './ContributionBulkGrid';
+import { EditMemberModal } from './EditMemberModal';
 
-type CashierTab = 'verify_receipts' | 'execute_payouts' | 'bank_reconciliation';
+type CashierTab =
+  | 'verify_receipts'
+  | 'contribution_ledger'
+  | 'execute_payouts'
+  | 'bank_reconciliation';
 
 interface CashierModuleProps {
   lang: Language;
@@ -38,7 +48,32 @@ interface CashierModuleProps {
   onSaveReconciliation: (
     rec: Omit<BankReconciliation, 'id' | 'createdAt'>
   ) => void;
+  onBulkSaveContributions: (
+    updates: { memberId: string; contributions: ContributionLedger }[]
+  ) => void;
+  onUpdateMember: (updatedMember: MemberRecord, changeSummary: string) => void;
+  onSendPaymentReminder?: (target: 'all_overdue' | string) => number;
 }
+
+const receiptTypeLabel = (
+  pt: PaymentReceipt['paymentType'],
+  lang: Language
+): string => {
+  switch (pt) {
+    case 'founding':
+      return getText(lang, 'መመስረቻ', 'Founding');
+    case 'tent':
+      return getText(lang, 'ድንኳን', 'Tent');
+    case 'chair':
+      return getText(lang, 'ወንበር', 'Chair');
+    case 'special':
+      return getText(lang, 'ልዩ መዋጮ', 'Special');
+    case 'penalty_settlement':
+      return getText(lang, 'ቅጣት', 'Penalty');
+    default:
+      return getText(lang, 'ወርሃዊ', 'Monthly');
+  }
+};
 
 export const CashierModule: React.FC<CashierModuleProps> = ({
   lang,
@@ -48,9 +83,13 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
   onCreateSpecialContribution,
   onExecuteDisbursement,
   onSaveReconciliation,
+  onBulkSaveContributions,
+  onUpdateMember,
+  onSendPaymentReminder,
 }) => {
   const [tab, setTab] = useState<CashierTab>('verify_receipts');
   const [feedback, setFeedback] = useState('');
+  const [editingMember, setEditingMember] = useState<MemberRecord | null>(null);
 
   // Verify receipts (No unsolicited list!)
   const [receiptSearch, setReceiptSearch] = useState('');
@@ -106,29 +145,34 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
   }[] = [
     {
       id: 'verify_receipts',
-      label: getText(lang, 'ደረሰኝ ማረጋገጫ', 'Verify Member Payment Receipts'),
+      label: getText(lang, 'ደረሰኝ ማረጋገጫ', 'Verify Receipts'),
       icon: <Receipt className="w-4 h-4" />,
       badge: pendingReceipts.length,
     },
     {
+      id: 'contribution_ledger',
+      label: getText(lang, 'የመዋጮ መዝገብ', 'Contribution Ledger'),
+      icon: <Table2 className="w-4 h-4" />,
+    },
+    {
       id: 'execute_payouts',
-      label: getText(lang, 'ክፍያ መፈጸም', 'Execute Authorized Disbursements'),
+      label: getText(lang, 'ክፍያ መፈጸም', 'Execute Payouts'),
       icon: <Banknote className="w-4 h-4" />,
       badge: authorizedPayouts.length,
     },
     {
       id: 'bank_reconciliation',
-      label: getText(lang, 'የባንክ ባላንስ ግምገማ', 'Bank Balance Reconciliation'),
+      label: getText(lang, 'የባንክ ባላንስ ግምገማ', 'Bank Reconciliation'),
       icon: <Landmark className="w-4 h-4" />,
     },
   ];
 
   return (
     <div className="space-y-6">
-      {/* 3 Exclusive Cashier Action Buttons */}
+      {/* 4 Exclusive Cashier Action Buttons */}
       <nav
         aria-label="Cashier Actions"
-        className="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+        className="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5"
       >
         {buttons.map((btn) => {
           const active = tab === btn.id;
@@ -213,6 +257,37 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                 />
               </div>
               <div className="flex flex-wrap gap-2">
+                {onSendPaymentReminder && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sentCount = onSendPaymentReminder('all_overdue');
+                      setFeedback(
+                        sentCount > 0
+                          ? getText(
+                              lang,
+                              `ለ ${sentCount} ያልከፈሉ / ቅጣት ላለባቸው አባላት የክፍያ ማሳወቂያ (In-App / Push — ያለ ኢሜይል) ተልኳል።`,
+                              `Sent in-app & push payment/penalty reminder to ${sentCount} member(s) with unpaid dues (zero email sent).`
+                            )
+                          : getText(
+                              lang,
+                              'በአሁኑ ጊዜ ቀሪ ወርሃዊ ክፍያ ወይም ቅጣት ያለበት አባል የለም።',
+                              'No members currently have unpaid monthly dues or penalties.'
+                            )
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    <BellRing className="w-3.5 h-3.5 text-[#F59E0B]" />
+                    <span>
+                      {getText(
+                        lang,
+                        'የክፍያ/ቅጣት ማሳወቂያ ላክ (Push)',
+                        'Send Payment Reminder (Push)'
+                      )}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowSpecialForm((v) => !v)}
@@ -342,7 +417,10 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                   </p>
                   <p className="text-xs text-slate-600 mt-0.5 font-mono">
                     {formatETB(pendingReceipts[0].amount, lang)} ·{' '}
-                    {pendingReceipts[0].channel} · Ref:{' '}
+                    <span className="font-sans font-bold text-[#D97706]">
+                      {receiptTypeLabel(pendingReceipts[0].paymentType, lang)}
+                    </span>{' '}
+                    · {pendingReceipts[0].channel} · Ref:{' '}
                     {pendingReceipts[0].referenceNumber}
                   </p>
                 </div>
@@ -396,7 +474,10 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                           </span>
                         </p>
                         <p className="text-xs text-slate-600 font-mono">
-                          {r.channel} · Ref: {r.referenceNumber} · {r.paymentDate} ·{' '}
+                          <span className="font-sans font-bold text-[#D97706]">
+                            {receiptTypeLabel(r.paymentType, lang)}
+                          </span>{' '}
+                          · {r.channel} · Ref: {r.referenceNumber} · {r.paymentDate} ·{' '}
                           {COPY[lang][r.status]}
                         </p>
                       </div>
@@ -427,7 +508,20 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
         </div>
       )}
 
-      {/* 2. EXECUTE AUTHORIZED DISBURSEMENTS */}
+      {/* 2. CONTRIBUTION LEDGER (BULK GRID + PER-MEMBER EDITOR) */}
+      {tab === 'contribution_ledger' && (
+        <div className="space-y-6">
+          <ContributionBulkGrid
+            lang={lang}
+            state={state}
+            onBulkSaveContributions={onBulkSaveContributions}
+            onOpenMemberEdit={(m) => setEditingMember(m)}
+            onNotice={(msg) => setFeedback(msg)}
+          />
+        </div>
+      )}
+
+      {/* 3. EXECUTE AUTHORIZED DISBURSEMENTS */}
       {tab === 'execute_payouts' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -760,6 +854,27 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
             </div>
           </section>
         </div>
+      )}
+
+      {editingMember && (
+        <EditMemberModal
+          lang={lang}
+          member={editingMember}
+          canEditRoleAndAccess={false}
+          billingConfig={state.billingConfig}
+          onClose={() => setEditingMember(null)}
+          onSave={(updatedMember, changeSummary) => {
+            onUpdateMember(updatedMember, changeSummary);
+            setEditingMember(null);
+            setFeedback(
+              getText(
+                lang,
+                `የ${updatedMember.fullNameAm} መዋጮ መዝገብ ተዘምኗል።`,
+                `Updated contribution ledger for ${updatedMember.fullNameEn}.`
+              )
+            );
+          }}
+        />
       )}
     </div>
   );

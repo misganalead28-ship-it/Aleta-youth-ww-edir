@@ -11,6 +11,7 @@ import {
   BenefitRule,
   BillingConfig,
   ClearTestDataOptions,
+  ContributionLedger,
   EdirState,
   ExcelMigrationResult,
   ExcelMigrationRowInput,
@@ -44,6 +45,9 @@ interface AuditorAdminModuleProps {
   onUpdateBillingConfig: (config: BillingConfig) => void;
   onUpdateBenefitRule: (rule: BenefitRule) => void;
   onUpdateMember: (updatedMember: MemberRecord, changeSummary: string) => void;
+  onBulkSaveContributions: (
+    updates: { memberId: string; contributions: ContributionLedger }[]
+  ) => void;
   onClearTestData: (
     options: ClearTestDataOptions
   ) => Promise<{ ok: boolean; error?: string }>;
@@ -65,6 +69,7 @@ export const AuditorAdminModule: React.FC<AuditorAdminModuleProps> = ({
   onUpdateBillingConfig,
   onUpdateBenefitRule,
   onUpdateMember,
+  onBulkSaveContributions,
   onClearTestData,
   onMigrateExcelMembers,
   onActivateGoLive,
@@ -315,6 +320,7 @@ export const AuditorAdminModule: React.FC<AuditorAdminModuleProps> = ({
           onUpdateBillingConfig={onUpdateBillingConfig}
           onUpdateBenefitRule={onUpdateBenefitRule}
           onUpdateMember={onUpdateMember}
+          onBulkSaveContributions={onBulkSaveContributions}
           onClearTestData={onClearTestData}
           onMigrateExcelMembers={onMigrateExcelMembers}
           onActivateGoLive={onActivateGoLive}

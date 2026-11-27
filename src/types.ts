@@ -58,6 +58,32 @@ export interface MemberRecord {
   legacyPaidBalance?: number;
   legacyBalanceDueAdjustment?: number;
   legacyImportNote?: string;
+  contributions?: ContributionLedger;
+}
+
+export type ContributionStatus = 'paid_full' | 'partial' | 'unpaid';
+
+export interface ContributionLedger {
+  foundingPaid: number;
+  tentPaid: number;
+  chairPaid: number;
+  monthlyPayments: Record<string, number>;
+  lastUpdatedAt?: string;
+}
+
+export interface MonthlyRatePeriod {
+  id: string;
+  labelAm: string;
+  labelEn: string;
+  startMonthKey: string; // e.g. 'EC-2017-04'
+  endMonthKey?: string; // inclusive, e.g. 'EC-2017-12'; omitted = onwards
+  monthlyRate: number;
+}
+
+export interface ContributionTargets {
+  foundingFee: number; // 1000 ETB
+  tentFee: number; // 3000 ETB
+  chairFee: number; // 1300 ETB
 }
 
 export interface SpecialContribution {
@@ -78,7 +104,13 @@ export interface PaymentReceipt {
   memberCode: string;
   memberNameAm: string;
   memberNameEn: string;
-  paymentType: 'monthly' | 'special' | 'penalty_settlement';
+  paymentType:
+    | 'monthly'
+    | 'founding'
+    | 'tent'
+    | 'chair'
+    | 'special'
+    | 'penalty_settlement';
   targetMonths?: string[];
   specialContributionId?: string;
   amount: number;
@@ -326,14 +358,41 @@ export interface GoLiveMeta {
   wentLiveBy?: string;
 }
 
+export interface EdirNotification {
+  id: string;
+  recipientMemberId: string | 'all_members' | 'all_committee' | Role;
+  category:
+    | 'payment_reminder'
+    | 'penalty_alert'
+    | 'receipt_status'
+    | 'announcement'
+    | 'meeting'
+    | 'directive'
+    | 'emergency';
+  priority: 'normal' | 'urgent';
+  titleAm: string;
+  titleEn: string;
+  bodyAm: string;
+  bodyEn: string;
+  createdAt: string;
+  createdBy: string;
+  actorRole?: Role;
+  readByMemberIds: string[];
+  actionTab?: 'status_id' | 'pay_receipt' | 'family_requests' | 'records_alerts';
+}
+
 export interface BillingConfig {
   monthlyFee: number;
   latePenaltyFee: number;
-  activeBillingMonths: string[]; // e.g., ['2026-06', ..., '2026-11']
+  penaltyStartMonthKey?: string; // Default: 'EC-2019-01' (Grace period through Nehase 2018 E.C.)
+  autoPenaltyEnabled?: boolean; // Default: true
+  activeBillingMonths: string[]; // e.g., ['EC-2017-04', ..., 'EC-2019-03']
   openingBalance: number;
   cbeAccountNumber?: string;
   cbeAccountName?: string;
   coopAccountNumber?: string;
+  contributionTargets?: ContributionTargets;
+  rateTimeline?: MonthlyRatePeriod[];
   goLiveMeta?: GoLiveMeta;
 }
 
@@ -355,6 +414,7 @@ export interface EdirState {
   reconciliations: BankReconciliation[];
   auditLogs: AuditLogEntry[];
   polls: EdirPoll[];
+  notifications: EdirNotification[];
   billingConfig: BillingConfig;
 }
 
@@ -379,6 +439,30 @@ export interface ExcelMigrationRowInput {
   legacyBalanceDueAdjustment?: number;
   legacyImportNote?: string;
   familyMembers?: FamilyMember[];
+  foundingPaid?: number;
+  tentPaid?: number;
+  chairPaid?: number;
+  paid2017Monthly?: number;
+  paid2018Monthly?: number;
+  monthlyPayments?: Record<string, number>;
+  mappedFields?: {
+    foundingPaid?: boolean;
+    tentPaid?: boolean;
+    chairPaid?: boolean;
+    paid2017Monthly?: boolean;
+    paid2018Monthly?: boolean;
+    paidMonths?: boolean;
+    legacyPaidBalance?: boolean;
+    legacyBalanceDueAdjustment?: boolean;
+    phone?: boolean;
+    email?: boolean;
+    residenceZone?: boolean;
+    city?: boolean;
+    kebele?: boolean;
+    joinedDate?: boolean;
+    familyMembers?: boolean;
+    legacyImportNote?: boolean;
+  };
 }
 
 export interface ExcelMigrationResult {

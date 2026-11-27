@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  BellRing,
   BookOpen,
   CreditCard,
   Globe,
@@ -29,9 +30,11 @@ import {
   BillingConfig,
   ClearTestDataOptions,
   CommitteeDirective,
+  ContributionLedger,
   DisbursementRequest,
   DocumentArchiveItem,
   EdirAsset,
+  EdirNotification,
   EdirPoll,
   EdirRequest,
   EdirState,
@@ -47,7 +50,7 @@ import {
   Role,
   SpecialContribution,
 } from './types';
-import { COPY, ORG_NAME, ROLE_LABELS, getText } from './i18n';
+import { COPY, ORG_NAME, ROLE_LABELS, formatETB, formatMonthLabel, getText } from './i18n';
 import {
   COMMITTEE_MEMBER_IDS,
   broadcastLiveAlert,
@@ -62,7 +65,23 @@ import {
   syncFullStateToFirestore,
   testFirebaseConnection,
 } from './services/edirStore';
+import {
+  allocateMonthlyPayments,
+  compareEcMonthKeys,
+  computeMemberFinancials,
+  derivePaidMonthsFromLedger,
+  getEffectiveBillingConfig,
+  getMemberContributionLedger,
+  getMonthlyRateForEcMonth,
+} from './utils/billing';
 import { DEFAULT_TEMP_PASSWORD, hashPassword } from './utils/password';
+import {
+  FeedNotificationItem,
+  isNotificationForUser,
+  markAllLocalNotifsRead,
+  markLocalNotifRead,
+  showBrowserPushNotification,
+} from './utils/pushNotifications';
 import { GoogleAuthPayload, LoginView } from './components/LoginView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { ChairmanModule } from './components/ChairmanModule';
@@ -78,6 +97,7 @@ import {
 } from './components/MemberSelfServicePortal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { NotificationBell } from './components/NotificationBell';
 
 const isItSystemAdmin = (user: MemberRecord | null): boolean =>
   Boolean(user && (user.role === 'auditor' || user.isItAdmin));
@@ -92,6 +112,7 @@ export default function App() {
 
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [forcePasswordChange, setForcePasswordChange] = useState(false);
+  const [liveToast, setLiveToast] = useState<EdirNotification | null>(null);
 
   const [firebaseStatus, setFirebaseStatus] = useState<{
     connected: boolean;
@@ -191,6 +212,19 @@ export default function App() {
     });
   };
 
+  const dispatchInAppAndPushNotification = (notif: EdirNotification) => {
+    persistCollectionDoc('notifications', notif);
+    broadcastLiveAlert('notification', notif as unknown as Record<string, unknown>);
+    if (currentUser && isNotificationForUser(notif, currentUser)) {
+      setLiveToast(notif);
+      showBrowserPushNotification(
+        getText(lang, notif.titleAm, notif.titleEn),
+        getText(lang, notif.bodyAm, notif.bodyEn),
+        notif.id
+      );
+    }
+  };
+
   const handleLoginSuccess = (
     member: MemberRecord,
     usedDefaultTemp = false
@@ -205,6 +239,22 @@ export default function App() {
     } else {
       setForcePasswordChange(false);
       setShowChangePassword(false);
+    }
+    const fin = computeMemberFinancials(member, state);
+    if (fin.autoPenaltyDue > 0) {
+      showBrowserPushNotification(
+        getText(
+          lang,
+          `የዘገየ ክፍያ ማስታወሻ (${formatETB(fin.autoPenaltyDue, 'am')})`,
+          `Late Penalty Alert (${formatETB(fin.autoPenaltyDue, 'en')})`
+        ),
+        getText(
+          lang,
+          `ከመስከረም 2019 ጀምሮ ${fin.penalizedMonths.length} ያልተከፈሉ ወራት አሉ።`,
+          `${fin.penalizedMonths.length} unpaid month(s) since Meskerem 2019 E.C.`
+        ),
+        `login-penalty-${member.id}`
+      );
     }
   };
 
@@ -306,7 +356,7 @@ export default function App() {
         residenceCityAm: 'አለታ ወንዶ',
         residenceCityEn: 'Aleta Wondo',
         joinedDate: new Date().toISOString().slice(0, 10),
-        paidMonths: state.billingConfig.activeBillingMonths,
+        paidMonths: [],
         familyMembers: [],
         registeredBy: 'IT System Admin Provisioning',
         approvedBy: 'System Admin',
@@ -449,18 +499,35 @@ export default function App() {
   const handleSubmitEmergency = (
     payload: Omit<EmergencyAlert, 'id' | 'status' | 'createdAt'>
   ) => {
+    const nowStamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
     const newAlert: EmergencyAlert = {
       ...payload,
       id: `emg-${Date.now()}`,
       status: 'active',
-      createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+      createdAt: nowStamp,
+    };
+    const notif: EdirNotification = {
+      id: `notif-emg-${Date.now()}`,
+      recipientMemberId: 'all_committee',
+      category: 'emergency',
+      priority: 'urgent',
+      titleAm: `አስቸኳይ ማሳወቂያ፡ ${payload.memberNameAm}`,
+      titleEn: `Urgent Alert: ${payload.memberNameEn}`,
+      bodyAm: `${payload.relationAffected} · ${payload.location} — ${payload.message}`,
+      bodyEn: `${payload.relationAffected} · ${payload.location} — ${payload.message}`,
+      createdAt: nowStamp,
+      createdBy: payload.memberNameEn,
+      readByMemberIds: [],
+      actionTab: 'records_alerts',
     };
     persistCollectionDoc('emergencies', newAlert);
     broadcastLiveAlert('emergency', newAlert as unknown as Record<string, unknown>);
+    dispatchInAppAndPushNotification(notif);
     commitState(
       (prev) => ({
         ...prev,
         emergencies: [newAlert, ...prev.emergencies],
+        notifications: [notif, ...(prev.notifications || [])],
       }),
       {
         action: 'EMERGENCY_ALERT_SENT',
@@ -620,15 +687,35 @@ export default function App() {
   const handleIssueDirective = (
     d: Omit<CommitteeDirective, 'id' | 'issuedAt' | 'status'>
   ) => {
+    const today = new Date().toISOString().slice(0, 10);
     const newDir: CommitteeDirective = {
       ...d,
       id: `dir-${Date.now()}`,
-      issuedAt: new Date().toISOString().slice(0, 10),
+      issuedAt: today,
       status: 'open',
     };
+    const notif: EdirNotification = {
+      id: `notif-dir-${Date.now()}`,
+      recipientMemberId: d.targetRole,
+      category: 'directive',
+      priority: 'normal',
+      titleAm: `የሰብሳቢ መመሪያ፡ ${d.titleAm}`,
+      titleEn: `Chairman Directive: ${d.titleEn}`,
+      bodyAm: d.instructionAm,
+      bodyEn: d.instructionEn,
+      createdAt: today,
+      createdBy: d.issuedBy,
+      actorRole: currentUser?.role,
+      readByMemberIds: [],
+    };
     persistCollectionDoc('directives', newDir);
+    dispatchInAppAndPushNotification(notif);
     commitState(
-      (prev) => ({ ...prev, directives: [newDir, ...prev.directives] }),
+      (prev) => ({
+        ...prev,
+        directives: [newDir, ...prev.directives],
+        notifications: [notif, ...(prev.notifications || [])],
+      }),
       {
         action: 'DIRECTIVE_ISSUED',
         module: 'Executive Console',
@@ -1009,6 +1096,39 @@ export default function App() {
   ) => {
     const today = new Date().toISOString().slice(0, 10);
     const isVc = currentUser?.role === 'vice_chairman';
+    const existingReceipt = state.paymentReceipts.find((r) => r.id === receiptId);
+    let receiptNotif: EdirNotification | null = null;
+    if (existingReceipt) {
+      receiptNotif = {
+        id: `notif-rec-${Date.now()}`,
+        recipientMemberId: existingReceipt.memberId,
+        category: 'receipt_status',
+        priority: decision === 'rejected' ? 'urgent' : 'normal',
+        titleAm:
+          decision === 'verified'
+            ? `የክፍያ ደረሰኝ ተረጋግጧል (${formatETB(existingReceipt.amount, 'am')})`
+            : `የክፍያ ደረሰኝ ተመልሷል (${formatETB(existingReceipt.amount, 'am')})`,
+        titleEn:
+          decision === 'verified'
+            ? `Payment Receipt Verified (${formatETB(existingReceipt.amount, 'en')})`
+            : `Payment Receipt Rejected (${formatETB(existingReceipt.amount, 'en')})`,
+        bodyAm:
+          decision === 'verified'
+            ? `በ ${existingReceipt.channel} (Ref: ${existingReceipt.referenceNumber}) የላኩት ክፍያ በመዝገብዎ ላይ ተካቷል።`
+            : `በ ${existingReceipt.channel} (Ref: ${existingReceipt.referenceNumber}) የላኩት ደረሰኝ አልጸደቀም።${note ? ` ምክንያት: ${note}` : ''}`,
+        bodyEn:
+          decision === 'verified'
+            ? `Your ${existingReceipt.channel} receipt (Ref: ${existingReceipt.referenceNumber}) has been verified and credited to your ledger.`
+            : `Your ${existingReceipt.channel} receipt (Ref: ${existingReceipt.referenceNumber}) was rejected.${note ? ` Note: ${note}` : ''}`,
+        createdAt: today,
+        createdBy: currentUser?.fullNameEn || 'Cashier',
+        actorRole: currentUser?.role,
+        readByMemberIds: [],
+        actionTab: 'pay_receipt',
+      };
+      dispatchInAppAndPushNotification(receiptNotif);
+    }
+
     commitState(
       (prev) => {
         const target = prev.paymentReceipts.find((r) => r.id === receiptId);
@@ -1036,17 +1156,71 @@ export default function App() {
         let specialContributions = prev.specialContributions;
 
         if (decision === 'verified' && target) {
-          if (target.targetMonths && target.targetMonths.length > 0) {
+          const effConfig = getEffectiveBillingConfig(prev.billingConfig);
+          const isCategoryPayment =
+            target.paymentType === 'monthly' ||
+            target.paymentType === 'founding' ||
+            target.paymentType === 'tent' ||
+            target.paymentType === 'chair';
+
+          if (isCategoryPayment) {
             members = prev.members.map((m) => {
               if (m.id !== target.memberId) return m;
-              const merged = Array.from(
-                new Set([...m.paidMonths, ...target.targetMonths!])
+              const ledger = getMemberContributionLedger(m, effConfig);
+
+              if (target.paymentType === 'founding') {
+                ledger.foundingPaid =
+                  Math.round((ledger.foundingPaid + target.amount) * 100) / 100;
+              } else if (target.paymentType === 'tent') {
+                ledger.tentPaid =
+                  Math.round((ledger.tentPaid + target.amount) * 100) / 100;
+              } else if (target.paymentType === 'chair') {
+                ledger.chairPaid =
+                  Math.round((ledger.chairPaid + target.amount) * 100) / 100;
+              } else if (target.paymentType === 'monthly') {
+                let principal = Math.max(
+                  0,
+                  target.amount - (target.penaltyIncluded || 0)
+                );
+                const targetMos = (
+                  target.targetMonths && target.targetMonths.length > 0
+                    ? [...target.targetMonths]
+                    : [...effConfig.activeBillingMonths]
+                ).sort(compareEcMonthKeys);
+
+                for (let i = 0; i < targetMos.length && principal > 0; i++) {
+                  const mKey = targetMos[i];
+                  const rate = getMonthlyRateForEcMonth(mKey, effConfig);
+                  const curPaid = Math.max(
+                    0,
+                    Number(ledger.monthlyPayments[mKey]) || 0
+                  );
+                  const rem = Math.max(0, rate - curPaid);
+                  const creditAmt =
+                    i === targetMos.length - 1
+                      ? principal
+                      : Math.min(rem > 0 ? rem : rate, principal);
+                  ledger.monthlyPayments[mKey] =
+                    Math.round((curPaid + creditAmt) * 100) / 100;
+                  principal = Math.max(0, principal - creditAmt);
+                }
+              }
+
+              ledger.lastUpdatedAt = today;
+              const updatedPaidMonths = derivePaidMonthsFromLedger(
+                ledger,
+                effConfig
               );
-              const updatedMem = { ...m, paidMonths: merged };
+              const updatedMem: MemberRecord = {
+                ...m,
+                contributions: ledger,
+                paidMonths: updatedPaidMonths,
+              };
               persistCollectionDoc('members', updatedMem);
               return updatedMem;
             });
           }
+
           if (target.specialContributionId) {
             specialContributions = prev.specialContributions.map((sc) => {
               if (sc.id !== target.specialContributionId) return sc;
@@ -1061,7 +1235,15 @@ export default function App() {
             });
           }
         }
-        return { ...prev, paymentReceipts, members, specialContributions };
+        return {
+          ...prev,
+          paymentReceipts,
+          members,
+          specialContributions,
+          notifications: receiptNotif
+            ? [receiptNotif, ...(prev.notifications || [])]
+            : prev.notifications,
+        };
       },
       {
         action:
@@ -1081,17 +1263,35 @@ export default function App() {
   const handleCreateSpecialContribution = (
     payload: Omit<SpecialContribution, 'id' | 'createdAt' | 'paidMemberIds'>
   ) => {
+    const today = new Date().toISOString().slice(0, 10);
     const newSc: SpecialContribution = {
       ...payload,
       id: `spec-${Date.now()}`,
-      createdAt: new Date().toISOString().slice(0, 10),
+      createdAt: today,
       paidMemberIds: [],
     };
+    const notif: EdirNotification = {
+      id: `notif-spec-${Date.now()}`,
+      recipientMemberId: 'all_members',
+      category: 'payment_reminder',
+      priority: 'normal',
+      titleAm: `አዲስ ልዩ መዋጮ፡ ${payload.titleAm} (${formatETB(payload.amount, 'am')})`,
+      titleEn: `New Special Contribution: ${payload.titleEn} (${formatETB(payload.amount, 'en')})`,
+      bodyAm: `የመክፈያ ቀነ-ገደብ፡ ${payload.dueDate}። ክፍያዎን በCBE ወይም Coop አስገብተው ደረሰኝ ይላኩ።`,
+      bodyEn: `Due date: ${payload.dueDate}. Upload your receipt after paying via CBE or Coop.`,
+      createdAt: today,
+      createdBy: payload.createdBy,
+      actorRole: currentUser?.role,
+      readByMemberIds: [],
+      actionTab: 'pay_receipt',
+    };
     persistCollectionDoc('specialContributions', newSc);
+    dispatchInAppAndPushNotification(notif);
     commitState(
       (prev) => ({
         ...prev,
         specialContributions: [newSc, ...prev.specialContributions],
+        notifications: [notif, ...(prev.notifications || [])],
       }),
       {
         action: 'SPECIAL_CONTRIBUTION_CREATED',
@@ -1223,15 +1423,32 @@ export default function App() {
   ) => {
     if (!currentUser || currentUser.role !== 'chairman') return;
     const id = `mtg-${Date.now()}`;
+    const today = new Date().toISOString().slice(0, 10);
     const newMtg: MeetingSession = {
       ...payload,
       id,
       status: 'active',
       qrCodeValue: `EAW-MEETING:${id}:${payload.date}`,
-      createdAt: new Date().toISOString().slice(0, 10),
+      createdAt: today,
+    };
+    const notif: EdirNotification = {
+      id: `notif-mtg-${Date.now()}`,
+      recipientMemberId: 'all_members',
+      category: 'meeting',
+      priority: 'urgent',
+      titleAm: `የስብሰባ ጥሪ፡ ${payload.titleAm}`,
+      titleEn: `Meeting Call: ${payload.titleEn}`,
+      bodyAm: `${payload.date} · ${payload.time} · ቦታ፡ ${payload.venueAm}`,
+      bodyEn: `${payload.date} · ${payload.time} · Venue: ${payload.venueEn}`,
+      createdAt: today,
+      createdBy: payload.createdBy,
+      actorRole: currentUser.role,
+      readByMemberIds: [],
+      actionTab: 'status_id',
     };
     persistCollectionDoc('meetings', newMtg);
     broadcastLiveAlert('meeting', newMtg as unknown as Record<string, unknown>);
+    dispatchInAppAndPushNotification(notif);
     commitState(
       (prev) => ({
         ...prev,
@@ -1239,6 +1456,7 @@ export default function App() {
           newMtg,
           ...prev.meetings.map((m) => ({ ...m, status: 'closed' as const })),
         ],
+        notifications: [notif, ...(prev.notifications || [])],
       }),
       {
         action: 'MEETING_INITIATED',
@@ -1307,20 +1525,180 @@ export default function App() {
   ) => {
     if (!currentUser) return;
     if (payload.category === 'meeting' && currentUser.role !== 'chairman') return;
+    const today = new Date().toISOString().slice(0, 10);
     const newAnn: Announcement = {
       ...payload,
       id: `ann-${Date.now()}`,
-      createdAt: new Date().toISOString().slice(0, 10),
+      createdAt: today,
+    };
+    const notif: EdirNotification = {
+      id: `notif-ann-${Date.now()}`,
+      recipientMemberId: 'all_members',
+      category: 'announcement',
+      priority: payload.priority,
+      titleAm: payload.titleAm,
+      titleEn: payload.titleEn,
+      bodyAm: payload.bodyAm,
+      bodyEn: payload.bodyEn,
+      createdAt: today,
+      createdBy: payload.authorName,
+      actorRole: payload.authorRole,
+      readByMemberIds: [],
+      actionTab: 'records_alerts',
     };
     persistCollectionDoc('announcements', newAnn);
+    dispatchInAppAndPushNotification(notif);
     commitState(
-      (prev) => ({ ...prev, announcements: [newAnn, ...prev.announcements] }),
+      (prev) => ({
+        ...prev,
+        announcements: [newAnn, ...prev.announcements],
+        notifications: [notif, ...(prev.notifications || [])],
+      }),
       {
         action: 'ANNOUNCEMENT_PUBLISHED',
         module: 'Info & Communications',
         details: `Published ${payload.priority} ${payload.category} announcement: ${payload.titleEn}.`,
       }
     );
+  };
+
+  const handleSendPaymentReminder = (target: 'all_overdue' | string): number => {
+    if (!currentUser) return 0;
+    const allowed =
+      currentUser.role === 'cashier' ||
+      currentUser.role === 'chairman' ||
+      isItSystemAdmin(currentUser);
+    if (!allowed) return 0;
+
+    const today = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    const candidates = state.members.filter((m) => {
+      if (m.approvalStatus !== 'approved') return false;
+      if (target !== 'all_overdue') return m.id === target;
+      const fin = computeMemberFinancials(m, state);
+      return (
+        fin.penalizedMonths.length > 0 ||
+        fin.currentMonthUnpaid ||
+        fin.breakdown.monthlyAll.remaining > 0
+      );
+    });
+
+    if (candidates.length === 0) return 0;
+
+    const batchNotifs: EdirNotification[] = candidates.map((m, idx) => {
+      const fin = computeMemberFinancials(m, state);
+      const hasPenalty = fin.autoPenaltyDue > 0;
+      const monthNamesAm = fin.penalizedMonths
+        .map((mk) => formatMonthLabel(mk, 'am'))
+        .join('፣ ');
+      const monthNamesEn = fin.penalizedMonths
+        .map((mk) => formatMonthLabel(mk, 'en'))
+        .join(', ');
+
+      const notif: EdirNotification = {
+        id: `notif-rem-${Date.now()}-${idx}`,
+        recipientMemberId: m.id,
+        category: hasPenalty ? 'penalty_alert' : 'payment_reminder',
+        priority: hasPenalty ? 'urgent' : 'normal',
+        titleAm: hasPenalty
+          ? `የውዝፍ እና ቅጣት ማሳወቂያ (${formatETB(fin.autoPenaltyDue, 'am')} ቅጣት)`
+          : `ወርሃዊ የመዋጮ ማስታወሻ (${formatETB(fin.totalDue, 'am')})`,
+        titleEn: hasPenalty
+          ? `Overdue Dues & Penalty Alert (${formatETB(fin.autoPenaltyDue, 'en')})`
+          : `Monthly Payment Reminder (${formatETB(fin.totalDue, 'en')})`,
+        bodyAm: hasPenalty
+          ? `ውድ ${m.fullNameAm}፡ ከመስከረም 2019 ጀምሮ ያልተከፈሉ ወራት (${monthNamesAm}) በመኖራቸው ${formatETB(fin.autoPenaltyDue, 'am')} ቅጣት ተሰልቷል። እባክዎ ጠቅላላ ቀሪ ${formatETB(fin.totalDue, 'am')} በCBE/Coop ይክፈሉ (ምንም ኢሜይል አልተላከም)።`
+          : `ውድ ${m.fullNameAm}፡ ቀሪ የመዋጮ ሂሳብዎ ${formatETB(fin.totalDue, 'am')} ነው። ወርሃዊ መዋጮዎን በወቅቱ በመክፈል ከቅጣት ይዳኑ።`,
+        bodyEn: hasPenalty
+          ? `Dear ${m.fullNameEn}: ${fin.penalizedMonths.length} unpaid month(s) from Meskerem 2019+ (${monthNamesEn}) accrued ${formatETB(fin.autoPenaltyDue, 'en')} late penalty. Total due: ${formatETB(fin.totalDue, 'en')} via CBE/Coop (in-app/push only).`
+          : `Dear ${m.fullNameEn}: Your remaining contribution balance is ${formatETB(fin.totalDue, 'en')}. Pay on time via CBE/Coop to stay penalty-free.`,
+        createdAt: today,
+        createdBy: `${currentUser.fullNameEn} (${ROLE_LABELS[currentUser.role].en})`,
+        actorRole: currentUser.role,
+        readByMemberIds: [],
+        actionTab: 'pay_receipt',
+      };
+      persistCollectionDoc('notifications', notif);
+      broadcastLiveAlert('notification', notif as unknown as Record<string, unknown>);
+      return notif;
+    });
+
+    showBrowserPushNotification(
+      getText(
+        lang,
+        `ለ ${batchNotifs.length} አባላት የክፍያ ማሳወቂያ ተልኳል`,
+        `Dispatched ${batchNotifs.length} Payment Reminder(s)`
+      ),
+      getText(
+        lang,
+        'በመተግበሪያ ውስጥ እና በPush ተልኳል (ያለ ኢሜይል)።',
+        'Sent via in-app & device push notifications (zero email).'
+      ),
+      `cashier-rem-${Date.now()}`
+    );
+
+    commitState(
+      (prev) => ({
+        ...prev,
+        notifications: [...batchNotifs, ...(prev.notifications || [])],
+      }),
+      {
+        action: 'IN_APP_PAYMENT_REMINDERS_SENT',
+        module: 'Finance & Notifications',
+        details: `Sent in-app & push payment/penalty reminders to ${batchNotifs.length} member(s) (zero email).`,
+      }
+    );
+    return batchNotifs.length;
+  };
+
+  const handleMarkNotificationRead = (notifId: string, isSynthetic: boolean) => {
+    if (!currentUser) return;
+    if (isSynthetic) {
+      markLocalNotifRead(currentUser.id, notifId);
+      setState((prev) => ({ ...prev }));
+      return;
+    }
+    markLocalNotifRead(currentUser.id, notifId);
+    setState((prev) => {
+      const notifications = (prev.notifications || []).map((n) => {
+        if (n.id !== notifId) return n;
+        if (n.readByMemberIds?.includes(currentUser.id)) return n;
+        const updated: EdirNotification = {
+          ...n,
+          readByMemberIds: [...(n.readByMemberIds || []), currentUser.id],
+        };
+        persistCollectionDoc('notifications', updated);
+        return updated;
+      });
+      const next = { ...prev, notifications };
+      saveCachedState(next);
+      return next;
+    });
+  };
+
+  const handleMarkAllNotificationsRead = (items: FeedNotificationItem[]) => {
+    if (!currentUser) return;
+    markAllLocalNotifsRead(
+      currentUser.id,
+      items.map((i) => i.id)
+    );
+    const persistedIds = new Set(
+      items.filter((i) => !i.isSynthetic).map((i) => i.id)
+    );
+    setState((prev) => {
+      const notifications = (prev.notifications || []).map((n) => {
+        if (!persistedIds.has(n.id)) return n;
+        if (n.readByMemberIds?.includes(currentUser.id)) return n;
+        const updated: EdirNotification = {
+          ...n,
+          readByMemberIds: [...(n.readByMemberIds || []), currentUser.id],
+        };
+        persistCollectionDoc('notifications', updated);
+        return updated;
+      });
+      const next = { ...prev, notifications };
+      saveCachedState(next);
+      return next;
+    });
   };
 
   const handleUploadDocument = (
@@ -1483,7 +1861,8 @@ export default function App() {
     if (!currentUser) return;
     const isAdmin = isItSystemAdmin(currentUser);
     const isSec = currentUser.role === 'secretary';
-    if (!isAdmin && !isSec) return;
+    const isCashier = currentUser.role === 'cashier';
+    if (!isAdmin && !isSec && !isCashier) return;
 
     commitState(
       (prev) => {
@@ -1511,8 +1890,45 @@ export default function App() {
       },
       {
         action: 'MEMBER_RECORD_UPDATED',
-        module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
+        module: isAdmin
+          ? 'IT System Admin & Members'
+          : isCashier
+          ? 'Cashier & Contributions'
+          : 'Secretary & Members',
         details: `${currentUser.fullNameEn} (${currentUser.memberCode}) ${changeSummary}`,
+      }
+    );
+  };
+
+  const handleBulkSaveContributions = (
+    updates: { memberId: string; contributions: ContributionLedger }[]
+  ) => {
+    if (!currentUser) return;
+    const allowed =
+      isItSystemAdmin(currentUser) || currentUser.role === 'cashier';
+    if (!allowed || updates.length === 0) return;
+
+    const updateMap = new Map(updates.map((u) => [u.memberId, u.contributions]));
+    commitState(
+      (prev) => {
+        const effConfig = getEffectiveBillingConfig(prev.billingConfig);
+        const members = prev.members.map((m) => {
+          const nextLedger = updateMap.get(m.id);
+          if (!nextLedger) return m;
+          const updatedMem: MemberRecord = {
+            ...m,
+            contributions: nextLedger,
+            paidMonths: derivePaidMonthsFromLedger(nextLedger, effConfig),
+          };
+          persistCollectionDoc('members', updatedMem);
+          return updatedMem;
+        });
+        return { ...prev, members };
+      },
+      {
+        action: 'BULK_CONTRIBUTIONS_UPDATED',
+        module: 'Contributions & Ledger',
+        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) updated contributions for ${updates.length} member(s).`,
       }
     );
   };
@@ -1537,6 +1953,7 @@ export default function App() {
       'emergencies',
       'reconciliations',
       'polls',
+      'notifications',
     ];
 
     const nowStamp = new Date().toISOString().replace('T', ' ').slice(0, 16);
@@ -1595,6 +2012,7 @@ export default function App() {
       emergencies: [],
       reconciliations: [],
       polls: [],
+      notifications: [],
       auditLogs: [auditEntry, ...state.auditLogs],
       billingConfig: nextBillingConfig,
     };
@@ -1628,6 +2046,13 @@ export default function App() {
     let updatedCount = 0;
     let skippedCount = 0;
 
+    const effConfig = getEffectiveBillingConfig(state.billingConfig);
+    const sortedEcMonths = [...effConfig.activeBillingMonths].sort(
+      compareEcMonthKeys
+    );
+    const months2017 = sortedEcMonths.filter((m) => /^EC-2017-/i.test(m));
+    const months2018Plus = sortedEcMonths.filter((m) => !/^EC-2017-/i.test(m));
+
     const updatedMembersList = [...state.members];
     const newlyCreatedForHash: MemberRecord[] = [];
 
@@ -1636,6 +2061,7 @@ export default function App() {
       const normCode = row.memberCode?.trim().toLowerCase();
       const normPhone = row.phone.replace(/\s+/g, '').toLowerCase();
       const normEmail = row.email.trim().toLowerCase();
+      const normAmName = row.fullNameAm.trim().replace(/\s+/g, ' ');
 
       const existingIdx = updatedMembersList.findIndex((m) => {
         if (normCode && m.memberCode.toLowerCase() === normCode) return true;
@@ -1653,6 +2079,13 @@ export default function App() {
         ) {
           return true;
         }
+        if (
+          !normCode &&
+          normAmName &&
+          m.fullNameAm.trim().replace(/\s+/g, ' ') === normAmName
+        ) {
+          return true;
+        }
         return false;
       });
 
@@ -1662,34 +2095,85 @@ export default function App() {
           continue;
         }
         const existing = updatedMembersList[existingIdx];
+        const mf = row.mappedFields || {};
+        const ledger = getMemberContributionLedger(existing, effConfig);
+
+        if (mf.foundingPaid && row.foundingPaid !== undefined) {
+          ledger.foundingPaid = row.foundingPaid;
+        }
+        if (mf.tentPaid && row.tentPaid !== undefined) {
+          ledger.tentPaid = row.tentPaid;
+        }
+        if (mf.chairPaid && row.chairPaid !== undefined) {
+          ledger.chairPaid = row.chairPaid;
+        }
+        if (mf.paid2017Monthly && row.paid2017Monthly !== undefined) {
+          ledger.monthlyPayments = allocateMonthlyPayments(
+            months2017,
+            effConfig,
+            row.paid2017Monthly,
+            ledger.monthlyPayments
+          );
+        }
+        if (mf.paid2018Monthly && row.paid2018Monthly !== undefined) {
+          ledger.monthlyPayments = allocateMonthlyPayments(
+            months2018Plus,
+            effConfig,
+            row.paid2018Monthly,
+            ledger.monthlyPayments
+          );
+        }
+        if (mf.paidMonths && row.paidMonths && row.paidMonths.length > 0) {
+          for (const mKey of row.paidMonths) {
+            if (/^EC-/i.test(mKey) && ledger.monthlyPayments[mKey] === undefined) {
+              ledger.monthlyPayments[mKey] = getMonthlyRateForEcMonth(
+                mKey,
+                effConfig
+              );
+            }
+          }
+        }
+        ledger.lastUpdatedAt = nowDate;
+
         const mergedFamily =
-          row.familyMembers && row.familyMembers.length > 0
+          mf.familyMembers && row.familyMembers && row.familyMembers.length > 0
             ? row.familyMembers
             : existing.familyMembers;
-        const mergedPaidMonths = Array.from(
-          new Set([...(existing.paidMonths || []), ...(row.paidMonths || [])])
-        ).sort();
+        const derivedPaidMonths = derivePaidMonthsFromLedger(ledger, effConfig);
+
         const patched: MemberRecord = {
           ...existing,
           fullNameAm: row.fullNameAm || existing.fullNameAm,
           fullNameEn: row.fullNameEn || existing.fullNameEn,
-          phone: row.phone || existing.phone,
-          email: row.email || existing.email,
-          residenceZone: row.residenceZone || existing.residenceZone,
-          residenceCityAm: row.residenceCityAm || existing.residenceCityAm,
-          residenceCityEn: row.residenceCityEn || existing.residenceCityEn,
-          kebele: row.kebele || existing.kebele,
-          joinedDate: row.joinedDate || existing.joinedDate,
-          paidMonths: mergedPaidMonths,
+          phone: mf.phone && row.phone ? row.phone : existing.phone,
+          email: mf.email && row.email ? row.email : existing.email,
+          residenceZone: mf.residenceZone
+            ? row.residenceZone || existing.residenceZone
+            : existing.residenceZone,
+          residenceCityAm: mf.city && row.residenceCityAm
+            ? row.residenceCityAm
+            : existing.residenceCityAm,
+          residenceCityEn: mf.city && row.residenceCityEn
+            ? row.residenceCityEn
+            : existing.residenceCityEn,
+          kebele: mf.kebele && row.kebele ? row.kebele : existing.kebele,
+          joinedDate:
+            mf.joinedDate && row.joinedDate ? row.joinedDate : existing.joinedDate,
+          contributions: ledger,
+          paidMonths: derivedPaidMonths,
           legacyPaidBalance:
-            row.legacyPaidBalance !== undefined
+            mf.legacyPaidBalance && row.legacyPaidBalance !== undefined
               ? row.legacyPaidBalance
               : existing.legacyPaidBalance,
           legacyBalanceDueAdjustment:
+            mf.legacyBalanceDueAdjustment &&
             row.legacyBalanceDueAdjustment !== undefined
               ? row.legacyBalanceDueAdjustment
               : existing.legacyBalanceDueAdjustment,
-          legacyImportNote: row.legacyImportNote || existing.legacyImportNote,
+          legacyImportNote:
+            mf.legacyImportNote && row.legacyImportNote
+              ? row.legacyImportNote
+              : existing.legacyImportNote,
           familyMembers: mergedFamily,
         };
         updatedMembersList[existingIdx] = patched;
@@ -1708,6 +2192,37 @@ export default function App() {
         row.email.trim() ||
         `member.${assignedCode.toLowerCase()}@aletawondoedir.org`;
 
+      let monthlyPayments: Record<string, number> = {};
+      if (row.paid2017Monthly !== undefined) {
+        monthlyPayments = allocateMonthlyPayments(
+          months2017,
+          effConfig,
+          row.paid2017Monthly,
+          monthlyPayments
+        );
+      }
+      if (row.paid2018Monthly !== undefined) {
+        monthlyPayments = allocateMonthlyPayments(
+          months2018Plus,
+          effConfig,
+          row.paid2018Monthly,
+          monthlyPayments
+        );
+      }
+      for (const mKey of row.paidMonths || []) {
+        if (/^EC-/i.test(mKey) && monthlyPayments[mKey] === undefined) {
+          monthlyPayments[mKey] = getMonthlyRateForEcMonth(mKey, effConfig);
+        }
+      }
+      const newLedger: ContributionLedger = {
+        foundingPaid: row.foundingPaid ?? 0,
+        tentPaid: row.tentPaid ?? 0,
+        chairPaid: row.chairPaid ?? 0,
+        monthlyPayments,
+        lastUpdatedAt: nowDate,
+      };
+      const newPaidMonths = derivePaidMonthsFromLedger(newLedger, effConfig);
+
       const created: MemberRecord = {
         id,
         memberCode: assignedCode,
@@ -1723,7 +2238,8 @@ export default function App() {
         residenceCityEn: row.residenceCityEn,
         kebele: row.kebele,
         joinedDate: row.joinedDate || nowDate,
-        paidMonths: row.paidMonths || [],
+        contributions: newLedger,
+        paidMonths: newPaidMonths,
         familyMembers: row.familyMembers || [],
         registeredBy: `Historical Excel/CSV Migration (${currentUser.fullNameEn})`,
         approvedBy: 'Historical Ledger Cutover',
@@ -2077,6 +2593,9 @@ export default function App() {
             onCreateSpecialContribution={handleCreateSpecialContribution}
             onExecuteDisbursement={handleExecuteDisbursement}
             onSaveReconciliation={handleSaveReconciliation}
+            onBulkSaveContributions={handleBulkSaveContributions}
+            onUpdateMember={handleUpdateMemberRecord}
+            onSendPaymentReminder={handleSendPaymentReminder}
           />
         );
       case 'auditor':
@@ -2091,6 +2610,7 @@ export default function App() {
             onUpdateBillingConfig={handleUpdateBillingConfig}
             onUpdateBenefitRule={handleUpdateBenefitRule}
             onUpdateMember={handleUpdateMemberRecord}
+            onBulkSaveContributions={handleBulkSaveContributions}
             onClearTestData={handleClearTestData}
             onMigrateExcelMembers={handleMigrateExcelMembers}
             onActivateGoLive={handleActivateGoLive}
@@ -2219,8 +2739,23 @@ export default function App() {
             )}
           </nav>
 
-          {/* Header Right: Full Name Badge, Install App, Language, Change Password, Logout */}
+          {/* Header Right: Notification Bell, Full Name Badge, Install App, Language, Change Password, Logout */}
           <div className="flex items-center gap-2 shrink-0">
+            <NotificationBell
+              lang={lang}
+              currentUser={currentUser}
+              state={state}
+              onMarkRead={handleMarkNotificationRead}
+              onMarkAllRead={handleMarkAllNotificationsRead}
+              onNavigateAction={(actionTab) => {
+                if (!actionTab) return;
+                if (currentUser.role !== 'member') {
+                  setShowPersonalPortal(true);
+                }
+                setMemberPortalTab(actionTab);
+              }}
+            />
+
             {/* Logged-in User Full Name Badge */}
             <div className="hidden md:flex items-center gap-2 px-3 py-1.5 bg-white/10 border border-white/15 rounded-lg">
               <span className="w-6 h-6 rounded-full bg-[#F59E0B] text-[#064E3B] text-xs font-bold flex items-center justify-center shrink-0">
@@ -2394,6 +2929,32 @@ export default function App() {
 
       {/* Main Single-Owner Workspace */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {liveToast && (
+          <div
+            role="status"
+            className="bg-[#064E3B] text-white border-l-4 border-[#F59E0B] rounded-xl px-4 py-3 shadow-md flex items-start justify-between gap-3 no-print"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <BellRing className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-bold">
+                  {getText(lang, liveToast.titleAm, liveToast.titleEn)}
+                </p>
+                <p className="text-[11px] text-white/85 mt-0.5">
+                  {getText(lang, liveToast.bodyAm, liveToast.bodyEn)}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLiveToast(null)}
+              className="text-white/75 hover:text-white p-1 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {/* Crisp Active Workspace Banner */}
         <section className="bg-white border border-slate-200 border-l-4 border-l-[#064E3B] rounded-xl px-5 py-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print">
           <div className="min-w-0">

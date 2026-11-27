@@ -1,50 +1,380 @@
-import { BillingConfig, EdirState, MemberRecord } from '../types';
+import {
+  BillingConfig,
+  ContributionLedger,
+  ContributionStatus,
+  EdirState,
+  MemberRecord,
+  MonthlyRatePeriod,
+} from '../types';
+import {
+  DEFAULT_CONTRIBUTION_TARGETS,
+  DEFAULT_EC_ACTIVE_MONTHS,
+  DEFAULT_RATE_TIMELINE,
+} from '../data/seedData';
+import {
+  EthiopianDate,
+  getCurrentEthiopianDate,
+  isEcMonthPenalizable,
+} from './ethiopianCalendar';
+
+export interface CategoryBreakdown {
+  target: number;
+  paid: number;
+  remaining: number;
+  credit: number; // Overpayment amount if paid > target
+  status: ContributionStatus;
+}
+
+export interface MonthlyItemBreakdown {
+  monthKey: string;
+  rate: number;
+  paid: number;
+  remaining: number;
+  credit: number;
+  status: ContributionStatus;
+}
+
+export interface MemberContributionBreakdown {
+  founding: CategoryBreakdown;
+  tent: CategoryBreakdown;
+  chair: CategoryBreakdown;
+  monthly2017: CategoryBreakdown & { items: MonthlyItemBreakdown[] };
+  monthly2018Plus: CategoryBreakdown & { items: MonthlyItemBreakdown[] };
+  monthlyAll: CategoryBreakdown & { items: MonthlyItemBreakdown[] };
+  totalTarget: number;
+  totalPaid: number;
+  totalRemaining: number;
+  totalCredit: number;
+  overallStatus: ContributionStatus;
+}
+
+export function getEffectiveBillingConfig(config: BillingConfig): BillingConfig {
+  const hasEcMonths = (config.activeBillingMonths || []).some((m) =>
+    /^EC-/i.test(m)
+  );
+  return {
+    ...config,
+    penaltyStartMonthKey: config.penaltyStartMonthKey || 'EC-2019-01',
+    autoPenaltyEnabled: config.autoPenaltyEnabled ?? true,
+    activeBillingMonths: hasEcMonths
+      ? config.activeBillingMonths
+      : DEFAULT_EC_ACTIVE_MONTHS,
+    contributionTargets: {
+      foundingFee:
+        config.contributionTargets?.foundingFee ??
+        DEFAULT_CONTRIBUTION_TARGETS.foundingFee,
+      tentFee:
+        config.contributionTargets?.tentFee ??
+        DEFAULT_CONTRIBUTION_TARGETS.tentFee,
+      chairFee:
+        config.contributionTargets?.chairFee ??
+        DEFAULT_CONTRIBUTION_TARGETS.chairFee,
+    },
+    rateTimeline:
+      config.rateTimeline && config.rateTimeline.length > 0
+        ? config.rateTimeline
+        : DEFAULT_RATE_TIMELINE,
+  };
+}
+
+function normalizeMonthComparable(monthKey: string): string {
+  return monthKey.replace(/^EC-/i, '').trim();
+}
+
+export function compareEcMonthKeys(a: string, b: string): number {
+  return normalizeMonthComparable(a).localeCompare(normalizeMonthComparable(b));
+}
+
+export function getMonthlyRateForEcMonth(
+  monthKey: string,
+  config: BillingConfig
+): number {
+  const eff = getEffectiveBillingConfig(config);
+  const timeline: MonthlyRatePeriod[] = [...(eff.rateTimeline || [])].sort(
+    (a, b) => compareEcMonthKeys(a.startMonthKey, b.startMonthKey)
+  );
+  const target = normalizeMonthComparable(monthKey);
+
+  // Match the latest period whose start <= monthKey and (no end or monthKey <= end)
+  let matchedRate: number | null = null;
+  for (const period of timeline) {
+    const start = normalizeMonthComparable(period.startMonthKey);
+    const end = period.endMonthKey
+      ? normalizeMonthComparable(period.endMonthKey)
+      : null;
+    if (target >= start && (!end || target <= end)) {
+      matchedRate = period.monthlyRate;
+    }
+  }
+
+  if (matchedRate !== null) return matchedRate;
+  if (/^2017-/i.test(target)) return 100;
+  return eff.monthlyFee || 200;
+}
+
+export function computeCategorySummary(
+  paidRaw: number,
+  targetRaw: number
+): CategoryBreakdown {
+  const paid = Math.max(0, Number(paidRaw) || 0);
+  const target = Math.max(0, Number(targetRaw) || 0);
+  const remaining = Math.max(0, target - paid);
+  const credit = Math.max(0, paid - target);
+  const status: ContributionStatus =
+    paid <= 0 ? 'unpaid' : paid >= target ? 'paid_full' : 'partial';
+
+  return { target, paid, remaining, credit, status };
+}
+
+export function getEmptyContributionLedger(): ContributionLedger {
+  return {
+    foundingPaid: 0,
+    tentPaid: 0,
+    chairPaid: 0,
+    monthlyPayments: {},
+  };
+}
+
+export function getMemberContributionLedger(
+  member: MemberRecord,
+  config: BillingConfig
+): ContributionLedger {
+  const base: ContributionLedger = {
+    foundingPaid: Math.max(0, Number(member.contributions?.foundingPaid) || 0),
+    tentPaid: Math.max(0, Number(member.contributions?.tentPaid) || 0),
+    chairPaid: Math.max(0, Number(member.contributions?.chairPaid) || 0),
+    monthlyPayments: { ...(member.contributions?.monthlyPayments || {}) },
+    lastUpdatedAt: member.contributions?.lastUpdatedAt,
+  };
+
+  // Respect explicit EC-month entries stored in paidMonths if not explicitly set in monthlyPayments
+  for (const mKey of member.paidMonths || []) {
+    if (/^EC-/i.test(mKey) && base.monthlyPayments[mKey] === undefined) {
+      base.monthlyPayments[mKey] = getMonthlyRateForEcMonth(mKey, config);
+    }
+  }
+
+  return base;
+}
+
+export function allocateMonthlyPayments(
+  monthKeys: string[],
+  config: BillingConfig,
+  totalAmount: number,
+  existingMap: Record<string, number> = {}
+): Record<string, number> {
+  const next = { ...existingMap };
+  const sortedKeys = [...monthKeys].sort(compareEcMonthKeys);
+  let remainingBudget = Math.max(0, Number(totalAmount) || 0);
+
+  for (let i = 0; i < sortedKeys.length; i++) {
+    const mKey = sortedKeys[i];
+    const rate = getMonthlyRateForEcMonth(mKey, config);
+    if (remainingBudget <= 0) {
+      next[mKey] = 0;
+    } else if (i === sortedKeys.length - 1) {
+      // Last month absorbs any overpayment if totalAmount exceeds sum of period targets
+      next[mKey] = Math.round(remainingBudget * 100) / 100;
+      remainingBudget = 0;
+    } else {
+      const alloc = Math.min(rate, remainingBudget);
+      next[mKey] = Math.round(alloc * 100) / 100;
+      remainingBudget = Math.max(0, remainingBudget - alloc);
+    }
+  }
+  return next;
+}
+
+export function derivePaidMonthsFromLedger(
+  ledger: ContributionLedger,
+  config: BillingConfig
+): string[] {
+  const eff = getEffectiveBillingConfig(config);
+  return eff.activeBillingMonths
+    .filter((mKey) => {
+      const rate = getMonthlyRateForEcMonth(mKey, eff);
+      const paid = Math.max(0, Number(ledger.monthlyPayments?.[mKey]) || 0);
+      return paid >= rate;
+    })
+    .sort(compareEcMonthKeys);
+}
+
+export function computeContributionBreakdown(
+  member: MemberRecord,
+  config: BillingConfig
+): MemberContributionBreakdown {
+  const eff = getEffectiveBillingConfig(config);
+  const ledger = getMemberContributionLedger(member, eff);
+  const targets = eff.contributionTargets || DEFAULT_CONTRIBUTION_TARGETS;
+
+  const founding = computeCategorySummary(ledger.foundingPaid, targets.foundingFee);
+  const tent = computeCategorySummary(ledger.tentPaid, targets.tentFee);
+  const chair = computeCategorySummary(ledger.chairPaid, targets.chairFee);
+
+  const sortedMonths = [...eff.activeBillingMonths].sort(compareEcMonthKeys);
+  const itemsAll: MonthlyItemBreakdown[] = sortedMonths.map((monthKey) => {
+    const rate = getMonthlyRateForEcMonth(monthKey, eff);
+    const paid = Math.max(0, Number(ledger.monthlyPayments[monthKey]) || 0);
+    const cat = computeCategorySummary(paid, rate);
+    return {
+      monthKey,
+      rate,
+      paid: cat.paid,
+      remaining: cat.remaining,
+      credit: cat.credit,
+      status: cat.status,
+    };
+  });
+
+  const items2017 = itemsAll.filter((it) => /^EC-2017-/i.test(it.monthKey));
+  const items2018Plus = itemsAll.filter((it) => !/^EC-2017-/i.test(it.monthKey));
+
+  const summarizePeriod = (items: MonthlyItemBreakdown[]) => {
+    const target = items.reduce((s, it) => s + it.rate, 0);
+    const paid = items.reduce((s, it) => s + it.paid, 0);
+    const base = computeCategorySummary(paid, target);
+    return { ...base, items };
+  };
+
+  const monthly2017 = summarizePeriod(items2017);
+  const monthly2018Plus = summarizePeriod(items2018Plus);
+  const monthlyAll = summarizePeriod(itemsAll);
+
+  const totalTarget =
+    founding.target + tent.target + chair.target + monthlyAll.target;
+  const totalPaid = founding.paid + tent.paid + chair.paid + monthlyAll.paid;
+  const totalRemaining =
+    founding.remaining + tent.remaining + chair.remaining + monthlyAll.remaining;
+  const totalCredit =
+    founding.credit + tent.credit + chair.credit + monthlyAll.credit;
+
+  const overallStatus: ContributionStatus =
+    totalPaid <= 0
+      ? 'unpaid'
+      : totalRemaining <= 0
+      ? 'paid_full'
+      : 'partial';
+
+  return {
+    founding,
+    tent,
+    chair,
+    monthly2017,
+    monthly2018Plus,
+    monthlyAll,
+    totalTarget,
+    totalPaid,
+    totalRemaining,
+    totalCredit,
+    overallStatus,
+  };
+}
+
+export interface PenaltyItemDetail {
+  monthKey: string;
+  rate: number;
+  paid: number;
+  remaining: number;
+  penalty: number;
+}
 
 export interface MemberFinancialSummary {
   memberId: string;
   paidMonths: string[];
-  overdueMonths: string[]; // Past active months unpaid -> incur penalty
-  currentMonthUnpaid: boolean; // Latest active month not yet penalized unless closed
+  overdueMonths: string[]; // Unpaid months in 2019+ where Day 1+ of next Ethiopian month has arrived
+  penalizedMonths: string[]; // Alias of overdueMonths for clarity
+  graceUnpaidMonths: string[]; // Unpaid months through Nehase 2018 E.C. (0 ETB penalty)
+  currentMonthUnpaid: boolean; // Current Ethiopian month unpaid (not yet penalized until next month Day 1)
   monthlyFeeDue: number;
   autoPenaltyDue: number;
-  unpaidSpecialContributions: { id: string; titleAm: string; titleEn: string; amount: number; dueDate: string }[];
+  penaltyPerMonth: number;
+  penaltyStartMonthKey: string;
+  ethToday: EthiopianDate;
+  penaltyBreakdownItems: PenaltyItemDetail[];
+  unpaidSpecialContributions: {
+    id: string;
+    titleAm: string;
+    titleEn: string;
+    amount: number;
+    dueDate: string;
+  }[];
   specialDue: number;
   totalDue: number;
   totalPaidEstimated: number;
+  totalCredit: number;
+  breakdown: MemberContributionBreakdown;
   standingStatus: 'good' | 'overdue' | 'pending_approval';
 }
 
 export function computeMemberFinancials(
   member: MemberRecord,
-  state: EdirState
+  state: EdirState,
+  referenceDate?: Date
 ): MemberFinancialSummary {
-  const { monthlyFee, latePenaltyFee, activeBillingMonths } = state.billingConfig;
+  const eff = getEffectiveBillingConfig(state.billingConfig);
+  const breakdown = computeContributionBreakdown(member, eff);
+  const ethToday = getCurrentEthiopianDate(referenceDate);
+  const penaltyStartMonthKey = eff.penaltyStartMonthKey || 'EC-2019-01';
+  const penaltyEnabled = eff.autoPenaltyEnabled !== false;
+  const penaltyPerMonth = Math.max(0, eff.latePenaltyFee || 0);
 
   if (member.approvalStatus !== 'approved') {
     return {
       memberId: member.id,
-      paidMonths: member.paidMonths,
+      paidMonths: [],
       overdueMonths: [],
+      penalizedMonths: [],
+      graceUnpaidMonths: [],
       currentMonthUnpaid: false,
       monthlyFeeDue: 0,
       autoPenaltyDue: 0,
+      penaltyPerMonth,
+      penaltyStartMonthKey,
+      ethToday,
+      penaltyBreakdownItems: [],
       unpaidSpecialContributions: [],
       specialDue: 0,
       totalDue: 0,
       totalPaidEstimated: 0,
+      totalCredit: 0,
+      breakdown,
       standingStatus: 'pending_approval',
     };
   }
 
-  // Latest active month in activeBillingMonths is treated as current open cycle;
-  // all earlier active months without payment are automatically flagged overdue with penalty.
-  const latestMonth = activeBillingMonths[activeBillingMonths.length - 1];
-  const unpaidMonths = activeBillingMonths.filter((m) => !member.paidMonths.includes(m));
-  const overdueMonths = unpaidMonths.filter((m) => m !== latestMonth);
-  const currentMonthUnpaid = unpaidMonths.includes(latestMonth);
+  const paidMonths = breakdown.monthlyAll.items
+    .filter((it) => it.status === 'paid_full')
+    .map((it) => it.monthKey);
 
-  const monthlyFeeDue = unpaidMonths.length * monthlyFee;
-  const autoPenaltyDue = overdueMonths.length * latePenaltyFee;
+  const unpaidItems = breakdown.monthlyAll.items.filter(
+    (it) => it.remaining > 0
+  );
+
+  const penalizedItems = penaltyEnabled
+    ? unpaidItems.filter((it) =>
+        isEcMonthPenalizable(it.monthKey, ethToday, penaltyStartMonthKey)
+      )
+    : [];
+
+  const penalizedMonths = penalizedItems.map((it) => it.monthKey);
+  const graceUnpaidMonths = unpaidItems
+    .filter((it) => compareEcMonthKeys(it.monthKey, penaltyStartMonthKey) < 0)
+    .map((it) => it.monthKey);
+
+  const currentMonthUnpaid = unpaidItems.some(
+    (it) => it.monthKey === ethToday.monthKey
+  );
+
+  const penaltyBreakdownItems: PenaltyItemDetail[] = penalizedItems.map((it) => ({
+    monthKey: it.monthKey,
+    rate: it.rate,
+    paid: it.paid,
+    remaining: it.remaining,
+    penalty: penaltyPerMonth,
+  }));
+
+  const monthlyFeeDue = breakdown.monthlyAll.remaining;
+  const autoPenaltyDue = penalizedMonths.length * penaltyPerMonth;
 
   const unpaidSpecialContributions = state.specialContributions
     .filter((sc) => !sc.paidMemberIds.includes(member.id))
@@ -56,41 +386,54 @@ export function computeMemberFinancials(
       dueDate: sc.dueDate,
     }));
 
-  const specialDue = unpaidSpecialContributions.reduce((acc, sc) => acc + sc.amount, 0);
+  const specialDue = unpaidSpecialContributions.reduce(
+    (acc, sc) => acc + sc.amount,
+    0
+  );
   const legacyAdj = member.legacyBalanceDueAdjustment || 0;
-  const totalDue = Math.max(0, monthlyFeeDue + autoPenaltyDue + specialDue + legacyAdj);
+  const totalDue = Math.max(
+    0,
+    breakdown.totalRemaining + autoPenaltyDue + specialDue + legacyAdj
+  );
 
-  const verifiedReceiptSum = state.paymentReceipts
-    .filter((r) => r.memberId === member.id && r.status === 'verified')
-    .reduce((sum, r) => sum + r.amount, 0);
-
-  const baselinePaid =
-    (verifiedReceiptSum > 0
-      ? verifiedReceiptSum
-      : member.paidMonths.length * monthlyFee) + (member.legacyPaidBalance || 0);
+  const totalPaidEstimated =
+    breakdown.totalPaid + (member.legacyPaidBalance || 0);
 
   return {
     memberId: member.id,
-    paidMonths: member.paidMonths,
-    overdueMonths,
+    paidMonths,
+    overdueMonths: penalizedMonths,
+    penalizedMonths,
+    graceUnpaidMonths,
     currentMonthUnpaid,
     monthlyFeeDue,
     autoPenaltyDue,
+    penaltyPerMonth,
+    penaltyStartMonthKey,
+    ethToday,
+    penaltyBreakdownItems,
     unpaidSpecialContributions,
     specialDue,
     totalDue,
-    totalPaidEstimated: baselinePaid,
-    standingStatus: overdueMonths.length > 0 || legacyAdj > 0 ? 'overdue' : 'good',
+    totalPaidEstimated,
+    totalCredit: breakdown.totalCredit,
+    breakdown,
+    standingStatus:
+      penalizedMonths.length > 0 || breakdown.totalRemaining > 0 || legacyAdj > 0
+        ? 'overdue'
+        : 'good',
   };
 }
 
 export interface TreasurySummary {
   totalVerifiedInflow: number;
+  totalLedgerContributionsPaid: number;
   totalDisbursedOutflow: number;
   openingBalance: number;
   systemCalculatedCashBalance: number;
   totalOutstandingReceivables: number;
   totalArrearsPenalties: number;
+  totalOverpaymentCredit: number;
   totalAssetValue: number;
 }
 
@@ -104,15 +447,21 @@ export function computeTreasurySummary(state: EdirState): TreasurySummary {
     .reduce((sum, d) => sum + d.amount, 0);
 
   const systemCalculatedCashBalance =
-    state.billingConfig.openingBalance + totalVerifiedInflow - totalDisbursedOutflow;
+    state.billingConfig.openingBalance +
+    totalVerifiedInflow -
+    totalDisbursedOutflow;
 
   let totalOutstandingReceivables = 0;
   let totalArrearsPenalties = 0;
+  let totalLedgerContributionsPaid = 0;
+  let totalOverpaymentCredit = 0;
 
   state.members.forEach((m) => {
     const fin = computeMemberFinancials(m, state);
     totalOutstandingReceivables += fin.totalDue;
     totalArrearsPenalties += fin.autoPenaltyDue;
+    totalLedgerContributionsPaid += fin.totalPaidEstimated;
+    totalOverpaymentCredit += fin.totalCredit;
   });
 
   const totalAssetValue = state.assets.reduce(
@@ -122,15 +471,13 @@ export function computeTreasurySummary(state: EdirState): TreasurySummary {
 
   return {
     totalVerifiedInflow,
+    totalLedgerContributionsPaid,
     totalDisbursedOutflow,
     openingBalance: state.billingConfig.openingBalance,
     systemCalculatedCashBalance,
     totalOutstandingReceivables,
     totalArrearsPenalties,
+    totalOverpaymentCredit,
     totalAssetValue,
   };
-}
-
-export function getEffectiveBillingConfig(config: BillingConfig): BillingConfig {
-  return config;
 }
