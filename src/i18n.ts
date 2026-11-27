@@ -1,12 +1,12 @@
 import { Language, Role } from './types';
 
 export const ORG_NAME = {
-  am: 'አለታ ወንዶ ወጣቶች በሁሉም ቦታ መረዳጃ ዕድር',
+  am: 'የአለታ ወንዶ ወጣቶች በሁሉ ቦታ መረዳጃ ዕድር',
   en: 'Aleta Wondo Youth Mutual Aid Edir',
-  shortAm: 'አለታ ወንዶ ወጣቶች ዕድር',
-  shortEn: 'Aleta Wondo Youth Edir',
-  addressAm: 'አለታ ወንዶ፣ ሲዳማ፣ ኢትዮጵያ',
-  addressEn: 'Aleta Wondo, Sidama, Ethiopia',
+  shortAm: 'የአለታ ወንዶ ወጣቶች በሁሉ ቦታ መረዳጃ ዕድር',
+  shortEn: 'Aleta Wondo Youth Mutual Aid Edir',
+  addressAm: 'አለታ ወንዶ',
+  addressEn: 'Aleta Wondo',
 };
 
 export const ROLE_LABELS: Record<Role, { am: string; en: string }> = {

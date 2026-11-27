@@ -1,29 +1,41 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   Database,
   Download,
+  Edit3,
   Eye,
   EyeOff,
   KeyRound,
   LockOpen,
+  Rocket,
   Search,
   Settings,
   ShieldCheck,
   Sliders,
+  Trash2,
   UserCog,
 } from 'lucide-react';
 import {
   BenefitRule,
   BillingConfig,
+  ClearTestDataOptions,
   EdirState,
+  ExcelMigrationResult,
+  ExcelMigrationRowInput,
   Language,
   MemberRecord,
   Role,
 } from '../types';
 import { COPY, ROLE_LABELS, formatETB, getText } from '../i18n';
 import { DEFAULT_TEMP_PASSWORD } from '../utils/password';
+import { COMMITTEE_MEMBER_IDS } from '../services/edirStore';
+import { EditMemberModal } from './EditMemberModal';
+import { ExcelMigrationTool } from './ExcelMigrationTool';
+import { ClearTestDataModal } from './ClearTestDataModal';
 
 interface SystemAdminViewProps {
   lang: Language;
@@ -43,6 +55,15 @@ interface SystemAdminViewProps {
   ) => void;
   onUpdateBillingConfig: (config: BillingConfig) => void;
   onUpdateBenefitRule: (rule: BenefitRule) => void;
+  onUpdateMember: (updatedMember: MemberRecord, changeSummary: string) => void;
+  onClearTestData: (
+    options: ClearTestDataOptions
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onMigrateExcelMembers: (
+    rows: ExcelMigrationRowInput[],
+    duplicateMode: 'skip' | 'update'
+  ) => ExcelMigrationResult;
+  onActivateGoLive: () => void;
   onSyncFirebase: () => Promise<{ ok: boolean; error?: string }>;
 }
 
@@ -55,6 +76,10 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
   onResetPasswordAndUnlock,
   onUpdateBillingConfig,
   onUpdateBenefitRule,
+  onUpdateMember,
+  onClearTestData,
+  onMigrateExcelMembers,
+  onActivateGoLive,
   onSyncFirebase,
 }) => {
   const [search, setSearch] = useState('');
@@ -68,6 +93,8 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
     tempPassword: string;
   } | null>(null);
   const [copiedCreds, setCopiedCreds] = useState(false);
+  const [editingMember, setEditingMember] = useState<MemberRecord | null>(null);
+  const [showClearModal, setShowClearModal] = useState(false);
 
   // Technical billing settings state
   const [monthlyFee, setMonthlyFee] = useState(state.billingConfig.monthlyFee);
@@ -302,6 +329,152 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
         </div>
       )}
 
+      {/* Go-Live Readiness & Production Status Banner */}
+      {(() => {
+        const goLive = state.billingConfig.goLiveMeta;
+        const isLive = Boolean(goLive?.isLive);
+        const realMembersCount = state.members.filter(
+          (m) => !COMMITTEE_MEMBER_IDS.has(m.id)
+        ).length;
+        const testCleared =
+          Boolean(goLive?.testDataClearedAt) ||
+          (state.paymentReceipts.length === 0 &&
+            state.disbursements.length === 0 &&
+            state.requests.length === 0);
+        const migrated = Boolean(goLive?.legacyMigratedAt) || realMembersCount > 0;
+
+        return (
+          <section
+            className={`rounded-xl p-5 border space-y-4 ${
+              isLive
+                ? 'bg-[#047857]/5 border-[#047857]/30'
+                : 'bg-amber-50/70 border-[#D97706]/40'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Rocket
+                    className={`w-4 h-4 ${
+                      isLive ? 'text-[#047857]' : 'text-[#D97706]'
+                    }`}
+                  />
+                  <h3 className="text-sm font-bold text-[#064E3B]">
+                    {getText(
+                      lang,
+                      'የቀጥታ ስራ ዝግጁነት ሁኔታ (Go-Live Readiness)',
+                      'Go-Live Readiness & Production Cutover'
+                    )}
+                  </h3>
+                  <span
+                    className={`px-2.5 py-0.5 text-[11px] font-bold rounded ${
+                      isLive
+                        ? 'bg-[#047857] text-white'
+                        : 'bg-[#D97706] text-white'
+                    }`}
+                  >
+                    {isLive
+                      ? getText(lang, 'ቀጥታ ስራ (LIVE)', 'LIVE PRODUCTION')
+                      : getText(lang, 'ቅድመ-ዝግጅት (PRE-LIVE)', 'PRE-LIVE SETUP')}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600">
+                  {isLive
+                    ? getText(
+                        lang,
+                        `ሲስተሙ በ ${goLive?.wentLiveAt || ''} በ ${goLive?.wentLiveBy || 'ምስጋና ተስፋዬ'} ወደ ቀጥታ ስራ ገብቷል።`,
+                        `System certified LIVE at ${goLive?.wentLiveAt || ''} by ${goLive?.wentLiveBy || 'Misgana Tesfaye'}.`
+                      )
+                    : getText(
+                        lang,
+                        'የሙከራ ዳታ ካጸዱ እና የቀድሞ አባላትን ከExcel ካስገቡ በኋላ "ወደ ቀጥታ ስራ አስገባ" የሚለውን ይጫኑ።',
+                        'Clear any pre-launch test records, migrate legacy members via Excel/CSV, then mark the system LIVE.'
+                      )}
+                </p>
+              </div>
+
+              {!isLive && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onActivateGoLive();
+                    setActionNotice(
+                      getText(
+                        lang,
+                        'ሲስተሙ በይፋ ወደ ቀጥታ ስራ (LIVE) ተሸጋግሯል!',
+                        'System is now officially marked LIVE for Edir operations!'
+                      )
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer shrink-0"
+                >
+                  <Rocket className="w-4 h-4 text-[#F59E0B]" />
+                  <span>{getText(lang, 'ወደ ቀጥታ ስራ አስገባ (Go Live)', 'Activate Go-Live')}</span>
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="bg-white border border-slate-200 rounded-lg p-3 flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#047857] shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-slate-900">
+                    {getText(lang, '1. የውሸት አባላት ተቆልፈዋል', '1. Dummy Seed Locked')}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {getText(
+                      lang,
+                      '7ቱ የኮሚቴ አባላት ብቻ (እድሳት ዳታ አይጨምርም)',
+                      'Only 7 official committee accounts initialized'
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-lg p-3 flex items-start gap-2">
+                <CheckCircle2
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    testCleared ? 'text-[#047857]' : 'text-slate-300'
+                  }`}
+                />
+                <div>
+                  <p className="font-bold text-slate-900">
+                    {getText(lang, '2. የሙከራ ዳታ ጽዳት', '2. Test Transactions Cleared')}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {goLive?.testDataClearedAt
+                      ? `${getText(lang, 'ጸድቷል:', 'Cleared:')} ${goLive.testDataClearedAt}`
+                      : testCleared
+                      ? getText(lang, 'ንጹህ ነው (0 የሙከራ ግብይት)', 'Clean (0 pending test tx)')
+                      : getText(lang, 'ከታች ባለው መሣሪያ ማጽዳት ይችላሉ', 'Clear test data below before launch')}
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-lg p-3 flex items-start gap-2">
+                <CheckCircle2
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    migrated ? 'text-[#047857]' : 'text-slate-300'
+                  }`}
+                />
+                <div>
+                  <p className="font-bold text-slate-900">
+                    {getText(lang, '3. የExcel / ነባር አባላት ሽግግር', '3. Legacy Records Migrated')}
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {getText(
+                      lang,
+                      `አጠቃላይ አባላት፡ ${state.members.length} (${realMembersCount} ነባር/አዲስ)`,
+                      `Total members: ${state.members.length} (${realMembersCount} non-committee)`
+                    )}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </section>
+        );
+      })()}
+
       {/* 1. User Access, Role & Silent Credential Management */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 border-b border-slate-100">
@@ -405,7 +578,7 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
                       {getText(lang, m.fullNameAm, m.fullNameEn)}
                     </p>
                     <p className="text-[11px] text-slate-500 font-mono">
-                      {m.phone} · {m.email}
+                      {[m.phone, m.email].filter(Boolean).join(' · ') || '—'}
                       {m.googleEmail && m.googleEmail !== m.email
                         ? ` · G: ${m.googleEmail}`
                         : ''}
@@ -504,6 +677,15 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
                           </button>
                         )
                       )}
+
+                      <button
+                        type="button"
+                        onClick={() => setEditingMember(m)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-[#064E3B] rounded-lg cursor-pointer font-semibold"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        <span>{getText(lang, 'አርትዕ', 'Edit')}</span>
+                      </button>
 
                       <button
                         type="button"
@@ -798,6 +980,89 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
           </div>
         </section>
       </div>
+      )}
+
+      {/* 3. Historical Excel / CSV Data Migration Tool */}
+      <ExcelMigrationTool
+        lang={lang}
+        existingMembers={state.members}
+        onMigrate={onMigrateExcelMembers}
+        onNotice={setActionNotice}
+      />
+
+      {/* 4. Pre-Go-Live Test Data Reset (Strict Safety Warning) */}
+      <section className="bg-white border-2 border-red-200 rounded-xl p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 text-red-700">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h3 className="text-base font-bold">
+                {getText(
+                  lang,
+                  'የሙከራ ዳታ አጽዳ (Clear Test Data — ከቀጥታ ስራ በፊት ብቻ)',
+                  'Clear Test Data (Pre-Go-Live Reset Only)'
+                )}
+              </h3>
+            </div>
+            <p className="text-xs text-slate-700 leading-relaxed max-w-2xl">
+              {getText(
+                lang,
+                'ማስጠንቀቂያ፡ ዕድሩ መደበኛ የቀጥታ ስራ ከጀመረ በኋላ የአባላትን እውነተኛ ክፍያዎች፣ ደረሰኞችና መዛግብት በስህተት እንዳያጠፉ ይህን መሣሪያ ከቀጥታ ስራ በፊት ብቻ ይጠቀሙ። የ7ቱ ኮሚቴ አባላት መለያዎች በራስ-ሰር ተጠብቀው ይቆያሉ።',
+                'SAFETY WARNING: Use this reset ONLY before Go-Live to wipe test receipts, test payouts, test attendance, and test entries. Never run this once live Edir operations have started. The 7 Executive Committee accounts remain intact.'
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowClearModal(true)}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-red-700 hover:bg-red-800 text-white text-xs font-bold rounded-lg cursor-pointer shrink-0"
+          >
+            <Trash2 className="w-4 h-4" />
+            <span>{getText(lang, 'የሙከራ ዳታ አጽዳ', 'Clear Test Data')}</span>
+          </button>
+        </div>
+      </section>
+
+      {editingMember && (
+        <EditMemberModal
+          lang={lang}
+          member={editingMember}
+          canEditRoleAndAccess
+          billingConfig={state.billingConfig}
+          onClose={() => setEditingMember(null)}
+          onSave={(updated, summary) => {
+            onUpdateMember(updated, summary);
+            setEditingMember(null);
+            setActionNotice(
+              getText(
+                lang,
+                `የ ${updated.fullNameAm} (${updated.memberCode}) መረጃ ተስተካክሎ ተቀምጧል።`,
+                `Updated member record for ${updated.fullNameEn} (${updated.memberCode}).`
+              )
+            );
+          }}
+        />
+      )}
+
+      {showClearModal && (
+        <ClearTestDataModal
+          lang={lang}
+          state={state}
+          onClose={() => setShowClearModal(false)}
+          onConfirmClear={async (options) => {
+            const res = await onClearTestData(options);
+            if (res.ok) {
+              setActionNotice(
+                getText(
+                  lang,
+                  'የሙከራ ዳታ በሙሉ ጸድቶ ስርዓቱ ለቀጥታ ስራ ዝግጁ ሆኗል።',
+                  'Test operational data cleared cleanly and synced to Firestore.'
+                )
+              );
+            }
+            return res;
+          }}
+        />
       )}
     </div>
   );

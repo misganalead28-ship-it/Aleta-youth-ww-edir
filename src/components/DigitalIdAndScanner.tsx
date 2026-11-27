@@ -3,12 +3,18 @@ import { QRCodeSVG } from 'qrcode.react';
 import jsQR from 'jsqr';
 import {
   AlertTriangle,
+  BadgeCheck,
+  Calendar,
   Camera,
   CheckCircle2,
   MapPin,
+  Phone,
   Printer,
   QrCode,
+  RotateCw,
+  ShieldCheck,
   Upload,
+  Users,
   XCircle,
 } from 'lucide-react';
 import { EdirState, Language, MemberRecord } from '../types';
@@ -33,9 +39,12 @@ export const DigitalIdCard: React.FC<DigitalIdCardProps> = ({
   titleEn,
 }) => {
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [showBack, setShowBack] = useState(false);
+  const photoInputRef = useRef<HTMLInputElement>(null);
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file || !onUpdatePhoto) return;
     setUploadingPhoto(true);
     try {
@@ -48,9 +57,282 @@ export const DigitalIdCard: React.FC<DigitalIdCardProps> = ({
     }
   };
 
+  const initials = member.fullNameEn
+    .split(' ')
+    .filter(Boolean)
+    .map((p) => p[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+
+  const statusColor =
+    member.accessStatus === 'active'
+      ? 'bg-emerald-500'
+      : member.accessStatus === 'suspended'
+      ? 'bg-red-500'
+      : 'bg-amber-400';
+
+  const statusTextClass =
+    member.accessStatus === 'active'
+      ? 'text-[#047857] bg-[#047857]/10 border-[#047857]/25'
+      : member.accessStatus === 'suspended'
+      ? 'text-red-700 bg-red-50 border-red-200'
+      : 'text-[#D97706] bg-amber-50 border-amber-200';
+
+  const statusLabel =
+    member.accessStatus === 'active'
+      ? COPY[lang].active
+      : member.accessStatus === 'suspended'
+      ? COPY[lang].suspended
+      : COPY[lang].pending;
+
+  const FrontCard = (
+    <div className="relative max-w-[540px] w-full mx-auto rounded-2xl overflow-hidden border border-[#064E3B]/30 bg-gradient-to-br from-white via-emerald-50/20 to-amber-50/35 shadow-xl shadow-[#064E3B]/10 print-card">
+      {/* Subtle geometric corner watermark */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -right-12 -bottom-12 w-48 h-48 rounded-full bg-[radial-gradient(circle,rgba(6,78,59,0.06)_0%,transparent_70%)]"
+      />
+
+      {/* Top Executive Header */}
+      <div className="bg-gradient-to-r from-[#064E3B] via-[#047857] to-[#064E3B] text-white px-5 py-3.5 border-b-[3px] border-[#F59E0B] flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <img
+            src="/assets/aistudio/logo_27d4fad1.png"
+            alt="Edir Official Seal"
+            className="w-12 h-12 rounded-full object-cover ring-2 ring-[#F59E0B] ring-offset-2 ring-offset-[#064E3B] shrink-0 bg-white shadow-sm"
+            referrerPolicy="no-referrer"
+          />
+          <div className="min-w-0 leading-tight">
+            <h3 className="text-xs sm:text-sm font-bold text-white leading-snug truncate">
+              {ORG_NAME.am}
+            </h3>
+            <p className="text-[11px] text-[#FDE68A] font-semibold truncate">
+              {ORG_NAME.en}
+            </p>
+            <p className="text-[10px] text-white/80 mt-0.5 flex items-center gap-1.5">
+              <span>{getText(lang, ORG_NAME.addressAm, ORG_NAME.addressEn)}</span>
+              <span aria-hidden="true">·</span>
+              <span className="tracking-wider uppercase font-semibold text-[#F59E0B]">
+                {getText(lang, 'ኦፊሴላዊ መታወቂያ', 'OFFICIAL MEMBER ID')}
+              </span>
+            </p>
+          </div>
+        </div>
+
+        <div className="hidden sm:flex flex-col items-end shrink-0">
+          <div className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/10 border border-[#F59E0B]/40 text-[#FDE68A] text-[10px] font-bold tracking-wide">
+            <BadgeCheck className="w-3.5 h-3.5 text-[#F59E0B]" />
+            <span>{getText(lang, 'የተረጋገጠ', 'VERIFIED')}</span>
+          </div>
+          <span className="text-[10px] font-mono text-white/75 mt-1 tabular-nums">
+            {member.memberCode}
+          </span>
+        </div>
+      </div>
+
+      {/* Card Body */}
+      <div className="relative p-5 flex flex-col sm:flex-row gap-4 sm:gap-5 items-center sm:items-stretch justify-between">
+        {/* Portrait + Identity Details */}
+        <div className="flex items-start gap-4 min-w-0 flex-1 w-full">
+          {/* Portrait Frame */}
+          <div className="relative shrink-0">
+            {member.photoUrl ? (
+              <img
+                src={member.photoUrl}
+                alt={member.fullNameEn}
+                className="w-22 h-28 rounded-xl object-cover border-2 border-[#064E3B]/25 shadow-sm bg-white"
+                referrerPolicy="no-referrer"
+              />
+            ) : (
+              <div className="w-22 h-28 rounded-xl bg-gradient-to-b from-[#064E3B] to-[#047857] border-2 border-[#F59E0B]/70 flex flex-col items-center justify-center text-white shadow-sm">
+                <span className="text-xl font-bold tracking-wider">{initials}</span>
+                <span className="text-[9px] text-[#FDE68A] font-mono mt-1">
+                  {member.memberCode}
+                </span>
+              </div>
+            )}
+            <span
+              title={statusLabel}
+              className={`absolute -bottom-1 -right-1 w-4 h-4 rounded-full border-2 border-white shadow-xs ${statusColor}`}
+            />
+          </div>
+
+          {/* Member Details */}
+          <div className="min-w-0 flex-1 space-y-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[10px] font-mono font-bold tracking-wider uppercase text-[#D97706]">
+                  ID: {member.memberCode}
+                </span>
+                <span
+                  className={`inline-flex items-center px-2 py-0.5 text-[10px] font-bold rounded border ${statusTextClass}`}
+                >
+                  {statusLabel}
+                </span>
+              </div>
+              <p className="text-base sm:text-lg font-bold text-[#064E3B] leading-tight mt-0.5 truncate">
+                {member.fullNameAm}
+              </p>
+              <p className="text-xs font-semibold text-slate-600 truncate">
+                {member.fullNameEn}
+              </p>
+            </div>
+
+            <div className="border-l-2 border-[#D97706] pl-2.5 py-0.5">
+              <p className="text-[11px] font-bold text-slate-800">
+                {ROLE_LABELS[member.role].am}
+              </p>
+              <p className="text-[10px] font-medium text-slate-500">
+                {ROLE_LABELS[member.role].en}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-1 pt-0.5 text-[11px] text-slate-700">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <MapPin className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
+                <span className="truncate font-medium">
+                  {getText(lang, member.residenceCityAm, member.residenceCityEn)}
+                  {member.kebele && member.kebele !== 'N/A'
+                    ? ` · ${member.kebele}`
+                    : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Phone className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                <span className="font-mono tabular-nums truncate">
+                  {member.phone || '—'}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Framed QR Security Panel */}
+        <div className="flex flex-col items-center justify-center p-2.5 bg-white border border-[#064E3B]/20 rounded-xl shadow-xs shrink-0">
+          <div className="p-1 rounded-lg bg-white">
+            <QRCodeSVG
+              value={member.qrToken}
+              size={98}
+              level="M"
+              fgColor="#064E3B"
+            />
+          </div>
+          <span className="text-[9px] font-mono font-bold tracking-widest text-[#064E3B] mt-1">
+            {getText(lang, 'QR ማረጋገጫ', 'SCAN TO VERIFY')}
+          </span>
+          <span className="text-[10px] font-mono text-slate-500 tabular-nums">
+            {member.memberCode}
+          </span>
+        </div>
+      </div>
+
+      {/* Bottom Security Metadata Bar */}
+      <div className="bg-[#064E3B]/[0.04] border-t border-[#D97706]/30 px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700">
+        <span className="inline-flex items-center gap-1.5">
+          <Calendar className="w-3.5 h-3.5 text-[#047857]" />
+          <span>{getText(lang, 'አባል የሆኑበት፡', 'Joined:')}</span>
+          <strong className="font-mono tabular-nums text-[#064E3B]">
+            {member.joinedDate}
+          </strong>
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <Users className="w-3.5 h-3.5 text-[#D97706]" />
+          <span>{getText(lang, 'ቤተሰብ፡', 'Family:')}</span>
+          <strong className="font-mono tabular-nums text-[#064E3B]">
+            {member.familyMembers.length}
+          </strong>
+        </span>
+        <span className="font-semibold text-[#064E3B]">
+          {member.residenceZone === 'outside'
+            ? getText(lang, 'ከአካል ስብሰባ ነፃ', 'Physical Mtg Exempt')
+            : getText(lang, 'አለታ ወንዶ ነዋሪ', 'Aleta Wondo Resident')}
+        </span>
+      </div>
+    </div>
+  );
+
+  const BackCard = (
+    <div className="relative max-w-[540px] w-full mx-auto rounded-2xl overflow-hidden border border-[#064E3B]/30 bg-gradient-to-br from-white via-slate-50 to-emerald-50/25 shadow-xl shadow-[#064E3B]/10 print-card">
+      {/* Top Magnetic / Security Band */}
+      <div className="bg-[#064E3B] px-5 py-2.5 border-b-2 border-[#F59E0B] flex items-center justify-between text-white">
+        <span className="text-[11px] font-bold tracking-wide">
+          {ORG_NAME.am}
+        </span>
+        <span className="text-[10px] font-mono text-[#FDE68A]">
+          {member.memberCode}
+        </span>
+      </div>
+
+      <div className="p-5 space-y-4">
+        <div className="flex items-start gap-3">
+          <ShieldCheck className="w-5 h-5 text-[#047857] shrink-0 mt-0.5" />
+          <div className="space-y-1 text-xs text-slate-700 leading-relaxed">
+            <p className="font-bold text-[#064E3B]">
+              {getText(
+                lang,
+                'የአባልነት መታወቂያ ማረጋገጫ እና አጠቃቀም መመሪያ',
+                'Official Membership Verification & Usage Notice'
+              )}
+            </p>
+            <p className="text-[11px] text-slate-600">
+              {getText(
+                lang,
+                'ይህ ዲጂታል መታወቂያ የ«የአለታ ወንዶ ወጣቶች በሁሉ ቦታ መረዳጃ ዕድር» ህጋዊ አባል መሆንዎን ያረጋግጣል። ለስብሰባ QR ቆጠራ፣ ለመረዳጃ ጥያቄ እና ለንብረት አገልግሎት ያገለግላል።',
+                'This official digital ID certifies active membership in Aleta Wondo Youth Mutual Aid Edir for assembly QR check-in, mutual aid verification, and Edir services.'
+              )}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 rounded-xl bg-white border border-slate-200 text-[11px]">
+          <div>
+            <p className="text-slate-500">
+              {getText(lang, 'ዋና ሰብሳቢ (አጽዳቂ)', 'Authorized by Chairman')}
+            </p>
+            <p className="font-bold text-[#064E3B] mt-0.5">
+              አሚን ነጋሽ (Amin Negash)
+            </p>
+          </div>
+          <div>
+            <p className="text-slate-500">
+              {getText(lang, 'ፀሀፊ (መዝጋቢ)', 'Recorded by Secretary')}
+            </p>
+            <p className="font-bold text-[#064E3B] mt-0.5">
+              ዜናዬ ተሰማ (Zenaye Tesema)
+            </p>
+          </div>
+          <div>
+            <p className="text-slate-500">
+              {getText(lang, 'የባንክ ሂሳብ (CBE / Coop)', 'Official Bank Accounts')}
+            </p>
+            <p className="font-mono font-bold text-slate-800 mt-0.5">
+              CBE: 1000772333898 · Coop: 1062700129895
+            </p>
+          </div>
+          <div>
+            <p className="text-slate-500">
+              {getText(lang, 'አድራሻ', 'Headquarters')}
+            </p>
+            <p className="font-bold text-slate-800 mt-0.5">
+              {ORG_NAME.addressAm} ({ORG_NAME.addressEn})
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-3 pt-1 border-t border-slate-200 text-[10px] font-mono text-slate-500">
+          <span className="truncate">TOKEN: {member.qrToken}</span>
+          <span className="text-[#047857] font-bold shrink-0">
+            {ORG_NAME.en}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+
   return (
-    <section className="bg-white border border-slate-200 rounded-xl p-6 print-card">
-      <div className="flex flex-wrap items-center justify-between gap-4 pb-4 mb-5 border-b border-slate-100 no-print">
+    <section className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs print-card">
+      <div className="flex flex-wrap items-center justify-between gap-4 pb-4 mb-6 border-b border-slate-100 no-print">
         <div>
           <h2 className="text-base font-bold text-[#064E3B]">
             {getText(
@@ -67,130 +349,64 @@ export const DigitalIdCard: React.FC<DigitalIdCardProps> = ({
             )}
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowBack((v) => !v)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#064E3B] bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#D97706]/30 rounded-lg cursor-pointer whitespace-nowrap"
+          >
+            <RotateCw className="w-3.5 h-3.5 text-[#D97706]" />
+            <span>
+              {showBack
+                ? getText(lang, 'የፊት ገጽ እይ', 'View Front')
+                : getText(lang, 'የጀርባ ገጽ እይ', 'View Back')}
+            </span>
+          </button>
+
           {allowPhotoUpload && onUpdatePhoto && (
-            <label className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#064E3B] bg-[#064E3B]/10 hover:bg-[#064E3B]/15 rounded-lg cursor-pointer whitespace-nowrap">
-              <Upload className="w-3.5 h-3.5" />
-              <span>
-                {uploadingPhoto
-                  ? getText(lang, 'በመጫን ላይ...', 'Uploading...')
-                  : getText(lang, 'ፎቶ ቀይር', 'Photo')}
-              </span>
+            <>
               <input
+                ref={photoInputRef}
                 type="file"
                 accept="image/*"
                 onChange={handlePhotoUpload}
-                className="hidden"
+                className="sr-only"
               />
-            </label>
+              <button
+                type="button"
+                disabled={uploadingPhoto}
+                onClick={() => photoInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#064E3B] bg-[#064E3B]/10 hover:bg-[#064E3B]/15 rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-50"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>
+                  {uploadingPhoto
+                    ? getText(lang, 'በመጫን ላይ...', 'Uploading...')
+                    : getText(lang, 'ፎቶ ቀይር', 'Change Photo')}
+                </span>
+              </button>
+            </>
           )}
+
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#064E3B] hover:bg-[#047857] rounded-lg cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#064E3B] hover:bg-[#047857] rounded-lg cursor-pointer whitespace-nowrap shadow-xs"
           >
-            <Printer className="w-3.5 h-3.5" />
-            <span>{getText(lang, 'መታወቂያ አትም / አውርድ', 'Print / Download ID')}</span>
+            <Printer className="w-3.5 h-3.5 text-[#F59E0B]" />
+            <span>{getText(lang, 'መታወቂያ አትም / PDF', 'Print / Save PDF')}</span>
           </button>
         </div>
       </div>
 
-      {/* Physical Card Frame */}
-      <div className="max-w-lg mx-auto border border-[#064E3B]/25 rounded-xl overflow-hidden bg-white">
-        <div className="bg-[#064E3B] text-white px-5 py-4 flex items-center gap-3.5">
-          <img
-            src="/assets/aistudio/logo_27d4fad1.png"
-            alt="Edir Logo"
-            className="w-12 h-12 rounded-full object-cover border-2 border-[#F59E0B] shrink-0 bg-white"
-            referrerPolicy="no-referrer"
-          />
-          <div className="min-w-0">
-            <p className="text-xs text-[#F59E0B] font-semibold">
-              {getText(lang, ORG_NAME.addressAm, ORG_NAME.addressEn)}
-            </p>
-            <h3 className="text-sm font-bold leading-snug">
-              {getText(lang, ORG_NAME.am, ORG_NAME.en)}
-            </h3>
-          </div>
-        </div>
-
-        <div className="p-5 flex flex-col sm:flex-row gap-5 items-center sm:items-stretch justify-between">
-          <div className="flex items-start gap-4 min-w-0 flex-1">
-            {member.photoUrl ? (
-              <img
-                src={member.photoUrl}
-                alt={member.fullNameEn}
-                className="w-20 h-24 rounded-lg object-cover border border-slate-200 shrink-0"
-                referrerPolicy="no-referrer"
-              />
-            ) : (
-              <div className="w-20 h-24 rounded-lg bg-[#064E3B]/10 border border-[#064E3B]/20 flex flex-col items-center justify-center text-[#064E3B] font-bold text-xl shrink-0">
-                {member.fullNameEn
-                  .split(' ')
-                  .map((p) => p[0])
-                  .join('')
-                  .slice(0, 2)}
-              </div>
-            )}
-
-            <div className="min-w-0 space-y-1.5">
-              <div>
-                <p className="text-[11px] text-slate-500">
-                  {getText(lang, 'የአባል መለያ', 'Member ID')}
-                </p>
-                <p className="text-sm font-mono font-bold text-[#064E3B] tabular-nums">
-                  {member.memberCode}
-                </p>
-              </div>
-              <div>
-                <p className="text-base font-bold text-slate-900 leading-tight">
-                  {getText(lang, member.fullNameAm, member.fullNameEn)}
-                </p>
-                <p className="text-xs text-slate-600">
-                  {ROLE_LABELS[member.role][lang]}
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5 text-xs text-slate-600 pt-1">
-                <MapPin className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
-                <span className="truncate">
-                  {getText(lang, member.residenceCityAm, member.residenceCityEn)}
-                </span>
-              </div>
-              <p className="text-xs font-semibold text-[#047857]">
-                {getText(lang, 'ሁኔታ፡ ', 'Status: ')}
-                {member.accessStatus === 'active'
-                  ? COPY[lang].active
-                  : member.accessStatus === 'suspended'
-                  ? COPY[lang].suspended
-                  : COPY[lang].pending}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-col items-center justify-center p-2.5 bg-slate-50 border border-slate-200 rounded-lg shrink-0">
-            <QRCodeSVG
-              value={member.qrToken}
-              size={104}
-              level="M"
-              fgColor="#064E3B"
-            />
-            <span className="text-[10px] font-mono text-slate-600 mt-1.5">
-              {member.memberCode}
-            </span>
-          </div>
-        </div>
-
-        <div className="bg-slate-50 border-t border-slate-200 px-5 py-2.5 flex items-center justify-between text-[11px] text-slate-600">
-          <span>
-            {getText(lang, 'የተመዘገበበት ቀን፡ ', 'Joined: ')}
-            <span className="font-mono tabular-nums">{member.joinedDate}</span>
-          </span>
-          <span>
-            {member.residenceZone === 'outside'
-              ? getText(lang, 'ከአካል ስብሰባ ነፃ', 'Physical Mtg Exempt')
-              : getText(lang, 'አለታ ወንዶ ነዋሪ', 'Aleta Wondo Resident')}
-          </span>
-        </div>
+      {/* Screen: interactive Front/Back flip; Print: prints Front & Back stacked */}
+      <div className="no-print">
+        {showBack ? BackCard : FrontCard}
+      </div>
+      <div className="hidden print-only space-y-6">
+        {FrontCard}
+        {BackCard}
       </div>
     </section>
   );

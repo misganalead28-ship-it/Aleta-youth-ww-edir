@@ -332,8 +332,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
               />
               <div>
                 <h1 className="text-lg sm:text-xl font-bold text-[#064E3B] leading-snug text-balance">
-                  {getText(lang, ORG_NAME.am, ORG_NAME.en)}
+                  {ORG_NAME.am}
                 </h1>
+                <p className="text-xs font-semibold text-[#047857] mt-0.5">
+                  {ORG_NAME.en}
+                </p>
                 <p className="text-xs text-slate-600 mt-1 flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5 text-[#D97706] shrink-0" />
                   <span>{getText(lang, ORG_NAME.addressAm, ORG_NAME.addressEn)}</span>

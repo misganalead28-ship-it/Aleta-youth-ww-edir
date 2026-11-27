@@ -24,7 +24,7 @@ export default defineConfig(() => {
         manifest: {
           id: '/',
           lang: 'am',
-          name: 'የአለታ ወንዶ ወጣቶች መረዳጃ ዕድር',
+          name: 'የአለታ ወንዶ ወጣቶች በሁሉ ቦታ መረዳጃ ዕድር',
           short_name: 'አለታ ወንዶ ዕድር',
           description:
             'Official digital governance, financial ledger, member portal, and mutual aid management system for Aleta Wondo Youth Mutual Aid Edir.',

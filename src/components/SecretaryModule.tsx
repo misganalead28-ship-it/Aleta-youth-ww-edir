@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Download,
+  Edit3,
   Eye,
   EyeOff,
   FilePlus2,
@@ -22,6 +23,7 @@ import { COPY, ROLE_LABELS, getText } from '../i18n';
 import { DEFAULT_TEMP_PASSWORD } from '../utils/password';
 import { uploadFileToStorage } from '../services/edirStore';
 import { DigitalIdCard, QrAttendanceScanner } from './DigitalIdAndScanner';
+import { EditMemberModal } from './EditMemberModal';
 
 type SecretaryTab = 'register_member' | 'qr_attendance' | 'minutes_archive';
 
@@ -53,6 +55,7 @@ interface SecretaryModuleProps {
       residenceCityEn: string;
     }[]
   ) => MemberRecord[];
+  onUpdateMember: (updatedMember: MemberRecord, changeSummary: string) => void;
   onUpdatePhoto: (memberId: string, photoUrl: string) => void;
   onMarkAttendance: (
     meetingId: string,
@@ -73,6 +76,7 @@ export const SecretaryModule: React.FC<SecretaryModuleProps> = ({
   state,
   onRegisterMember,
   onImportLegacyMembers,
+  onUpdateMember,
   onUpdatePhoto,
   onMarkAttendance,
   onScanAttendance,
@@ -102,6 +106,7 @@ export const SecretaryModule: React.FC<SecretaryModuleProps> = ({
   const [memberSearch, setMemberSearch] = useState('');
   const [showMemberList, setShowMemberList] = useState(false);
   const [selectedIdMember, setSelectedIdMember] = useState<MemberRecord | null>(null);
+  const [editingMember, setEditingMember] = useState<MemberRecord | null>(null);
 
   // Attendance roll call (no unsolicited list!)
   const [attSearch, setAttSearch] = useState('');
@@ -520,7 +525,7 @@ export const SecretaryModule: React.FC<SecretaryModuleProps> = ({
                       <th className="py-2.5 px-3">{getText(lang, 'ስም', 'Name')}</th>
                       <th className="py-2.5 px-3">{getText(lang, 'መኖሪያ', 'Location')}</th>
                       <th className="py-2.5 px-3">{getText(lang, 'ሁኔታ', 'Status')}</th>
-                      <th className="py-2.5 px-3 text-right">{getText(lang, 'መታወቂያ', 'ID Card')}</th>
+                      <th className="py-2.5 px-3 text-right">{getText(lang, 'እርምጃዎች', 'Actions')}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -541,13 +546,23 @@ export const SecretaryModule: React.FC<SecretaryModuleProps> = ({
                             : COPY[lang].pending}
                         </td>
                         <td className="py-2.5 px-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => setSelectedIdMember(m)}
-                            className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-[#064E3B] font-semibold rounded cursor-pointer"
-                          >
-                            {getText(lang, 'መታወቂያ አሳይ', 'View ID')}
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setEditingMember(m)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 text-[#064E3B] border border-[#D97706]/30 font-semibold rounded cursor-pointer"
+                            >
+                              <Edit3 className="w-3 h-3 text-[#D97706]" />
+                              <span>{getText(lang, 'አርትዕ', 'Edit')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedIdMember(m)}
+                              className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-[#064E3B] font-semibold rounded cursor-pointer"
+                            >
+                              {getText(lang, 'መታወቂያ አሳይ', 'View ID')}
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -927,6 +942,27 @@ export const SecretaryModule: React.FC<SecretaryModuleProps> = ({
             )}
           </section>
         </div>
+      )}
+
+      {editingMember && (
+        <EditMemberModal
+          lang={lang}
+          member={editingMember}
+          canEditRoleAndAccess={false}
+          billingConfig={state.billingConfig}
+          onClose={() => setEditingMember(null)}
+          onSave={(updated, summary) => {
+            onUpdateMember(updated, summary);
+            setEditingMember(null);
+            setFeedback(
+              getText(
+                lang,
+                `የ ${updated.fullNameAm} (${updated.memberCode}) መረጃ ተስተካክሎ ተቀምጧል።`,
+                `Updated member record for ${updated.fullNameEn} (${updated.memberCode}).`
+              )
+            );
+          }}
+        />
       )}
     </div>
   );

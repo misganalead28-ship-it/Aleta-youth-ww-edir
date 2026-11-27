@@ -27,6 +27,7 @@ import {
   BankReconciliation,
   BenefitRule,
   BillingConfig,
+  ClearTestDataOptions,
   CommitteeDirective,
   DisbursementRequest,
   DocumentArchiveItem,
@@ -35,6 +36,8 @@ import {
   EdirRequest,
   EdirState,
   EmergencyAlert,
+  ExcelMigrationResult,
+  ExcelMigrationRowInput,
   FamilyMember,
   Language,
   MeetingSession,
@@ -46,7 +49,9 @@ import {
 } from './types';
 import { COPY, ORG_NAME, ROLE_LABELS, getText } from './i18n';
 import {
+  COMMITTEE_MEMBER_IDS,
   broadcastLiveAlert,
+  clearCollectionsAndSyncState,
   createAuditEntry,
   loadCachedState,
   persistBillingConfig,
@@ -1471,6 +1476,342 @@ export default function App() {
     );
   };
 
+  const handleUpdateMemberRecord = (
+    updated: MemberRecord,
+    changeSummary: string
+  ) => {
+    if (!currentUser) return;
+    const isAdmin = isItSystemAdmin(currentUser);
+    const isSec = currentUser.role === 'secretary';
+    if (!isAdmin && !isSec) return;
+
+    commitState(
+      (prev) => {
+        const existing = prev.members.find((m) => m.id === updated.id);
+        if (!existing) return prev;
+        // Enforce RBAC: only IT System Admin may change role, accessStatus, approvalStatus, or lock state
+        const safeMember: MemberRecord = isAdmin
+          ? updated
+          : {
+              ...updated,
+              role: existing.role,
+              accessStatus: existing.accessStatus,
+              approvalStatus: existing.approvalStatus,
+              isItAdmin: existing.isItAdmin,
+              googleAdminPermission: existing.googleAdminPermission,
+              locked: existing.locked,
+            };
+        persistCollectionDoc('members', safeMember);
+        return {
+          ...prev,
+          members: prev.members.map((m) =>
+            m.id === safeMember.id ? safeMember : m
+          ),
+        };
+      },
+      {
+        action: 'MEMBER_RECORD_UPDATED',
+        module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
+        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) ${changeSummary}`,
+      }
+    );
+  };
+
+  const handleClearTestData = async (
+    options: ClearTestDataOptions
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!isItSystemAdmin(currentUser) || !currentUser) {
+      return { ok: false, error: 'Unauthorized: System Admin access required.' };
+    }
+
+    const collectionsToWipe: (keyof Omit<EdirState, 'billingConfig'>)[] = [
+      'specialContributions',
+      'paymentReceipts',
+      'disbursements',
+      'requests',
+      'assetLogs',
+      'meetings',
+      'attendance',
+      'announcements',
+      'directives',
+      'emergencies',
+      'reconciliations',
+      'polls',
+    ];
+
+    const nowStamp = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const removedMemberIds = options.removeNonCommitteeMembers
+      ? state.members
+          .filter((m) => !COMMITTEE_MEMBER_IDS.has(m.id))
+          .map((m) => m.id)
+      : [];
+
+    const preservedMembers = options.removeNonCommitteeMembers
+      ? state.members.filter((m) => COMMITTEE_MEMBER_IDS.has(m.id))
+      : state.members;
+
+    const resetAssets = state.assets.map((a) => ({
+      ...a,
+      availableQuantity: a.totalQuantity,
+    }));
+
+    const nextBillingConfig: BillingConfig = {
+      ...state.billingConfig,
+      openingBalance:
+        options.resetOpeningBalance !== undefined
+          ? Math.max(0, options.resetOpeningBalance)
+          : state.billingConfig.openingBalance,
+      goLiveMeta: {
+        ...(state.billingConfig.goLiveMeta || { isLive: false }),
+        isLive: false,
+        initialCommitteeSeeded: true,
+        testDataClearedAt: nowStamp,
+        testDataClearedBy: `${currentUser.fullNameEn} (${currentUser.memberCode})`,
+      },
+    };
+
+    const auditEntry = createAuditEntry(
+      currentUser.fullNameEn,
+      currentUser.role,
+      'TEST_DATA_CLEARED',
+      'IT System Admin & Go-Live',
+      `Cleared operational test transactions/collections (${removedMemberIds.length} non-committee member records removed). Opening balance=${nextBillingConfig.openingBalance} ETB.`,
+      currentUser.memberCode
+    );
+
+    const nextState: EdirState = {
+      ...state,
+      members: preservedMembers,
+      specialContributions: [],
+      paymentReceipts: [],
+      disbursements: [],
+      requests: [],
+      assets: resetAssets,
+      assetLogs: [],
+      meetings: [],
+      attendance: [],
+      announcements: [],
+      directives: [],
+      emergencies: [],
+      reconciliations: [],
+      polls: [],
+      auditLogs: [auditEntry, ...state.auditLogs],
+      billingConfig: nextBillingConfig,
+    };
+
+    setState(nextState);
+    saveCachedState(nextState);
+    return await clearCollectionsAndSyncState(
+      collectionsToWipe,
+      removedMemberIds,
+      nextState
+    );
+  };
+
+  const handleMigrateExcelMembers = (
+    rows: ExcelMigrationRowInput[],
+    duplicateMode: 'skip' | 'update'
+  ): ExcelMigrationResult => {
+    if (!isItSystemAdmin(currentUser) || !currentUser) {
+      return { importedCount: 0, updatedCount: 0, skippedCount: rows.length };
+    }
+
+    const nowDate = new Date().toISOString().slice(0, 10);
+    const nowStamp = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    let maxCodeNum = state.members.reduce((max, m) => {
+      const match = m.memberCode.match(/EAW-(\d+)/i);
+      const n = match ? parseInt(match[1], 10) : 0;
+      return Math.max(max, n);
+    }, 0);
+
+    let importedCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    const updatedMembersList = [...state.members];
+    const newlyCreatedForHash: MemberRecord[] = [];
+
+    for (let idx = 0; idx < rows.length; idx++) {
+      const row = rows[idx];
+      const normCode = row.memberCode?.trim().toLowerCase();
+      const normPhone = row.phone.replace(/\s+/g, '').toLowerCase();
+      const normEmail = row.email.trim().toLowerCase();
+
+      const existingIdx = updatedMembersList.findIndex((m) => {
+        if (normCode && m.memberCode.toLowerCase() === normCode) return true;
+        if (
+          normPhone &&
+          normPhone !== '+251900000000' &&
+          m.phone.replace(/\s+/g, '').toLowerCase() === normPhone
+        ) {
+          return true;
+        }
+        if (
+          normEmail &&
+          !normEmail.endsWith('@aletawondoedir.org') &&
+          m.email.toLowerCase() === normEmail
+        ) {
+          return true;
+        }
+        return false;
+      });
+
+      if (existingIdx >= 0) {
+        if (duplicateMode === 'skip') {
+          skippedCount++;
+          continue;
+        }
+        const existing = updatedMembersList[existingIdx];
+        const mergedFamily =
+          row.familyMembers && row.familyMembers.length > 0
+            ? row.familyMembers
+            : existing.familyMembers;
+        const mergedPaidMonths = Array.from(
+          new Set([...(existing.paidMonths || []), ...(row.paidMonths || [])])
+        ).sort();
+        const patched: MemberRecord = {
+          ...existing,
+          fullNameAm: row.fullNameAm || existing.fullNameAm,
+          fullNameEn: row.fullNameEn || existing.fullNameEn,
+          phone: row.phone || existing.phone,
+          email: row.email || existing.email,
+          residenceZone: row.residenceZone || existing.residenceZone,
+          residenceCityAm: row.residenceCityAm || existing.residenceCityAm,
+          residenceCityEn: row.residenceCityEn || existing.residenceCityEn,
+          kebele: row.kebele || existing.kebele,
+          joinedDate: row.joinedDate || existing.joinedDate,
+          paidMonths: mergedPaidMonths,
+          legacyPaidBalance:
+            row.legacyPaidBalance !== undefined
+              ? row.legacyPaidBalance
+              : existing.legacyPaidBalance,
+          legacyBalanceDueAdjustment:
+            row.legacyBalanceDueAdjustment !== undefined
+              ? row.legacyBalanceDueAdjustment
+              : existing.legacyBalanceDueAdjustment,
+          legacyImportNote: row.legacyImportNote || existing.legacyImportNote,
+          familyMembers: mergedFamily,
+        };
+        updatedMembersList[existingIdx] = patched;
+        persistCollectionDoc('members', patched);
+        updatedCount++;
+        continue;
+      }
+
+      maxCodeNum++;
+      const assignedCode =
+        row.memberCode && /^EAW-\d+$/i.test(row.memberCode.trim())
+          ? row.memberCode.trim().toUpperCase()
+          : `EAW-${String(maxCodeNum).padStart(3, '0')}`;
+      const id = `mem-mig-${Date.now()}-${idx}`;
+      const emailVal =
+        row.email.trim() ||
+        `member.${assignedCode.toLowerCase()}@aletawondoedir.org`;
+
+      const created: MemberRecord = {
+        id,
+        memberCode: assignedCode,
+        fullNameAm: row.fullNameAm.trim() || row.fullNameEn.trim(),
+        fullNameEn: row.fullNameEn.trim() || row.fullNameAm.trim(),
+        email: emailVal,
+        phone: row.phone.trim() || '+251900000000',
+        role: 'member',
+        accessStatus: 'active',
+        approvalStatus: 'approved',
+        residenceZone: row.residenceZone,
+        residenceCityAm: row.residenceCityAm,
+        residenceCityEn: row.residenceCityEn,
+        kebele: row.kebele,
+        joinedDate: row.joinedDate || nowDate,
+        paidMonths: row.paidMonths || [],
+        familyMembers: row.familyMembers || [],
+        registeredBy: `Historical Excel/CSV Migration (${currentUser.fullNameEn})`,
+        approvedBy: 'Historical Ledger Cutover',
+        qrToken: `EAW-ID:${assignedCode}:${id}`,
+        mustChangePassword: true,
+        defaultTempPassword: DEFAULT_TEMP_PASSWORD,
+        legacyPaidBalance: row.legacyPaidBalance || 0,
+        legacyBalanceDueAdjustment: row.legacyBalanceDueAdjustment || 0,
+        legacyImportNote:
+          row.legacyImportNote || `Migrated on ${nowDate}`,
+      };
+      updatedMembersList.push(created);
+      newlyCreatedForHash.push(created);
+      persistCollectionDoc('members', created);
+      importedCount++;
+    }
+
+    if (newlyCreatedForHash.length > 0) {
+      hashPassword(DEFAULT_TEMP_PASSWORD).then((digest) => {
+        const createdIds = new Set(newlyCreatedForHash.map((m) => m.id));
+        setState((prev) => {
+          const members = prev.members.map((m) => {
+            if (!createdIds.has(m.id)) return m;
+            const withHash = { ...m, passwordHash: digest };
+            persistCollectionDoc('members', withHash);
+            return withHash;
+          });
+          const next = { ...prev, members };
+          saveCachedState(next);
+          return next;
+        });
+      });
+    }
+
+    const nextBillingConfig: BillingConfig = {
+      ...state.billingConfig,
+      goLiveMeta: {
+        ...(state.billingConfig.goLiveMeta || { isLive: false }),
+        initialCommitteeSeeded: true,
+        legacyMigratedAt: nowStamp,
+        legacyMigratedCount:
+          (state.billingConfig.goLiveMeta?.legacyMigratedCount || 0) +
+          importedCount +
+          updatedCount,
+      },
+    };
+    persistBillingConfig(nextBillingConfig);
+
+    commitState(
+      (prev) => ({
+        ...prev,
+        members: updatedMembersList,
+        billingConfig: nextBillingConfig,
+      }),
+      {
+        action: 'EXCEL_LEGACY_MIGRATION',
+        module: 'IT System Admin & Migration',
+        details: `Migrated historical Excel/CSV records: imported=${importedCount}, updated=${updatedCount}, skipped=${skippedCount}.`,
+      }
+    );
+
+    return { importedCount, updatedCount, skippedCount };
+  };
+
+  const handleActivateGoLive = () => {
+    if (!isItSystemAdmin(currentUser) || !currentUser) return;
+    const nowStamp = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const nextBillingConfig: BillingConfig = {
+      ...state.billingConfig,
+      goLiveMeta: {
+        ...(state.billingConfig.goLiveMeta || { isLive: false }),
+        isLive: true,
+        initialCommitteeSeeded: true,
+        wentLiveAt: nowStamp,
+        wentLiveBy: `${currentUser.fullNameEn} (${currentUser.memberCode})`,
+      },
+    };
+    persistBillingConfig(nextBillingConfig);
+    commitState(
+      (prev) => ({ ...prev, billingConfig: nextBillingConfig }),
+      {
+        action: 'SYSTEM_GO_LIVE_ACTIVATED',
+        module: 'IT System Admin & Go-Live',
+        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) certified readiness and marked system LIVE at ${nowStamp}.`,
+      }
+    );
+  };
+
   // ============================================================================
   // RENDER LOGIN IF NOT SIGNED IN
   // ============================================================================
@@ -1719,6 +2060,7 @@ export default function App() {
             state={state}
             onRegisterMember={handleRegisterMember}
             onImportLegacyMembers={handleImportLegacyMembers}
+            onUpdateMember={handleUpdateMemberRecord}
             onUpdatePhoto={handleUpdatePhoto}
             onMarkAttendance={handleMarkAttendance}
             onScanAttendance={handleScanAttendance}
@@ -1748,6 +2090,10 @@ export default function App() {
             onResetPasswordAndUnlock={handleResetPasswordAndUnlock}
             onUpdateBillingConfig={handleUpdateBillingConfig}
             onUpdateBenefitRule={handleUpdateBenefitRule}
+            onUpdateMember={handleUpdateMemberRecord}
+            onClearTestData={handleClearTestData}
+            onMigrateExcelMembers={handleMigrateExcelMembers}
+            onActivateGoLive={handleActivateGoLive}
             onSyncFirebase={handleSyncFirebase}
           />
         );

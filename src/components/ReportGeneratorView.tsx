@@ -675,10 +675,13 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
                 referrerPolicy="no-referrer"
               />
               <div>
-                <p className="text-xs font-semibold text-[#047857]">
-                  {getText(lang, ORG_NAME.am, ORG_NAME.en)}
+                <p className="text-sm font-bold text-[#064E3B]">
+                  {ORG_NAME.am}
                 </p>
-                <h3 className="text-base font-bold text-slate-900 mt-0.5">
+                <p className="text-[11px] font-semibold text-[#047857]">
+                  {ORG_NAME.en} · {getText(lang, ORG_NAME.addressAm, ORG_NAME.addressEn)}
+                </p>
+                <h3 className="text-base font-bold text-slate-900 mt-1">
                   {getText(lang, currentReportOption.labelAm, currentReportOption.labelEn)}
                 </h3>
               </div>

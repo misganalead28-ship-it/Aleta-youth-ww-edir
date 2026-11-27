@@ -55,6 +55,9 @@ export interface MemberRecord {
   defaultTempPassword?: string;
   lastPasswordResetAt?: string;
   lastPasswordResetBy?: string;
+  legacyPaidBalance?: number;
+  legacyBalanceDueAdjustment?: number;
+  legacyImportNote?: string;
 }
 
 export interface SpecialContribution {
@@ -312,6 +315,17 @@ export interface EdirPoll {
   createdAt: string;
 }
 
+export interface GoLiveMeta {
+  isLive: boolean;
+  initialCommitteeSeeded?: boolean;
+  testDataClearedAt?: string;
+  testDataClearedBy?: string;
+  legacyMigratedAt?: string;
+  legacyMigratedCount?: number;
+  wentLiveAt?: string;
+  wentLiveBy?: string;
+}
+
 export interface BillingConfig {
   monthlyFee: number;
   latePenaltyFee: number;
@@ -320,6 +334,7 @@ export interface BillingConfig {
   cbeAccountNumber?: string;
   cbeAccountName?: string;
   coopAccountNumber?: string;
+  goLiveMeta?: GoLiveMeta;
 }
 
 export interface EdirState {
@@ -342,3 +357,33 @@ export interface EdirState {
   polls: EdirPoll[];
   billingConfig: BillingConfig;
 }
+
+export interface ClearTestDataOptions {
+  removeNonCommitteeMembers: boolean;
+  resetOpeningBalance?: number;
+}
+
+export interface ExcelMigrationRowInput {
+  memberCode?: string;
+  fullNameAm: string;
+  fullNameEn: string;
+  phone: string;
+  email: string;
+  residenceZone: ResidenceZone;
+  residenceCityAm: string;
+  residenceCityEn: string;
+  kebele?: string;
+  joinedDate?: string;
+  paidMonths?: string[];
+  legacyPaidBalance?: number;
+  legacyBalanceDueAdjustment?: number;
+  legacyImportNote?: string;
+  familyMembers?: FamilyMember[];
+}
+
+export interface ExcelMigrationResult {
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+}
+

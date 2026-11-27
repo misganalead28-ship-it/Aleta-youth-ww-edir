@@ -48,17 +48,17 @@ export function formatWhatsAppSmsMessage(
 ): string {
   if (type === 'overdue') {
     return lang === 'am'
-      ? `ሰላም ${params.memberName || 'ውድ አባላችን'}፣ ከአለታ ወንዶ ወጣቶች መረዳጃ ዕድር ነው። የ${params.overdueMonths || 1} ወራት ውዝፍ እና የልዩ መዋጮ ክፍያ ጠቅላላ ${params.amount || 0} ብር ስላለብዎት እባክዎ በCBE (1000772333898) ወይም Coop (1062700129895) ከፍለው ደረሰኝዎን በሲስተሙ ላይ አታች ያድርጉ። እናመሰግናለን!`
+      ? `ሰላም ${params.memberName || 'ውድ አባላችን'}፣ ከ«የአለታ ወንዶ ወጣቶች በሁሉ ቦታ መረዳጃ ዕድር» የተላከ መልዕክት ነው። የ${params.overdueMonths || 1} ወራት ውዝፍ እና የልዩ መዋጮ ክፍያ ጠቅላላ ${params.amount || 0} ብር ስላለብዎት እባክዎ በCBE (1000772333898) ወይም Coop (1062700129895) ከፍለው ደረሰኝዎን በሲስተሙ ላይ አታች ያድርጉ። እናመሰግናለን!`
       : `Dear ${params.memberName || 'Member'}, reminder from Aleta Wondo Youth Mutual Aid Edir: You have an outstanding balance of ${params.amount || 0} ETB (${params.overdueMonths || 1} overdue month(s)). Please settle via CBE (1000772333898) or Coop (1062700129895) and upload your receipt on the member portal. Thank you!`;
   }
 
   if (type === 'meeting') {
     return lang === 'am'
-      ? `የስብሰባ ጥሪ — ከአለታ ወንዶ ወጣቶች መረዳጃ ዕድር!\nርዕስ፡ ${params.meetingTitle || 'መደበኛ ስብሰባ'}\nቀን፡ ${params.meetingDate || ''}\nሰዓት፡ ${params.meetingTime || ''}\nቦታ፡ ${params.venue || 'አለታ ወንዶ'}\nበአለታ ወንዶ የምትገኙ አባላት ዲጂታል መታወቂያ QR በመያዝ በሰዓቱ እንድትገኙ እናሳስባለን። (ከአለታ ወንዶ ውጪ ያሉ አባላት ከአካል ቆጠራ ነፃ ናቸው)`
+      ? `የስብሰባ ጥሪ — የአለታ ወንዶ ወጣቶች በሁሉ ቦታ መረዳጃ ዕድር!\nርዕስ፡ ${params.meetingTitle || 'መደበኛ ስብሰባ'}\nቀን፡ ${params.meetingDate || ''}\nሰዓት፡ ${params.meetingTime || ''}\nቦታ፡ ${params.venue || 'አለታ ወንዶ'}\nበአለታ ወንዶ የምትገኙ አባላት ዲጂታል መታወቂያ QR በመያዝ በሰዓቱ እንድትገኙ እናሳስባለን። (ከአለታ ወንዶ ውጪ ያሉ አባላት ከአካል ቆጠራ ነፃ ናቸው)`
       : `Meeting Call — Aleta Wondo Youth Mutual Aid Edir!\nTopic: ${params.meetingTitle || 'General Assembly'}\nDate: ${params.meetingDate || ''}\nTime: ${params.meetingTime || ''}\nVenue: ${params.venue || 'Aleta Wondo'}\nAleta Wondo residents: please bring your Digital ID QR for check-in. (Members outside Aleta Wondo are automatically exempt.)`;
   }
 
   return lang === 'am'
-    ? `አስቸኳይ የሀዘን ማሳወቂያ — ከአለታ ወንዶ ወጣቶች መረዳጃ ዕድር\n${params.bereavementDetail || 'ለውድ አባላችን ቤተሰብ ሀዘን ስለገጠመ ሁላችንም በጋራ እንድንቆምና አስፈላጊውን ድጋፍ እንድናደርግ እናሳውቃለን።'}`
+    ? `አስቸኳይ የሀዘን ማሳወቂያ — የአለታ ወንዶ ወጣቶች በሁሉ ቦታ መረዳጃ ዕድር\n${params.bereavementDetail || 'ለውድ አባላችን ቤተሰብ ሀዘን ስለገጠመ ሁላችንም በጋራ እንድንቆምና አስፈላጊውን ድጋፍ እንድናደርግ እናሳውቃለን።'}`
     : `Urgent Bereavement Notice — Aleta Wondo Youth Mutual Aid Edir\n${params.bereavementDetail || 'A member family has experienced a bereavement. Please join in offering condolences and mutual support.'}`;
 }

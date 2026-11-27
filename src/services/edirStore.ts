@@ -1,6 +1,7 @@
 import {
   collection,
   doc,
+  getDoc,
   getDocFromServer,
   getDocs,
   onSnapshot,
@@ -11,9 +12,68 @@ import { ref as rtdbRef, set as rtdbSet, onValue } from 'firebase/database';
 import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, rtdb, storage } from '../firebase';
 import { INITIAL_EDIR_STATE } from '../data/seedData';
-import { AuditLogEntry, EdirState, Role } from '../types';
+import {
+  COMMITTEE_CSV_CONTACT_UPDATES,
+  CSV_IMPORTED_MEMBERS,
+} from '../data/csvImportedMembers';
+import { AuditLogEntry, EdirState, MemberRecord, Role } from '../types';
 
 const LOCAL_CACHE_KEY = 'aleta_wondo_edir_state_v1';
+const CSV_V2_CACHE_FLAG = 'aleta_wondo_csv_v2_imported';
+
+export const COMMITTEE_MEMBER_IDS = new Set([
+  'mem-chairman',
+  'mem-vc',
+  'mem-sec',
+  'mem-cashier',
+  'mem-auditor',
+  'mem-pr',
+  'mem-committee',
+]);
+
+// Permanently blocked legacy sample/dummy member IDs — never allowed back into state or Firestore
+export const DUMMY_MEMBER_IDS = new Set([
+  'mem-sample',
+  'mem-diaspora',
+  'mem-pending-1',
+]);
+
+// Legacy sample record IDs from initial prototype seeding (purged permanently)
+const LEGACY_DUMMY_DOC_IDS: Partial<
+  Record<keyof Omit<EdirState, 'billingConfig'>, Set<string>>
+> = {
+  members: DUMMY_MEMBER_IDS,
+  specialContributions: new Set(['spec-1']),
+  paymentReceipts: new Set(['rec-1', 'rec-2', 'rec-3']),
+  disbursements: new Set(['dis-1']),
+  requests: new Set(['req-1', 'req-2']),
+  assetLogs: new Set(['alog-1']),
+  meetings: new Set(['mtg-1']),
+  attendance: new Set(['att-1', 'att-2']),
+  announcements: new Set(['ann-1', 'ann-2']),
+  directives: new Set(['dir-1']),
+  emergencies: new Set(['emg-1']),
+  documents: new Set(['doc-2', 'doc-3']),
+  reconciliations: new Set(['recon-1']),
+  auditLogs: new Set(['aud-1', 'aud-2']),
+  polls: new Set(['poll-1']),
+};
+
+// Collections that can legitimately become empty (e.g. after Clear Test Data)
+const CLEARABLE_COLLECTIONS = new Set<keyof Omit<EdirState, 'billingConfig'>>([
+  'specialContributions',
+  'paymentReceipts',
+  'disbursements',
+  'requests',
+  'assetLogs',
+  'meetings',
+  'attendance',
+  'announcements',
+  'directives',
+  'emergencies',
+  'reconciliations',
+  'polls',
+]);
 
 const COLLECTION_KEYS: (keyof Omit<EdirState, 'billingConfig'>)[] = [
   'members',
@@ -35,41 +95,176 @@ const COLLECTION_KEYS: (keyof Omit<EdirState, 'billingConfig'>)[] = [
   'polls',
 ];
 
+function filterLegacyDummyDocs<T extends { id: string }>(
+  key: keyof Omit<EdirState, 'billingConfig'>,
+  items: T[]
+): T[] {
+  const blocked = LEGACY_DUMMY_DOC_IDS[key];
+  if (!blocked || blocked.size === 0) return items;
+  return items.filter((item) => !blocked.has(item.id));
+}
+
+function sanitizeMemberRecord(m: MemberRecord): MemberRecord {
+  if (
+    m.id === 'mem-auditor' ||
+    m.email?.toLowerCase() === 'misganalead28@gmail.com' ||
+    m.googleEmail?.toLowerCase() === 'misganalead28@gmail.com'
+  ) {
+    return {
+      ...m,
+      googleEmail: 'misganalead28@gmail.com',
+      googleAdminPermission: true,
+      isItAdmin: true,
+      accessStatus: 'active' as const,
+      approvalStatus: 'approved' as const,
+    };
+  }
+  return m;
+}
+
+function normalizeAmName(name: string): string {
+  return name.trim().replace(/\s+/g, ' ');
+}
+
+function mergeCsvMembersOnce(existingMembers: MemberRecord[]): {
+  merged: MemberRecord[];
+  changedIds: Set<string>;
+} {
+  const changedIds = new Set<string>();
+  const updatedExisting = existingMembers.map((m) => {
+    const patch = COMMITTEE_CSV_CONTACT_UPDATES[m.id];
+    if (!patch) return m;
+    changedIds.add(m.id);
+    return {
+      ...m,
+      phone: patch.phone,
+      residenceZone: patch.residenceZone,
+      residenceCityAm: patch.residenceCityAm,
+      residenceCityEn: patch.residenceCityEn,
+    };
+  });
+
+  const existingIds = new Set(updatedExisting.map((m) => m.id));
+  const existingNames = new Set(
+    updatedExisting.map((m) => normalizeAmName(m.fullNameAm))
+  );
+
+  const additions: MemberRecord[] = [];
+  for (const csvMem of CSV_IMPORTED_MEMBERS) {
+    const normName = normalizeAmName(csvMem.fullNameAm);
+    if (existingIds.has(csvMem.id) || existingNames.has(normName)) {
+      continue;
+    }
+    existingIds.add(csvMem.id);
+    existingNames.add(normName);
+    changedIds.add(csvMem.id);
+    additions.push(csvMem);
+  }
+
+  return {
+    merged: [...updatedExisting, ...additions],
+    changedIds,
+  };
+}
+
 export function loadCachedState(): EdirState {
   try {
     const raw = localStorage.getItem(LOCAL_CACHE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<EdirState>;
-      const mergedMembers = (parsed.members || INITIAL_EDIR_STATE.members).map((m) =>
-        m.id === 'mem-auditor' ||
-        m.email?.toLowerCase() === 'misganalead28@gmail.com' ||
-        m.googleEmail?.toLowerCase() === 'misganalead28@gmail.com'
-          ? {
-              ...m,
-              googleEmail: 'misganalead28@gmail.com',
-              googleAdminPermission: true,
-              isItAdmin: true,
-              accessStatus: 'active' as const,
-              approvalStatus: 'approved' as const,
-            }
-          : m
+      const rawMembers = parsed.members || INITIAL_EDIR_STATE.members;
+      const cleanedMembers = filterLegacyDummyDocs('members', rawMembers).map(
+        sanitizeMemberRecord
       );
-      return {
+      let members =
+        cleanedMembers.length > 0 ? cleanedMembers : INITIAL_EDIR_STATE.members;
+
+      const csvAlreadyApplied =
+        localStorage.getItem(CSV_V2_CACHE_FLAG) === 'true';
+      if (!csvAlreadyApplied) {
+        const { merged } = mergeCsvMembersOnce(members);
+        members = merged;
+        localStorage.setItem(CSV_V2_CACHE_FLAG, 'true');
+      }
+
+      const nextState: EdirState = {
         ...INITIAL_EDIR_STATE,
         ...parsed,
-        members: mergedMembers,
-        polls:
-          parsed.polls && parsed.polls.length > 0
-            ? parsed.polls
-            : INITIAL_EDIR_STATE.polls,
+        members,
+        specialContributions: filterLegacyDummyDocs(
+          'specialContributions',
+          parsed.specialContributions || INITIAL_EDIR_STATE.specialContributions
+        ),
+        paymentReceipts: filterLegacyDummyDocs(
+          'paymentReceipts',
+          parsed.paymentReceipts || INITIAL_EDIR_STATE.paymentReceipts
+        ),
+        disbursements: filterLegacyDummyDocs(
+          'disbursements',
+          parsed.disbursements || INITIAL_EDIR_STATE.disbursements
+        ),
+        requests: filterLegacyDummyDocs(
+          'requests',
+          parsed.requests || INITIAL_EDIR_STATE.requests
+        ),
+        assetLogs: filterLegacyDummyDocs(
+          'assetLogs',
+          parsed.assetLogs || INITIAL_EDIR_STATE.assetLogs
+        ),
+        meetings: filterLegacyDummyDocs(
+          'meetings',
+          parsed.meetings || INITIAL_EDIR_STATE.meetings
+        ),
+        attendance: filterLegacyDummyDocs(
+          'attendance',
+          parsed.attendance || INITIAL_EDIR_STATE.attendance
+        ),
+        announcements: filterLegacyDummyDocs(
+          'announcements',
+          parsed.announcements || INITIAL_EDIR_STATE.announcements
+        ),
+        directives: filterLegacyDummyDocs(
+          'directives',
+          parsed.directives || INITIAL_EDIR_STATE.directives
+        ),
+        emergencies: filterLegacyDummyDocs(
+          'emergencies',
+          parsed.emergencies || INITIAL_EDIR_STATE.emergencies
+        ),
+        documents: filterLegacyDummyDocs(
+          'documents',
+          parsed.documents || INITIAL_EDIR_STATE.documents
+        ),
+        reconciliations: filterLegacyDummyDocs(
+          'reconciliations',
+          parsed.reconciliations || INITIAL_EDIR_STATE.reconciliations
+        ),
+        auditLogs: filterLegacyDummyDocs(
+          'auditLogs',
+          parsed.auditLogs || INITIAL_EDIR_STATE.auditLogs
+        ),
+        polls: filterLegacyDummyDocs(
+          'polls',
+          parsed.polls || INITIAL_EDIR_STATE.polls
+        ),
         billingConfig: normalizeBillingConfig({
           ...INITIAL_EDIR_STATE.billingConfig,
           ...(parsed.billingConfig || {}),
         }),
       };
+
+      if (!csvAlreadyApplied) {
+        saveCachedState(nextState);
+      }
+      return nextState;
     }
   } catch {
     // Ignore storage read errors
+  }
+  try {
+    localStorage.setItem(CSV_V2_CACHE_FLAG, 'true');
+  } catch {
+    // Ignore
   }
   return INITIAL_EDIR_STATE;
 }
@@ -84,6 +279,11 @@ function normalizeBillingConfig(
         ? '1000772333898'
         : cfg.cbeAccountNumber,
     coopAccountNumber: cfg.coopAccountNumber || '1062700129895',
+    goLiveMeta: {
+      isLive: false,
+      initialCommitteeSeeded: true,
+      ...(cfg.goLiveMeta || {}),
+    },
   };
 }
 
@@ -117,19 +317,106 @@ export function createAuditEntry(
   };
 }
 
+async function commitBatchOps(
+  ops: ((batch: ReturnType<typeof writeBatch>) => void)[]
+): Promise<void> {
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    const slice = ops.slice(i, i + CHUNK_SIZE);
+    for (const op of slice) {
+      op(batch);
+    }
+    await batch.commit();
+  }
+}
+
 export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; error?: string }> {
   try {
-    const snap = await getDocs(collection(db, 'members'));
-    if (snap.empty) {
-      const batch = writeBatch(db);
+    const metaRef = doc(db, 'settings', 'systemMeta');
+    const [metaSnap, membersSnap] = await Promise.all([
+      getDoc(metaRef),
+      getDocs(collection(db, 'members')),
+    ]);
+
+    const metaData = metaSnap.exists() ? metaSnap.data() : null;
+    const isSeedLocked = Boolean(metaData?.seedLocked);
+
+    if (membersSnap.empty && !isSeedLocked) {
+      // Fresh empty database: initialize ONLY the 7 official Executive Committee accounts & baseline config
+      const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
       for (const key of COLLECTION_KEYS) {
         const items = INITIAL_EDIR_STATE[key] as { id: string }[];
         for (const item of items) {
-          batch.set(doc(db, key, item.id), item);
+          ops.push((b) => b.set(doc(db, key, item.id), item));
         }
       }
-      batch.set(doc(db, 'settings', 'billingConfig'), INITIAL_EDIR_STATE.billingConfig);
-      await batch.commit();
+      ops.push((b) =>
+        b.set(doc(db, 'settings', 'billingConfig'), INITIAL_EDIR_STATE.billingConfig)
+      );
+      ops.push((b) =>
+        b.set(metaRef, {
+          initialCommitteeSeeded: true,
+          seedLocked: true,
+          dummyPurged: true,
+          csvV2MembersImported: true,
+          lockedAt: new Date().toISOString(),
+        })
+      );
+      await commitBatchOps(ops);
+    } else {
+      // Existing database: permanently purge any legacy dummy member/sample doc IDs and enforce seedLock
+      const purgeOps: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
+      const currentMembers: MemberRecord[] = [];
+      for (const d of membersSnap.docs) {
+        if (DUMMY_MEMBER_IDS.has(d.id)) {
+          purgeOps.push((b) => b.delete(doc(db, 'members', d.id)));
+        } else {
+          currentMembers.push(d.data() as MemberRecord);
+        }
+      }
+
+      if (!metaData?.dummyPurged) {
+        for (const [colKey, blockedIds] of Object.entries(LEGACY_DUMMY_DOC_IDS)) {
+          if (!blockedIds || colKey === 'members') continue;
+          for (const docId of blockedIds) {
+            purgeOps.push((b) => b.delete(doc(db, colKey, docId)));
+          }
+        }
+      }
+
+      if (!metaData?.csvV2MembersImported) {
+        const { merged, changedIds } = mergeCsvMembersOnce(currentMembers);
+        for (const mem of merged) {
+          if (changedIds.has(mem.id)) {
+            purgeOps.push((b) => b.set(doc(db, 'members', mem.id), mem));
+          }
+        }
+      }
+
+      if (
+        !isSeedLocked ||
+        !metaData?.dummyPurged ||
+        !metaData?.csvV2MembersImported
+      ) {
+        purgeOps.push((b) =>
+          b.set(
+            metaRef,
+            {
+              initialCommitteeSeeded: true,
+              seedLocked: true,
+              dummyPurged: true,
+              csvV2MembersImported: true,
+              lockedAt: metaData?.lockedAt || new Date().toISOString(),
+            },
+            { merge: true }
+          )
+        );
+      }
+
+      if (purgeOps.length > 0) {
+        await commitBatchOps(purgeOps);
+      }
     }
     return { connected: true };
   } catch (err) {
@@ -155,18 +442,85 @@ export async function syncFullStateToFirestore(
   state: EdirState
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const batch = writeBatch(db);
+    const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
     for (const key of COLLECTION_KEYS) {
-      const items = state[key] as { id: string }[];
+      const items = filterLegacyDummyDocs(
+        key,
+        state[key] as { id: string }[]
+      );
       for (const item of items) {
-        batch.set(doc(db, key, item.id), item);
+        ops.push((b) => b.set(doc(db, key, item.id), item));
       }
     }
-    batch.set(doc(db, 'settings', 'billingConfig'), state.billingConfig);
-    await batch.commit();
+    ops.push((b) => b.set(doc(db, 'settings', 'billingConfig'), state.billingConfig));
+    ops.push((b) =>
+      b.set(
+        doc(db, 'settings', 'systemMeta'),
+        {
+          initialCommitteeSeeded: true,
+          seedLocked: true,
+          dummyPurged: true,
+        },
+        { merge: true }
+      )
+    );
+    await commitBatchOps(ops);
     return { ok: true };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Sync failed';
+    return { ok: false, error: msg };
+  }
+}
+
+export async function clearCollectionsAndSyncState(
+  collectionsToWipe: (keyof Omit<EdirState, 'billingConfig'>)[],
+  memberIdsToDelete: string[],
+  nextState: EdirState
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
+
+    for (const colKey of collectionsToWipe) {
+      const snap = await getDocs(collection(db, colKey));
+      for (const d of snap.docs) {
+        ops.push((b) => b.delete(doc(db, colKey, d.id)));
+      }
+    }
+
+    for (const memId of memberIdsToDelete) {
+      ops.push((b) => b.delete(doc(db, 'members', memId)));
+    }
+
+    // Re-persist preserved state (committee/kept members, assets, billingConfig, auditLogs)
+    for (const m of nextState.members) {
+      ops.push((b) => b.set(doc(db, 'members', m.id), m));
+    }
+    for (const asset of nextState.assets) {
+      ops.push((b) => b.set(doc(db, 'assets', asset.id), asset));
+    }
+    for (const entry of nextState.auditLogs.slice(0, 50)) {
+      ops.push((b) => b.set(doc(db, 'auditLogs', entry.id), entry));
+    }
+    ops.push((b) =>
+      b.set(doc(db, 'settings', 'billingConfig'), nextState.billingConfig)
+    );
+    ops.push((b) =>
+      b.set(
+        doc(db, 'settings', 'systemMeta'),
+        {
+          initialCommitteeSeeded: true,
+          seedLocked: true,
+          dummyPurged: true,
+          lastClearedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      )
+    );
+
+    await commitBatchOps(ops);
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to clear Firestore data';
     return { ok: false, error: msg };
   }
 }
@@ -176,6 +530,20 @@ export function subscribeToEdirFirestore(
   onSyncStatus: (connected: boolean, note?: string) => void
 ): () => void {
   const unsubs: (() => void)[] = [];
+  let isSystemMetaPresent = false;
+
+  const unsubMeta = onSnapshot(
+    doc(db, 'settings', 'systemMeta'),
+    (metaSnap) => {
+      if (metaSnap.exists()) {
+        isSystemMetaPresent = true;
+      }
+    },
+    () => {
+      // Optional listener
+    }
+  );
+  unsubs.push(unsubMeta);
 
   for (const key of COLLECTION_KEYS) {
     const unsub = onSnapshot(
@@ -183,8 +551,18 @@ export function subscribeToEdirFirestore(
       (snapshot) => {
         onSyncStatus(true);
         if (!snapshot.empty) {
-          const items = snapshot.docs.map((d) => d.data());
-          onPatch({ [key]: items } as Partial<EdirState>);
+          const rawItems = snapshot.docs.map((d) => d.data() as { id: string });
+          const filtered = filterLegacyDummyDocs(key, rawItems);
+          const finalItems =
+            key === 'members'
+              ? (filtered as MemberRecord[]).map(sanitizeMemberRecord)
+              : filtered;
+          if (key === 'members' && finalItems.length === 0) {
+            return;
+          }
+          onPatch({ [key]: finalItems } as Partial<EdirState>);
+        } else if (isSystemMetaPresent && CLEARABLE_COLLECTIONS.has(key)) {
+          onPatch({ [key]: [] } as Partial<EdirState>);
         }
       },
       (err) => {

@@ -10,7 +10,10 @@ import {
 import {
   BenefitRule,
   BillingConfig,
+  ClearTestDataOptions,
   EdirState,
+  ExcelMigrationResult,
+  ExcelMigrationRowInput,
   Language,
   MemberRecord,
   Role,
@@ -40,6 +43,15 @@ interface AuditorAdminModuleProps {
   ) => void;
   onUpdateBillingConfig: (config: BillingConfig) => void;
   onUpdateBenefitRule: (rule: BenefitRule) => void;
+  onUpdateMember: (updatedMember: MemberRecord, changeSummary: string) => void;
+  onClearTestData: (
+    options: ClearTestDataOptions
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onMigrateExcelMembers: (
+    rows: ExcelMigrationRowInput[],
+    duplicateMode: 'skip' | 'update'
+  ) => ExcelMigrationResult;
+  onActivateGoLive: () => void;
   onSyncFirebase: () => Promise<{ ok: boolean; error?: string }>;
 }
 
@@ -52,6 +64,10 @@ export const AuditorAdminModule: React.FC<AuditorAdminModuleProps> = ({
   onResetPasswordAndUnlock,
   onUpdateBillingConfig,
   onUpdateBenefitRule,
+  onUpdateMember,
+  onClearTestData,
+  onMigrateExcelMembers,
+  onActivateGoLive,
   onSyncFirebase,
 }) => {
   const [tab, setTab] = useState<AuditorAdminTab>('audit_reports');
@@ -298,6 +314,10 @@ export const AuditorAdminModule: React.FC<AuditorAdminModuleProps> = ({
           onResetPasswordAndUnlock={onResetPasswordAndUnlock}
           onUpdateBillingConfig={onUpdateBillingConfig}
           onUpdateBenefitRule={onUpdateBenefitRule}
+          onUpdateMember={onUpdateMember}
+          onClearTestData={onClearTestData}
+          onMigrateExcelMembers={onMigrateExcelMembers}
+          onActivateGoLive={onActivateGoLive}
           onSyncFirebase={onSyncFirebase}
         />
       )}

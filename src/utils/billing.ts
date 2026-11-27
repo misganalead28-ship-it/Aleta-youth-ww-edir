@@ -57,16 +57,17 @@ export function computeMemberFinancials(
     }));
 
   const specialDue = unpaidSpecialContributions.reduce((acc, sc) => acc + sc.amount, 0);
-  const totalDue = monthlyFeeDue + autoPenaltyDue + specialDue;
+  const legacyAdj = member.legacyBalanceDueAdjustment || 0;
+  const totalDue = Math.max(0, monthlyFeeDue + autoPenaltyDue + specialDue + legacyAdj);
 
   const verifiedReceiptSum = state.paymentReceipts
     .filter((r) => r.memberId === member.id && r.status === 'verified')
     .reduce((sum, r) => sum + r.amount, 0);
 
   const baselinePaid =
-    verifiedReceiptSum > 0
+    (verifiedReceiptSum > 0
       ? verifiedReceiptSum
-      : member.paidMonths.length * monthlyFee;
+      : member.paidMonths.length * monthlyFee) + (member.legacyPaidBalance || 0);
 
   return {
     memberId: member.id,
@@ -79,7 +80,7 @@ export function computeMemberFinancials(
     specialDue,
     totalDue,
     totalPaidEstimated: baselinePaid,
-    standingStatus: overdueMonths.length > 0 ? 'overdue' : 'good',
+    standingStatus: overdueMonths.length > 0 || legacyAdj > 0 ? 'overdue' : 'good',
   };
 }
 
