@@ -120,6 +120,10 @@ export interface PaymentReceipt {
   paymentDate: string;
   receiptFileName?: string;
   receiptDataUrl?: string;
+  fileHash?: string;
+  extractedAmount?: number;
+  extractedTransactionId?: string;
+  extractedPayerName?: string;
   status: 'pending' | 'verified' | 'rejected';
   reviewerNote?: string;
   reviewedBy?: string;

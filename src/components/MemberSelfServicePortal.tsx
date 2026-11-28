@@ -15,19 +15,22 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileCheck2,
   HeartHandshake,
   IdCard,
+  Loader2,
   PhoneCall,
   Plus,
   Send,
+  Sparkles,
   Star,
   Trash2,
   Upload,
   Users,
   Vote,
+  X,
 } from 'lucide-react';
 import {
-  ContributionStatus,
   EdirRequest,
   EdirState,
   EmergencyAlert,
@@ -37,8 +40,17 @@ import {
   PaymentReceipt,
 } from '../types';
 import { COPY, ROLE_LABELS, formatETB, formatMonthLabel, getText } from '../i18n';
-import { computeMemberFinancials, computeTreasurySummary } from '../utils/billing';
+import {
+  compareEcMonthKeys,
+  computeMemberFinancials,
+  computeTreasurySummary,
+} from '../utils/billing';
 import { formatEthiopianDate } from '../utils/ethiopianCalendar';
+import {
+  computeFileSha256,
+  extractReceiptFields,
+  findDuplicateReceipt,
+} from '../utils/receiptUtils';
 import { ApprovalStepper, StepItem } from './ApprovalStepper';
 import { uploadFileToStorage } from '../services/edirStore';
 import { DigitalIdCard, QrAttendanceScanner } from './DigitalIdAndScanner';
@@ -51,7 +63,7 @@ interface MemberSelfServicePortalProps {
   state: EdirState;
   onSubmitReceipt: (
     receipt: Omit<PaymentReceipt, 'id' | 'status' | 'submittedAt'>
-  ) => void;
+  ) => { ok: boolean; errorAm?: string; errorEn?: string } | void;
   onSubmitEmergency: (
     alert: Omit<EmergencyAlert, 'id' | 'status' | 'createdAt'>
   ) => void;
@@ -95,27 +107,51 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
   const treasury = computeTreasurySummary(state);
   const activeMeeting = state.meetings.find((m) => m.status === 'active');
 
+  // --- Dashboard Digital ID modal toggle ---
+  const [showIdCardModal, setShowIdCardModal] = useState(false);
+
   // --- Payments form state ---
   const [payType, setPayType] = useState<
     'monthly' | 'penalty_settlement' | 'founding' | 'tent' | 'chair' | 'special'
   >('monthly');
   const [includePenaltyInMonthly, setIncludePenaltyInMonthly] = useState(true);
-  const [selectedMonths, setSelectedMonths] = useState<string[]>(() => {
-    const unpaid = fin.breakdown.monthlyAll.items
-      .filter((it) => it.remaining > 0)
-      .map((it) => it.monthKey);
-    return unpaid.slice(0, 1);
-  });
+  const unpaidMonthItems = fin.breakdown.monthlyAll.items.filter(
+    (it) => it.remaining > 0
+  );
+  const [fromMonthKey, setFromMonthKey] = useState<string>(
+    () => unpaidMonthItems[0]?.monthKey || ''
+  );
+  const [toMonthKey, setToMonthKey] = useState<string>(
+    () => unpaidMonthItems[0]?.monthKey || ''
+  );
   const [selectedSpecialId, setSelectedSpecialId] = useState<string>(
     fin.unpaidSpecialContributions[0]?.id || ''
   );
+  const [paymentAmountMode, setPaymentAmountMode] = useState<'full' | 'custom'>('full');
   const [customAmount, setCustomAmount] = useState<string>('');
   const [channel, setChannel] = useState<PaymentReceipt['channel']>('CBE');
   const [payDate, setPayDate] = useState(new Date().toISOString().slice(0, 10));
   const receiptInputRef = useRef<HTMLInputElement>(null);
   const [receiptFileName, setReceiptFileName] = useState('');
   const [receiptDataUrl, setReceiptDataUrl] = useState('');
+  const [receiptFileHash, setReceiptFileHash] = useState('');
+  const [txIdInput, setTxIdInput] = useState('');
+  const [payerNameInput, setPayerNameInput] = useState('');
+  const [extractedAmount, setExtractedAmount] = useState<number | undefined>(
+    undefined
+  );
+  const [extractedTxId, setExtractedTxId] = useState<string | undefined>(
+    undefined
+  );
+  const [extractedName, setExtractedName] = useState<string | undefined>(
+    undefined
+  );
   const [uploadingReceipt, setUploadingReceipt] = useState(false);
+  const [extractingReceipt, setExtractingReceipt] = useState(false);
+  const [extractionStatus, setExtractionStatus] = useState<{
+    type: 'success' | 'info';
+    text: string;
+  } | null>(null);
   const [payError, setPayError] = useState('');
   const [payFeedback, setPayFeedback] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -165,7 +201,6 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
   const [showRequestsList, setShowRequestsList] = useState(false);
   const [showMessagesList, setShowMessagesList] = useState(false);
   const [showDocsList, setShowDocsList] = useState(false);
-  const [showMonthlyCycles, setShowMonthlyCycles] = useState(false);
 
   // --- Voting state ---
   const [pollSelections, setPollSelections] = useState<Record<string, string>>({});
@@ -183,11 +218,34 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     state.documents[0]?.id || null
   );
 
-  // Calculations for payment form
-  const unpaidMonthItems = fin.breakdown.monthlyAll.items.filter(
-    (it) => it.remaining > 0
-  );
-  const unpaidMonthsAll = unpaidMonthItems.map((it) => it.monthKey);
+  // Calculations for payment form (From / To contiguous Ethiopian month range)
+  const validFromMonth = unpaidMonthItems.some((m) => m.monthKey === fromMonthKey)
+    ? fromMonthKey
+    : unpaidMonthItems[0]?.monthKey || '';
+  const validToMonth =
+    unpaidMonthItems.some((m) => m.monthKey === toMonthKey) &&
+    validFromMonth &&
+    compareEcMonthKeys(toMonthKey, validFromMonth) >= 0
+      ? toMonthKey
+      : validFromMonth;
+
+  const selectedMonths =
+    payType === 'monthly' && validFromMonth
+      ? unpaidMonthItems
+          .filter(
+            (it) =>
+              compareEcMonthKeys(it.monthKey, validFromMonth) >= 0 &&
+              compareEcMonthKeys(it.monthKey, validToMonth) <= 0
+          )
+          .map((it) => it.monthKey)
+      : [];
+
+  const toMonthOptions = validFromMonth
+    ? unpaidMonthItems.filter(
+        (it) => compareEcMonthKeys(it.monthKey, validFromMonth) >= 0
+      )
+    : [];
+
   const selectedPenaltyItems = fin.penaltyBreakdownItems.filter((it) =>
     selectedMonths.includes(it.monthKey)
   );
@@ -219,9 +277,25 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       : selectedSpecial?.amount || 0;
   const parsedCustom = Number(customAmount);
   const computedPayAmount =
-    customAmount.trim() !== '' && Number.isFinite(parsedCustom) && parsedCustom >= 0
-      ? parsedCustom
+    paymentAmountMode === 'custom'
+      ? Number.isFinite(parsedCustom) && parsedCustom > 0
+        ? Math.round(parsedCustom * 100) / 100
+        : 0
       : defaultSuggestedAmount;
+
+  const remainingAfterPayment = Math.max(
+    0,
+    Math.round((defaultSuggestedAmount - computedPayAmount) * 100) / 100
+  );
+  const advanceOverTarget = Math.max(
+    0,
+    Math.round((computedPayAmount - defaultSuggestedAmount) * 100) / 100
+  );
+
+  const liveDuplicate = findDuplicateReceipt(state.paymentReceipts, {
+    fileHash: receiptFileHash || undefined,
+    transactionId: txIdInput.trim() || undefined,
+  });
 
   const handleReceiptFileChange = async (
     e: React.ChangeEvent<HTMLInputElement>
@@ -231,10 +305,30 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     if (!file) return;
     setPayError('');
     setPayFeedback('');
+    setExtractionStatus(null);
     setUploadingReceipt(true);
     setReceiptFileName(file.name);
     setReceiptDataUrl('');
+    setReceiptFileHash('');
+    setExtractedAmount(undefined);
+    setExtractedTxId(undefined);
+    setExtractedName(undefined);
+
     try {
+      const fileHash = await computeFileSha256(file);
+      const hashDup = findDuplicateReceipt(state.paymentReceipts, { fileHash });
+      if (hashDup.isDuplicate) {
+        setReceiptFileName('');
+        setPayError(
+          getText(
+            lang,
+            `ይህ የክፍያ ደረሰኝ ፋይል ቀደም ብሎ ገብቷል (${hashDup.existingReceipt?.referenceNumber || 'Existing Receipt'})። ተመሳሳይ ደረሰኝ ደግሞ መላክ አይቻልም።`,
+            `Duplicate receipt blocked: this exact receipt file was already submitted (Ref: ${hashDup.existingReceipt?.referenceNumber || 'Existing Receipt'}).`
+          )
+        );
+        return;
+      }
+
       const { url } = await uploadFileToStorage('receipts', file);
       if (!url) {
         setReceiptFileName('');
@@ -247,7 +341,81 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
         );
         return;
       }
+
+      setReceiptFileHash(fileHash);
       setReceiptDataUrl(url);
+      setUploadingReceipt(false);
+
+      // Automatically extract Amount, Transaction ID, and Payer Name from attached receipt
+      setExtractingReceipt(true);
+      const extracted = await extractReceiptFields(file);
+      if (extracted.ok) {
+        const foundParts: string[] = [];
+        if (extracted.amount && extracted.amount > 0) {
+          setExtractedAmount(extracted.amount);
+          setCustomAmount(String(extracted.amount));
+          setPaymentAmountMode('custom');
+          foundParts.push(
+            `${getText(lang, 'መጠን', 'Amount')}: ${formatETB(extracted.amount, lang)}`
+          );
+        }
+        if (extracted.transactionId) {
+          setExtractedTxId(extracted.transactionId);
+          setTxIdInput(extracted.transactionId);
+          foundParts.push(`ID: ${extracted.transactionId}`);
+        }
+        if (extracted.payerName) {
+          setExtractedName(extracted.payerName);
+          setPayerNameInput(extracted.payerName);
+          foundParts.push(`${getText(lang, 'ስም', 'Name')}: ${extracted.payerName}`);
+        }
+        if (extracted.bankChannel) {
+          setChannel(extracted.bankChannel);
+        }
+        if (extracted.paymentDate) {
+          setPayDate(extracted.paymentDate);
+        }
+
+        if (extracted.transactionId) {
+          const txDup = findDuplicateReceipt(state.paymentReceipts, {
+            transactionId: extracted.transactionId,
+          });
+          if (txDup.isDuplicate) {
+            setPayError(
+              getText(
+                lang,
+                `ማስጠንቀቂያ፡ በደረሰኙ ላይ የተገኘው ትራንዛክሽን ID (${extracted.transactionId}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
+                `Duplicate Transaction ID detected: "${extracted.transactionId}" has already been submitted.`
+              )
+            );
+          }
+        }
+
+        setExtractionStatus({
+          type: 'success',
+          text:
+            foundParts.length > 0
+              ? getText(
+                  lang,
+                  `ከደረሰኙ በራስ-ሰር የተነበቡ መረጃዎች — ${foundParts.join(' · ')} (ከመላክዎ በፊት ያረጋግጡ)።`,
+                  `Auto-extracted from receipt — ${foundParts.join(' · ')} (please verify before submitting).`
+                )
+              : getText(
+                  lang,
+                  'ደረሰኙ ተነቧል፤ እባክዎ የትራንዛክሽን ID፣ ስም እና የገንዘቡን መጠን ከታች ያረጋግጡ።',
+                  'Receipt scanned. Please verify or enter Transaction ID, Name, and Amount below.'
+                ),
+        });
+      } else {
+        setExtractionStatus({
+          type: 'info',
+          text: getText(
+            lang,
+            'ከደረሰኙ ላይ መረጃዎችን በራስ-ሰር ማንበብ አልተቻለም። እባክዎ ትራንዛክሽን ID፣ ስም እና መጠኑን ከታች በእጅ ያስገቡ።',
+            'Automatic receipt reading was unavailable for this file. Please enter Transaction ID, Name, and Amount below.'
+          ),
+        });
+      }
     } catch {
       setReceiptFileName('');
       setPayError(
@@ -259,17 +427,42 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       );
     } finally {
       setUploadingReceipt(false);
+      setExtractingReceipt(false);
     }
   };
 
   const submitPayment = (e: React.FormEvent) => {
     e.preventDefault();
     setPayError('');
-    if (payType === 'monthly' && selectedMonths.length === 0 && computedPayAmount <= 0)
+    setPayFeedback('');
+
+    if (payType === 'monthly' && selectedMonths.length === 0 && computedPayAmount <= 0) {
+      setPayError(
+        getText(
+          lang,
+          'እባክዎ የሚከፈለውን ወር (ከመች እስከመች) ወይም የሚከፍሉትን መጠን ይምረጡ።',
+          'Please select a From/To month range or enter a valid payment amount.'
+        )
+      );
       return;
-    if (payType === 'special' && !selectedSpecial) return;
-    if (computedPayAmount <= 0) return;
-    if (uploadingReceipt) return;
+    }
+    if (payType === 'special' && !selectedSpecial) {
+      setPayError(
+        getText(lang, 'እባክዎ የሚከፈለውን ልዩ መዋጮ ይምረጡ።', 'Please select a special levy.')
+      );
+      return;
+    }
+    if (!Number.isFinite(computedPayAmount) || computedPayAmount <= 0) {
+      setPayError(
+        getText(
+          lang,
+          'እባክዎ ከ 0 በላይ የሆነ ትክክለኛ የክፍያ መጠን ያስገቡ።',
+          'Please enter a valid payment amount greater than 0 ETB.'
+        )
+      );
+      return;
+    }
+    if (uploadingReceipt || extractingReceipt) return;
     if (!receiptFileName || !receiptDataUrl) {
       setPayError(
         getText(
@@ -280,12 +473,36 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       );
       return;
     }
+    const cleanTxId = txIdInput.trim();
+    if (cleanTxId.length < 3) {
+      setPayError(
+        getText(
+          lang,
+          'እባክዎ በደረሰኙ ላይ ያለውን ትራንዛክሽን ID (ቢያንስ 3 ቁምፊ) ያስገቡ ወይም ያረጋግጡ።',
+          'Please enter or verify the receipt Transaction ID (at least 3 characters).'
+        )
+      );
+      return;
+    }
 
-    const generatedReceiptCode = `${channel.toUpperCase()}-${currentUser.memberCode}-${Date.now()
-      .toString()
-      .slice(-6)}`;
+    if (liveDuplicate.isDuplicate) {
+      setPayError(
+        liveDuplicate.reason === 'file_hash'
+          ? getText(
+              lang,
+              'ተመሳሳይ የክፍያ ደረሰኝ ፋይል ቀደም ብሎ ተልኳል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።',
+              'Duplicate receipt file detected. You cannot submit the same receipt twice.'
+            )
+          : getText(
+              lang,
+              `ይህ ትራንዛክሽን ID (${cleanTxId}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
+              `Duplicate Transaction ID (${cleanTxId}): this receipt reference was already submitted.`
+            )
+      );
+      return;
+    }
 
-    onSubmitReceipt({
+    const result = onSubmitReceipt({
       memberId: currentUser.id,
       memberCode: currentUser.memberCode,
       memberNameAm: currentUser.fullNameAm,
@@ -307,14 +524,38 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
           ? computedPayAmount
           : 0,
       channel,
-      referenceNumber: generatedReceiptCode,
+      referenceNumber: cleanTxId,
       paymentDate: payDate,
       receiptFileName,
       receiptDataUrl,
+      fileHash: receiptFileHash || undefined,
+      extractedAmount,
+      extractedTransactionId: extractedTxId,
+      extractedPayerName: payerNameInput.trim() || extractedName,
     });
+
+    if (result && result.ok === false) {
+      setPayError(
+        getText(
+          lang,
+          result.errorAm || 'ተደጋጋሚ ደረሰኝ ተገኝቷል።',
+          result.errorEn || 'Duplicate receipt detected.'
+        )
+      );
+      return;
+    }
+
     setReceiptFileName('');
     setReceiptDataUrl('');
+    setReceiptFileHash('');
+    setTxIdInput('');
+    setPayerNameInput('');
+    setExtractedAmount(undefined);
+    setExtractedTxId(undefined);
+    setExtractedName(undefined);
+    setExtractionStatus(null);
     setCustomAmount('');
+    setPaymentAmountMode('full');
     setPayFeedback(
       getText(
         lang,
@@ -630,8 +871,8 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
             </div>
           )}
 
-          {/* 4 Personal KPIs */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 no-print">
+          {/* 3 Personal KPIs (Balance & Personal Contribution Breakdown hidden per request) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 no-print">
             {(() => {
               const tierMeta =
                 fin.standingTier === 'superstar'
@@ -738,39 +979,13 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
 
             <div className="bg-white border border-slate-200 border-t-4 border-t-[#047857] rounded-xl p-5 shadow-xs">
               <p className="text-xs text-slate-500 font-medium">
-                {getText(lang, 'ጠቅላላ የተከፈለ መዋጮ', 'Total Paid')}
+                {getText(lang, 'የተከፈሉ ወራት', 'Settled Monthly Cycles')}
               </p>
               <p className="mt-2 text-2xl font-bold text-[#064E3B] font-mono tabular-nums">
-                {formatETB(fin.totalPaidEstimated, lang)}
-              </p>
-              <p className="text-xs text-slate-500 mt-1.5 tabular-nums">
-                {fin.paidMonths.length}/{fin.breakdown.monthlyAll.items.length}{' '}
-                {getText(lang, 'ወራት', 'months settled')}
-                {fin.totalCredit > 0
-                  ? ` · +${formatETB(fin.totalCredit, lang)} ${getText(lang, 'ትርፍ', 'credit')}`
-                  : ''}
-              </p>
-            </div>
-
-            <div className="bg-white border border-slate-200 border-t-4 border-t-[#D97706] rounded-xl p-5 shadow-xs">
-              <p className="text-xs text-slate-500 font-medium">
-                {getText(lang, 'ቀሪ የሚከፈል ሂሳብ', 'Balance Due')}
-              </p>
-              <p
-                className={`mt-2 text-2xl font-bold font-mono tabular-nums ${
-                  fin.totalDue > 0 ? 'text-[#D97706]' : 'text-[#047857]'
-                }`}
-              >
-                {formatETB(fin.totalDue, lang)}
+                {fin.paidMonths.length}/{fin.breakdown.monthlyAll.items.length}
               </p>
               <p className="text-xs text-slate-500 mt-1.5">
-                {fin.autoPenaltyDue > 0
-                  ? getText(
-                      lang,
-                      `ቅጣትን ጨምሮ (${formatETB(fin.autoPenaltyDue, lang)})`,
-                      `Includes ${formatETB(fin.autoPenaltyDue, lang)} penalty`
-                    )
-                  : getText(lang, 'ምንም ቅጣት የለም', 'Zero penalties')}
+                {getText(lang, 'ወራት ተከፍለዋል', 'active months settled')}
               </p>
             </div>
 
@@ -787,7 +1002,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
             </div>
           </div>
 
-          {/* Ethiopian Calendar Penalty Policy & Live Breakdown Notice */}
+          {/* Ethiopian Calendar Penalty Policy Notice */}
           <div
             className={`rounded-xl p-4 border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print ${
               fin.autoPenaltyDue > 0
@@ -839,612 +1054,357 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                     )}
               </p>
             </div>
-            {fin.autoPenaltyDue > 0 && (
-              <button
-                type="button"
-                onClick={() => setTab('pay_receipt')}
-                className="px-3.5 py-2 bg-red-700 hover:bg-red-800 text-white text-xs font-bold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {getText(lang, 'ውዝፍ እና ቅጣት ክፈል', 'Settle Dues Now')}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setTab('pay_receipt')}
+              className={`px-3.5 py-2 text-white text-xs font-bold rounded-lg whitespace-nowrap shrink-0 cursor-pointer ${
+                fin.autoPenaltyDue > 0
+                  ? 'bg-red-700 hover:bg-red-800'
+                  : 'bg-[#064E3B] hover:bg-[#047857]'
+              }`}
+            >
+              {fin.autoPenaltyDue > 0
+                ? getText(lang, 'ውዝፍ እና ቅጣት ክፈል', 'Settle Dues Now')
+                : getText(lang, 'ክፍያ ፈጽም', 'Go to Payment')}
+            </button>
           </div>
 
-          {/* Personal Contribution Breakdown Matrix */}
-          <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xs no-print">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+          {/* Digital ID Card behind an on-demand Button */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs no-print">
+            <div className="flex items-center gap-3">
+              <span className="w-10 h-10 rounded-xl bg-[#064E3B] text-[#F59E0B] flex items-center justify-center shrink-0">
+                <IdCard className="w-5 h-5" />
+              </span>
               <div>
-                <h2 className="text-base font-bold text-[#064E3B]">
+                <h2 className="text-sm sm:text-base font-bold text-[#064E3B]">
+                  {getText(lang, 'ዲጂታል የአባልነት መታወቂያ ካርድ', 'Digital Membership ID Card')}
+                </h2>
+                <p className="text-xs text-slate-500">
                   {getText(
                     lang,
-                    'የግል የመዋጮ መዝገብ እና ቀሪ ዝርዝር',
-                    'Personal Contribution Breakdown & Balance'
+                    'የQR መታወቂያ ካርድዎን ለማየት፣ ፎቶ ለመቀየር ወይም ለማተም በተኑን ይጫኑ።',
+                    'Click the button to view, update photo, or print your official Edir Digital ID.'
+                  )}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowIdCardModal(true)}
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#064E3B] hover:bg-[#047857] text-white text-xs sm:text-sm font-bold rounded-xl cursor-pointer shadow-xs whitespace-nowrap shrink-0"
+            >
+              <IdCard className="w-4 h-4 text-[#F59E0B]" />
+              <span>{getText(lang, 'መታወቂያ አሳይ / Digital ID', 'Open Digital ID Card')}</span>
+            </button>
+          </div>
+
+          {/* On-demand Digital ID Modal */}
+          {showIdCardModal && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={getText(lang, 'ዲጂታል መታወቂያ', 'Digital ID Card')}
+              className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-6 overflow-y-auto print:static print:bg-white print:p-0"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setShowIdCardModal(false);
+              }}
+            >
+              <div className="w-full max-w-2xl relative print:max-w-none">
+                <div className="flex justify-end mb-2 no-print">
+                  <button
+                    type="button"
+                    onClick={() => setShowIdCardModal(false)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold rounded-lg shadow-md cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                    <span>{getText(lang, 'ዝጋ', 'Close')}</span>
+                  </button>
+                </div>
+                <DigitalIdCard
+                  lang={lang}
+                  member={currentUser}
+                  allowPhotoUpload
+                  onUpdatePhoto={onUpdatePhoto}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: SIMPLIFIED PAYMENT SCREEN WITH LOV DROPDOWNS, CUSTOM AMOUNT, DUPLICATE BLOCK & AUTO-EXTRACTION */}
+      {tab === 'pay_receipt' && (
+        <div className="space-y-6">
+          <section className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5 shadow-xs">
+            {/* Compact Header Bar */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-[#064E3B]">
+                  {getText(
+                    lang,
+                    'ክፍያ መፈፀሚያ (Pay Dues)',
+                    'Pay Dues — Simple & Guided'
                   )}
                 </h2>
                 <p className="text-xs text-slate-500">
                   {getText(
                     lang,
-                    'መመስረቻ፣ የ2017/2018+ ወርሃዊ፣ ድንኳን እና ወንበር መዋጮ ዝርዝር',
-                    'Founding fee, 2017 & 2018+ monthly dues, Tent, and Chair contributions'
+                    'ተከፋይ ሂሳብ (ቅጣትን ጨምሮ) ይምረጡ፣ ደረሰኝ ያያይዙ እና በአንድ ደረጃ ይላኩ።',
+                    'Select payable item (incl. penalties), customize amount if needed, and attach receipt.'
                   )}
                 </p>
               </div>
-              <span
-                className={`px-2.5 py-1 text-xs font-bold rounded border ${
-                  fin.breakdown.overallStatus === 'paid_full'
-                    ? 'bg-[#047857]/10 text-[#047857] border-[#047857]/30'
-                    : fin.breakdown.overallStatus === 'partial'
-                    ? 'bg-[#F59E0B]/15 text-[#D97706] border-[#D97706]/30'
-                    : 'bg-slate-100 text-slate-600 border-slate-200'
-                }`}
-              >
-                {fin.breakdown.overallStatus === 'paid_full'
-                  ? COPY[lang].paidFull
-                  : fin.breakdown.overallStatus === 'partial'
-                  ? COPY[lang].partial
-                  : COPY[lang].unpaid}
-              </span>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-[#064E3B] font-bold">
-                    <th className="py-2.5 px-3">{getText(lang, 'የመዋጮ አይነት', 'Category')}</th>
-                    <th className="py-2.5 px-3 text-right">{getText(lang, 'መደበኛ መጠን', 'Target')}</th>
-                    <th className="py-2.5 px-3 text-right">{getText(lang, 'የተከፈለ', 'Paid')}</th>
-                    <th className="py-2.5 px-3 text-right">{getText(lang, 'ቀሪ / ዕዳ', 'Remaining')}</th>
-                    <th className="py-2.5 px-3 text-right">{getText(lang, 'ትርፍ ክፍያ', 'Credit')}</th>
-                    <th className="py-2.5 px-3 text-right">{getText(lang, 'ሁኔታ', 'Status')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {(
-                    [
-                      {
-                        key: 'founding',
-                        labelAm: '1. የመመስረቻ ክፍያ (1,000)',
-                        labelEn: '1. Founding / Registration Fee',
-                        cat: fin.breakdown.founding,
-                      },
-                      {
-                        key: 'm2017',
-                        labelAm: '2. ወርሃዊ 2017 (ታህሳስ–ነሀሴ · 100/ወር)',
-                        labelEn: '2. Monthly 2017 (Tahsas–Nehase @ 100/mo)',
-                        cat: fin.breakdown.monthly2017,
-                      },
-                      {
-                        key: 'm2018',
-                        labelAm: '3. ወርሃዊ 2018+ (መስከረም 2018+ · 200/ወር)',
-                        labelEn: '3. Monthly 2018+ (Meskerem 2018+ @ 200/mo)',
-                        cat: fin.breakdown.monthly2018Plus,
-                      },
-                      {
-                        key: 'tent',
-                        labelAm: '4. የድንኳን መዋጮ (3,000)',
-                        labelEn: '4. Tent Contribution',
-                        cat: fin.breakdown.tent,
-                      },
-                      {
-                        key: 'chair',
-                        labelAm: '5. የወንበር መዋጮ (1,300)',
-                        labelEn: '5. Chair Contribution',
-                        cat: fin.breakdown.chair,
-                      },
-                    ] as const
-                  ).map((row) => {
-                    const badgeLabel = (st: ContributionStatus) =>
-                      st === 'paid_full'
-                        ? COPY[lang].paidFull
-                        : st === 'partial'
-                        ? COPY[lang].partial
-                        : COPY[lang].unpaid;
-                    const badgeCls = (st: ContributionStatus) =>
-                      st === 'paid_full'
-                        ? 'bg-[#047857]/10 text-[#047857] border-[#047857]/30'
-                        : st === 'partial'
-                        ? 'bg-[#F59E0B]/15 text-[#D97706] border-[#D97706]/30'
-                        : 'bg-slate-100 text-slate-600 border-slate-200';
-                    return (
-                      <tr key={row.key} className="hover:bg-slate-50/70">
-                        <td className="py-2.5 px-3 font-semibold text-slate-900">
-                          {getText(lang, row.labelAm, row.labelEn)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
-                          {formatETB(row.cat.target, lang)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-[#047857]">
-                          {formatETB(row.cat.paid, lang)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums text-[#D97706]">
-                          {formatETB(row.cat.remaining, lang)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700">
-                          {row.cat.credit > 0 ? `+${formatETB(row.cat.credit, lang)}` : '-'}
-                        </td>
-                        <td className="py-2.5 px-3 text-right">
-                          <span
-                            className={`inline-block px-2 py-0.5 text-[11px] font-bold rounded border ${badgeCls(
-                              row.cat.status
-                            )}`}
-                          >
-                            {badgeLabel(row.cat.status)}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setShowMonthlyCycles((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-200 hover:bg-slate-50 text-[#064E3B] text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                {showMonthlyCycles ? (
-                  <EyeOff className="w-3.5 h-3.5 text-[#D97706]" />
-                ) : (
-                  <Eye className="w-3.5 h-3.5 text-[#047857]" />
-                )}
-                <span>
-                  {showMonthlyCycles
-                    ? getText(lang, 'የወራት ዝርዝር ደብቅ', 'Hide Monthly Cycles')
-                    : getText(
-                        lang,
-                        `የእያንዳንዱን ወር ሁኔታ አሳይ (${fin.breakdown.monthlyAll.items.length})`,
-                        `View All Monthly Cycles (${fin.breakdown.monthlyAll.items.length})`
-                      )}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setTab('pay_receipt')}
-                className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
-              >
-                {getText(lang, 'ክፍያ ይላኩ / Pay', 'Make a Payment')}
-              </button>
-            </div>
-
-            {showMonthlyCycles && (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2 pt-2">
-                {fin.breakdown.monthlyAll.items.map((item) => (
-                  <div
-                    key={item.monthKey}
-                    className={`p-2.5 rounded-lg border text-xs ${
-                      item.status === 'paid_full'
-                        ? 'bg-[#047857]/5 border-[#047857]/30'
-                        : item.status === 'partial'
-                        ? 'bg-[#F59E0B]/10 border-[#D97706]/30'
-                        : 'bg-slate-50 border-slate-200'
-                    }`}
-                  >
-                    <p className="font-bold text-[#064E3B] truncate">
-                      {formatMonthLabel(item.monthKey, lang)}
-                    </p>
-                    <p className="font-mono text-[11px] text-slate-600 tabular-nums mt-0.5">
-                      {item.paid}/{item.rate} {getText(lang, 'ብር', 'ETB')}
-                    </p>
-                    <p
-                      className={`text-[10px] font-bold mt-0.5 ${
-                        item.status === 'paid_full'
-                          ? 'text-[#047857]'
-                          : item.status === 'partial'
-                          ? 'text-[#D97706]'
-                          : 'text-slate-500'
-                      }`}
-                    >
-                      {item.status === 'paid_full'
-                        ? COPY[lang].paidFull
-                        : item.status === 'partial'
-                        ? `${COPY[lang].partial} (${item.remaining})`
-                        : COPY[lang].unpaid}
-                    </p>
-                  </div>
-                ))}
+              <div className="px-3.5 py-2 rounded-lg bg-[#064E3B] text-white text-right shrink-0">
+                <p className="text-[10px] text-[#F59E0B] font-semibold uppercase tracking-wide">
+                  {getText(lang, 'የሚከፈል መጠን', 'Payable Now')}
+                </p>
+                <p className="text-lg font-bold font-mono tabular-nums">
+                  {formatETB(computedPayAmount, lang)}
+                </p>
               </div>
-            )}
-          </section>
-
-          <DigitalIdCard
-            lang={lang}
-            member={currentUser}
-            allowPhotoUpload
-            onUpdatePhoto={onUpdatePhoto}
-          />
-        </div>
-      )}
-
-      {/* TAB 2: CLEAR, EASY-TO-USE PAYMENT SCREEN */}
-      {tab === 'pay_receipt' && (
-        <div className="space-y-6">
-          {/* 3 Large, Plain Summary Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-2">
-              <p className="text-xs font-semibold text-slate-500">
-                {getText(
-                  lang,
-                  '1. የመዋጮ ቀሪ (መመስረቻ፣ ወርሃዊ፣ ድንኳን፣ ወንበር)',
-                  '1. Contribution Balance (Founding, Monthly, Tent, Chair)'
-                )}
-              </p>
-              <p className="text-3xl font-bold font-mono tabular-nums text-[#064E3B]">
-                {formatETB(fin.breakdown.totalRemaining, lang)}
-              </p>
-              <p className="text-xs text-slate-600 tabular-nums">
-                {getText(
-                  lang,
-                  `የተከፈለ ${formatETB(fin.breakdown.totalPaid, lang)} / ${formatETB(fin.breakdown.totalTarget, lang)} · ${unpaidMonthsAll.length} ያልተጠናቀቁ ወራት`,
-                  `Paid ${formatETB(fin.breakdown.totalPaid, lang)} / ${formatETB(fin.breakdown.totalTarget, lang)} · ${unpaidMonthsAll.length} unpaid/partial mos`
-                )}
-              </p>
             </div>
 
-            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-2">
-              <p className="text-xs font-semibold text-slate-500">
-                {getText(
-                  lang,
-                  '2. ልዩ መዋጮዎች እና ቅጣት',
-                  '2. Special Levies & Late Penalties'
-                )}
-              </p>
-              <p className="text-3xl font-bold font-mono tabular-nums text-[#D97706]">
-                {formatETB(fin.specialDue + fin.autoPenaltyDue, lang)}
-              </p>
-              <p className="text-xs text-slate-600 tabular-nums">
-                {getText(
-                  lang,
-                  `${fin.unpaidSpecialContributions.length} ልዩ መዋጮ · የ2019+ ቅጣት ${formatETB(fin.autoPenaltyDue, lang)} (እስከ 2018 ነፃ)`,
-                  `${fin.unpaidSpecialContributions.length} special levies · EC 2019+ Penalty ${formatETB(fin.autoPenaltyDue, lang)} (≤2018 grace)`
-                )}
-              </p>
-            </div>
-
-            <div className="bg-[#064E3B] text-white rounded-xl p-6 space-y-2">
-              <p className="text-xs font-semibold text-[#F59E0B]">
-                {getText(lang, '3. ጠቅላላ የሚከፈል ቀሪ', '3. Total Remaining Due')}
-              </p>
-              <p className="text-3xl font-bold font-mono tabular-nums text-white">
-                {formatETB(fin.totalDue, lang)}
-              </p>
-              <p className="text-xs text-white/80 tabular-nums">
-                {fin.totalDue > 0
-                  ? getText(
-                      lang,
-                      'በሙሉም ሆነ በከፊል (Partial) መክፈል ይችላሉ።',
-                      'You can submit full or partial payments per category.'
-                    )
-                  : getText(lang, 'ሁሉም ክፍያዎች ተከፍለዋል!', 'All dues settled!')}
-              </p>
-            </div>
-          </div>
-
-          {/* Simple 3-Step Payment Flow: 1. Category & Amount -> 2. Bank -> 3. Pay */}
-          <section className="bg-white border border-slate-200 rounded-xl p-6">
-            <h2 className="text-base font-bold text-[#064E3B] pb-3 mb-5 border-b border-slate-100">
-              {getText(
-                lang,
-                'ክፍያ መፈፀሚያ — የመዋጮ አይነት፣ መጠን እና ደረሰኝ',
-                'Pay Dues — Category, Amount & Receipt'
-              )}
-            </h2>
-            <form onSubmit={submitPayment} className="space-y-6">
-              {/* 1. Category & Amount */}
+            <form onSubmit={submitPayment} className="space-y-5">
+              {/* 1. Payable Items List of Values (LOV / Dropdown) */}
               <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="block text-xs font-bold text-[#064E3B]">
+                <label
+                  htmlFor="payable-lov"
+                  className="block text-xs font-bold text-[#064E3B]"
+                >
+                  {getText(
+                    lang,
+                    '1. ተከፋይ ሂሳብ ይምረጡ — ቅጣትን ጨምሮ (List of Values / LOV)',
+                    '1. Select Payable Item & Amount — incl. Penalties (LOV)'
+                  )}
+                </label>
+                <select
+                  id="payable-lov"
+                  value={payType}
+                  onChange={(e) => {
+                    setPayType(
+                      e.target.value as
+                        | 'monthly'
+                        | 'penalty_settlement'
+                        | 'founding'
+                        | 'tent'
+                        | 'chair'
+                        | 'special'
+                    );
+                    setCustomAmount('');
+                    setPaymentAmountMode('full');
+                  }}
+                  className="w-full px-3.5 py-2.5 text-sm font-semibold text-[#064E3B] border border-slate-300 rounded-lg bg-white focus:outline-none focus:border-[#064E3B]"
+                >
+                  <option value="monthly">
                     {getText(
                       lang,
-                      '1. የመዋጮ አይነት እና የሚከፈል መጠን',
-                      '1. Contribution Category & Payment Amount'
+                      fin.autoPenaltyDue > 0
+                        ? `ወርሃዊ መዋጮ + የዘገየ ቅጣት (ቀሪ ${formatETB(fin.breakdown.monthlyAll.remaining + fin.autoPenaltyDue, 'am')} — ቅጣት ${formatETB(fin.autoPenaltyDue, 'am')} ጨምሮ)`
+                        : `ወርሃዊ መዋጮ (ቀሪ ${formatETB(fin.breakdown.monthlyAll.remaining, 'am')})`,
+                      fin.autoPenaltyDue > 0
+                        ? `Monthly Dues + Late Penalty (Due: ${formatETB(fin.breakdown.monthlyAll.remaining + fin.autoPenaltyDue, 'en')} incl. ${formatETB(fin.autoPenaltyDue, 'en')} penalty)`
+                        : `Monthly Dues (Due: ${formatETB(fin.breakdown.monthlyAll.remaining, 'en')})`
                     )}
-                  </label>
-                  <span className="text-sm font-bold font-mono text-[#D97706] tabular-nums">
-                    {formatETB(computedPayAmount, lang)}
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-                  {(
-                    [
-                      {
-                        id: 'monthly',
-                        am:
-                          fin.autoPenaltyDue > 0
-                            ? 'ወርሃዊ (+ ቅጣት)'
-                            : 'ወርሃዊ መዋጮ',
-                        en:
-                          fin.autoPenaltyDue > 0
-                            ? 'Monthly (+ Penalty)'
-                            : 'Monthly Dues',
-                        rem: fin.breakdown.monthlyAll.remaining + fin.autoPenaltyDue,
-                      },
-                      {
-                        id: 'penalty_settlement',
-                        am: 'ቅጣት ብቻ',
-                        en: 'Penalty Only',
-                        rem: fin.autoPenaltyDue,
-                      },
-                      {
-                        id: 'founding',
-                        am: 'መመስረቻ (1,000)',
-                        en: 'Founding (1,000)',
-                        rem: fin.breakdown.founding.remaining,
-                      },
-                      {
-                        id: 'tent',
-                        am: 'ድንኳን (3,000)',
-                        en: 'Tent (3,000)',
-                        rem: fin.breakdown.tent.remaining,
-                      },
-                      {
-                        id: 'chair',
-                        am: 'ወንበር (1,300)',
-                        en: 'Chair (1,300)',
-                        rem: fin.breakdown.chair.remaining,
-                      },
-                      {
-                        id: 'special',
-                        am: 'ልዩ መዋጮ',
-                        en: 'Special Levy',
-                        rem: fin.specialDue,
-                      },
-                    ] as const
-                  ).map((cat) => (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      onClick={() => {
-                        setPayType(cat.id);
-                        setCustomAmount('');
-                      }}
-                      className={`px-3 py-2.5 text-left rounded-lg border cursor-pointer transition-colors ${
-                        payType === cat.id
-                          ? 'bg-[#064E3B] border-[#064E3B] text-white'
-                          : 'bg-white border-slate-200 text-[#064E3B] hover:bg-slate-50'
-                      }`}
-                    >
-                      <p className="text-xs font-bold truncate">
-                        {getText(lang, cat.am, cat.en)}
-                      </p>
-                      <p
-                        className={`text-[11px] font-mono tabular-nums mt-0.5 ${
-                          payType === cat.id ? 'text-[#F59E0B]' : 'text-slate-500'
-                        }`}
-                      >
-                        {getText(lang, 'ቀሪ፡', 'Due:')} {cat.rem.toLocaleString()}
-                      </p>
-                    </button>
-                  ))}
-                </div>
+                  </option>
+                  <option value="penalty_settlement">
+                    {getText(
+                      lang,
+                      `የዘገየ ቅጣት ብቻ — EC 2019+ (${formatETB(fin.autoPenaltyDue, 'am')})`,
+                      `Late Penalty Only — EC 2019+ (${formatETB(fin.autoPenaltyDue, 'en')})`
+                    )}
+                  </option>
+                  <option value="founding">
+                    {getText(
+                      lang,
+                      `የመመስረቻ ክፍያ — 1,000 ብር (ቀሪ ${formatETB(fin.breakdown.founding.remaining, 'am')})`,
+                      `Founding / Registration Fee — 1,000 ETB (Due: ${formatETB(fin.breakdown.founding.remaining, 'en')})`
+                    )}
+                  </option>
+                  <option value="tent">
+                    {getText(
+                      lang,
+                      `የድንኳን መዋጮ — 3,000 ብር (ቀሪ ${formatETB(fin.breakdown.tent.remaining, 'am')})`,
+                      `Tent Contribution — 3,000 ETB (Due: ${formatETB(fin.breakdown.tent.remaining, 'en')})`
+                    )}
+                  </option>
+                  <option value="chair">
+                    {getText(
+                      lang,
+                      `የወንበር መዋጮ — 1,300 ብር (ቀሪ ${formatETB(fin.breakdown.chair.remaining, 'am')})`,
+                      `Chair Contribution — 1,300 ETB (Due: ${formatETB(fin.breakdown.chair.remaining, 'en')})`
+                    )}
+                  </option>
+                  <option value="special">
+                    {getText(
+                      lang,
+                      `ልዩ መዋጮ (ቀሪ ${formatETB(fin.specialDue, 'am')})`,
+                      `Special Levy (Due: ${formatETB(fin.specialDue, 'en')})`
+                    )}
+                  </option>
+                </select>
 
+                {/* Monthly From/To Dropdowns (LOV) */}
                 {payType === 'monthly' && (
-                  <div className="pt-1 space-y-3">
+                  <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
                     {unpaidMonthItems.length === 0 ? (
                       <p className="text-xs text-[#047857] font-semibold">
-                        {getText(lang, 'ሁሉም ወርሃዊ ክፍያዎች ተከፍለዋል!', 'All active monthly dues are settled!')}
+                        {getText(
+                          lang,
+                          'ሁሉም ወርሃዊ ክፍያዎች ተከፍለዋል! በከፊል/ቅድመ ክፍያ መጠን መሙላት ይችላሉ።',
+                          'All active monthly dues are settled! You can enter a custom advance amount below.'
+                        )}
                       </p>
                     ) : (
                       <>
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[11px] font-semibold text-slate-600">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label
+                              htmlFor="from-month-lov"
+                              className="block text-[11px] font-bold text-slate-700 mb-1"
+                            >
+                              {getText(lang, 'ከየትኛው ወር (From Month)', 'From Month')}
+                            </label>
+                            <select
+                              id="from-month-lov"
+                              value={validFromMonth}
+                              onChange={(e) => {
+                                const nextFrom = e.target.value;
+                                setFromMonthKey(nextFrom);
+                                if (
+                                  !toMonthKey ||
+                                  compareEcMonthKeys(toMonthKey, nextFrom) < 0
+                                ) {
+                                  setToMonthKey(nextFrom);
+                                }
+                                if (paymentAmountMode === 'full') setCustomAmount('');
+                              }}
+                              className="w-full px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-[#064E3B]"
+                            >
+                              {unpaidMonthItems.map((item) => {
+                                const penItem = fin.penaltyBreakdownItems.find(
+                                  (p) => p.monthKey === item.monthKey
+                                );
+                                return (
+                                  <option key={item.monthKey} value={item.monthKey}>
+                                    {formatMonthLabel(item.monthKey, lang)} —{' '}
+                                    {formatETB(item.remaining, lang)}
+                                    {penItem
+                                      ? ` (+${formatETB(penItem.penalty, lang)} ${getText(lang, 'ቅጣት', 'penalty')})`
+                                      : ''}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="to-month-lov"
+                              className="block text-[11px] font-bold text-slate-700 mb-1"
+                            >
+                              {getText(lang, 'እስከየትኛው ወር (To Month)', 'To Month')}
+                            </label>
+                            <select
+                              id="to-month-lov"
+                              value={validToMonth}
+                              onChange={(e) => {
+                                setToMonthKey(e.target.value);
+                                if (paymentAmountMode === 'full') setCustomAmount('');
+                              }}
+                              className="w-full px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-[#064E3B]"
+                            >
+                              {toMonthOptions.map((item) => {
+                                const penItem = fin.penaltyBreakdownItems.find(
+                                  (p) => p.monthKey === item.monthKey
+                                );
+                                return (
+                                  <option key={item.monthKey} value={item.monthKey}>
+                                    {formatMonthLabel(item.monthKey, lang)} —{' '}
+                                    {formatETB(item.remaining, lang)}
+                                    {penItem
+                                      ? ` (+${formatETB(penItem.penalty, lang)} ${getText(lang, 'ቅጣት', 'penalty')})`
+                                      : ''}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          </div>
+                        </div>
+
+                        {selectedMonthsPenalty > 0 && (
+                          <div>
+                            <label
+                              htmlFor="penalty-include-lov"
+                              className="block text-[11px] font-bold text-slate-700 mb-1"
+                            >
+                              {getText(
+                                lang,
+                                'የቅጣት አካታች ሁኔታ (Penalty Option)',
+                                'Penalty Inclusion Option'
+                              )}
+                            </label>
+                            <select
+                              id="penalty-include-lov"
+                              value={includePenaltyInMonthly ? 'combined' : 'principal_only'}
+                              onChange={(e) => {
+                                setIncludePenaltyInMonthly(e.target.value === 'combined');
+                                if (paymentAmountMode === 'full') setCustomAmount('');
+                              }}
+                              className="w-full px-3 py-2 text-xs font-semibold border border-[#D97706]/40 rounded-lg bg-amber-50/70 text-[#064E3B]"
+                            >
+                              <option value="combined">
+                                {getText(
+                                  lang,
+                                  `ወርሃዊ + ቅጣት በአንድ ላይ (${formatETB(selectedMonthsBaseRemaining + selectedMonthsPenalty, 'am')})`,
+                                  `Combined: Monthly Dues + Penalty (${formatETB(selectedMonthsBaseRemaining + selectedMonthsPenalty, 'en')})`
+                                )}
+                              </option>
+                              <option value="principal_only">
+                                {getText(
+                                  lang,
+                                  `ወርሃዊ ብቻ (${formatETB(selectedMonthsBaseRemaining, 'am')})`,
+                                  `Monthly Dues Only (${formatETB(selectedMonthsBaseRemaining, 'en')})`
+                                )}
+                              </option>
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 text-xs">
+                          <span className="text-slate-600">
                             {getText(
                               lang,
-                              'የሚከፈሉ ወራትን ይምረጡ (ብዙ ወር በአንድ ላይ መምረጥ ይችላሉ)፡',
-                              'Select monthly cycles to pay:'
+                              `${selectedMonths.length} ወር (${formatETB(selectedMonthsBaseRemaining, 'am')}) + ቅጣት (${formatETB(effectiveMonthlyPenalty, 'am')})`,
+                              `${selectedMonths.length} month(s) (${formatETB(selectedMonthsBaseRemaining, 'en')}) + Penalty (${formatETB(effectiveMonthlyPenalty, 'en')})`
                             )}
                           </span>
-                          {unpaidMonthItems.length > 1 && (
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setCustomAmount('');
-                                  setSelectedMonths(unpaidMonthsAll);
-                                }}
-                                className="px-2.5 py-1 text-[11px] font-bold bg-[#064E3B]/10 hover:bg-[#064E3B]/20 text-[#064E3B] rounded cursor-pointer"
-                              >
-                                {getText(lang, 'ሁሉንም ያልተከፈሉ ምረጥ', 'Select All Unpaid')}
-                              </button>
-                              {selectedMonths.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setCustomAmount('');
-                                    setSelectedMonths([]);
-                                  }}
-                                  className="px-2.5 py-1 text-[11px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-600 rounded cursor-pointer"
-                                >
-                                  {getText(lang, 'አጽዳ', 'Clear')}
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                          {unpaidMonthItems.map((item) => {
-                            const m = item.monthKey;
-                            const checked = selectedMonths.includes(m);
-                            const penItem = fin.penaltyBreakdownItems.find(
-                              (p) => p.monthKey === m
-                            );
-                            const isOverdue = Boolean(penItem);
-                            return (
-                              <button
-                                key={m}
-                                type="button"
-                                onClick={() => {
-                                  setCustomAmount('');
-                                  setSelectedMonths((prev) =>
-                                    prev.includes(m)
-                                      ? prev.filter((x) => x !== m)
-                                      : [...prev, m]
-                                  );
-                                }}
-                                className={`px-3 py-2 text-xs rounded-lg border cursor-pointer font-semibold ${
-                                  checked
-                                    ? 'bg-[#064E3B] border-[#064E3B] text-white'
-                                    : item.status === 'partial'
-                                    ? 'bg-[#F59E0B]/10 border-[#D97706]/40 text-[#92400E]'
-                                    : isOverdue
-                                    ? 'bg-red-50 border-red-200 text-red-800'
-                                    : 'bg-white border-slate-200 text-slate-700'
-                                }`}
-                              >
-                                {formatMonthLabel(m, lang)} ({item.remaining} ETB
-                                {penItem ? ` +${penItem.penalty}` : ''})
-                              </button>
-                            );
-                          })}
+                          <span className="font-mono font-bold text-[#064E3B]">
+                            {formatETB(selectedMonthsBaseRemaining + effectiveMonthlyPenalty, lang)}
+                          </span>
                         </div>
                       </>
-                    )}
-
-                    {/* Combined Monthly Dues + Late Penalty Mode Toggle */}
-                    {selectedMonthsPenalty > 0 && (
-                      <div className="p-3 bg-amber-50/70 border border-[#D97706]/40 rounded-lg space-y-2">
-                        <p className="text-[11px] font-bold text-[#064E3B]">
-                          {getText(
-                            lang,
-                            'የክፍያ አማራጭ (ወርሃዊ እና ቅጣት በአንድ ደረሰኝ ወይም ለየብቻ)፡',
-                            'Payment Option (Combined Monthly + Penalty or Dues Only):'
-                          )}
-                        </p>
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIncludePenaltyInMonthly(true);
-                              setCustomAmount('');
-                            }}
-                            className={`px-3 py-1.5 text-xs font-bold rounded-lg border cursor-pointer ${
-                              includePenaltyInMonthly
-                                ? 'bg-[#064E3B] border-[#064E3B] text-white'
-                                : 'bg-white border-slate-200 text-slate-700'
-                            }`}
-                          >
-                            {getText(
-                              lang,
-                              `ወርሃዊ + ቅጣት በአንድ ላይ (${(selectedMonthsBaseRemaining + selectedMonthsPenalty).toLocaleString()} ብር)`,
-                              `Combined: Monthly + Penalty (${(selectedMonthsBaseRemaining + selectedMonthsPenalty).toLocaleString()} ETB)`
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIncludePenaltyInMonthly(false);
-                              setCustomAmount('');
-                            }}
-                            className={`px-3 py-1.5 text-xs font-bold rounded-lg border cursor-pointer ${
-                              !includePenaltyInMonthly
-                                ? 'bg-[#064E3B] border-[#064E3B] text-white'
-                                : 'bg-white border-slate-200 text-slate-700'
-                            }`}
-                          >
-                            {getText(
-                              lang,
-                              `ወርሃዊ ብቻ (${selectedMonthsBaseRemaining.toLocaleString()} ብር)`,
-                              `Monthly Dues Only (${selectedMonthsBaseRemaining.toLocaleString()} ETB)`
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Itemized Breakdown Card before Uploading One Receipt */}
-                    {selectedMonths.length > 0 && (
-                      <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5 text-xs">
-                        <div className="flex items-center justify-between text-slate-700">
-                          <span>
-                            {getText(
-                              lang,
-                              `የተመረጡ ወራት መዋጮ (${selectedMonths.length} ወር)፡`,
-                              `Selected Monthly Dues (${selectedMonths.length} mo):`
-                            )}
-                          </span>
-                          <span className="font-mono font-bold">
-                            {formatETB(selectedMonthsBaseRemaining, lang)}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between text-slate-700">
-                          <span>
-                            {getText(
-                              lang,
-                              'የዘገየ ክፍያ ቅጣት (EC 2019+)፡',
-                              'Late Penalty Included (EC 2019+):'
-                            )}
-                          </span>
-                          <span
-                            className={`font-mono font-bold ${
-                              effectiveMonthlyPenalty > 0
-                                ? 'text-red-700'
-                                : 'text-[#047857]'
-                            }`}
-                          >
-                            {formatETB(effectiveMonthlyPenalty, lang)}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between pt-1.5 border-t border-slate-200 font-bold text-[#064E3B]">
-                          <span>
-                            {getText(
-                              lang,
-                              'ጠቅላላ በአንድ ደረሰኝ የሚከፈል ድምር፡',
-                              'Combined Total (Single Receipt):'
-                            )}
-                          </span>
-                          <span className="font-mono text-sm text-[#D97706]">
-                            {formatETB(
-                              selectedMonthsBaseRemaining + effectiveMonthlyPenalty,
-                              lang
-                            )}
-                          </span>
-                        </div>
-                      </div>
                     )}
                   </div>
                 )}
 
                 {payType === 'penalty_settlement' && (
-                  <div className="p-3.5 bg-red-50/60 border border-red-200 rounded-xl space-y-2 text-xs">
-                    {fin.penaltyBreakdownItems.length === 0 ? (
-                      <p className="text-[#047857] font-semibold">
-                        {getText(
-                          lang,
-                          'ምንም የሚከፈል የዘገየ ቅጣት የለብዎትም (0 ብር)።',
-                          'You currently have 0 ETB late penalty due!'
-                        )}
-                      </p>
-                    ) : (
-                      <>
-                        <p className="font-bold text-red-900">
-                          {getText(
+                  <div className="p-3.5 bg-red-50/60 border border-red-200 rounded-xl text-xs flex items-center justify-between gap-2">
+                    <span className="font-semibold text-red-900">
+                      {fin.penaltyBreakdownItems.length === 0
+                        ? getText(
                             lang,
-                            'የዘገየ ክፍያ ቅጣት ዝርዝር (ከመስከረም 2019 ዓ.ም ጀምሮ)፡',
-                            'Itemized Late Penalties (Meskerem 2019 E.C. onwards):'
+                            'ምንም የሚከፈል የዘገየ ቅጣት የለብዎትም (0 ብር)።',
+                            'You currently have 0 ETB late penalty due!'
+                          )
+                        : getText(
+                            lang,
+                            `ከመስከረም 2019 ዓ.ም ጀምሮ ${fin.penaltyBreakdownItems.length} ያልተከፈሉ ወራት ቅጣት`,
+                            `EC 2019+ penalties across ${fin.penaltyBreakdownItems.length} overdue month(s)`
                           )}
-                        </p>
-                        <div className="divide-y divide-red-100">
-                          {fin.penaltyBreakdownItems.map((it) => (
-                            <div
-                              key={it.monthKey}
-                              className="py-1 flex items-center justify-between"
-                            >
-                              <span>{formatMonthLabel(it.monthKey, lang)}</span>
-                              <span className="font-mono font-bold text-red-700">
-                                {formatETB(it.penalty, lang)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                        <div className="flex items-center justify-between pt-1.5 border-t border-red-200 font-bold text-red-900">
-                          <span>{getText(lang, 'ጠቅላላ ቅጣት፡', 'Total Penalty Due:')}</span>
-                          <span className="font-mono text-sm">
-                            {formatETB(fin.autoPenaltyDue, lang)}
-                          </span>
-                        </div>
-                      </>
-                    )}
+                    </span>
+                    <span className="font-mono font-bold text-red-700 shrink-0">
+                      {formatETB(fin.autoPenaltyDue, lang)}
+                    </span>
                   </div>
                 )}
 
@@ -1453,7 +1413,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                     value={selectedSpecialId}
                     onChange={(e) => {
                       setSelectedSpecialId(e.target.value);
-                      setCustomAmount('');
+                      if (paymentAmountMode === 'full') setCustomAmount('');
                     }}
                     className="w-full px-3.5 py-2.5 text-sm border border-slate-200 rounded-lg bg-white"
                   >
@@ -1469,223 +1429,182 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                     ))}
                   </select>
                 )}
+              </div>
 
-                {(payType === 'founding' || payType === 'tent' || payType === 'chair') && (
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
-                    <span>
-                      {payType === 'founding'
-                        ? getText(lang, 'የመመስረቻ ክፍያ', 'Founding Fee')
-                        : payType === 'tent'
-                        ? getText(lang, 'የድንኳን መዋጮ', 'Tent Contribution')
-                        : getText(lang, 'የወንበር መዋጮ', 'Chair Contribution')}
-                      :{' '}
-                      <strong className="font-mono">
-                        {formatETB(
-                          payType === 'founding'
-                            ? fin.breakdown.founding.paid
-                            : payType === 'tent'
-                            ? fin.breakdown.tent.paid
-                            : fin.breakdown.chair.paid,
-                          lang
-                        )}
-                      </strong>{' '}
-                      /
-                      <strong className="font-mono ml-1">
-                        {formatETB(
-                          payType === 'founding'
-                            ? fin.breakdown.founding.target
-                            : payType === 'tent'
-                            ? fin.breakdown.tent.target
-                            : fin.breakdown.chair.target,
-                          lang
-                        )}
-                      </strong>
-                    </span>
-                    <span className="font-mono font-bold text-[#D97706]">
-                      {getText(lang, 'ቀሪ፡', 'Remaining:')} {formatETB(defaultSuggestedAmount, lang)}
-                    </span>
+              {/* 2. Payment Amount (Full vs Customizable / Partial Payment) */}
+              <div className="pt-4 border-t border-slate-100 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-bold text-[#064E3B]">
+                    {getText(
+                      lang,
+                      '2. የክፍያ መጠን (ሙሉ ወይም በከፊል / ማስተካከያ)',
+                      '2. Payment Amount (Full or Partial / Custom)'
+                    )}
+                  </label>
+                  <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-50">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentAmountMode('full');
+                        setCustomAmount('');
+                      }}
+                      className={`px-3 py-1 text-[11px] font-bold rounded-md cursor-pointer transition-colors ${
+                        paymentAmountMode === 'full'
+                          ? 'bg-[#064E3B] text-white'
+                          : 'text-slate-600 hover:text-[#064E3B]'
+                      }`}
+                    >
+                      {getText(lang, 'ሙሉ / የተሰላ', 'Full Suggested')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentAmountMode('custom');
+                        if (!customAmount && defaultSuggestedAmount > 0) {
+                          setCustomAmount(String(defaultSuggestedAmount));
+                        }
+                      }}
+                      className={`px-3 py-1 text-[11px] font-bold rounded-md cursor-pointer transition-colors ${
+                        paymentAmountMode === 'custom'
+                          ? 'bg-[#D97706] text-white'
+                          : 'text-slate-600 hover:text-[#064E3B]'
+                      }`}
+                    >
+                      {getText(lang, 'በከፊል / አስተካክል', 'Partial / Custom')}
+                    </button>
                   </div>
-                )}
+                </div>
 
-                {/* Flexible Partial / Full / Advance Amount Input */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      {getText(
-                        lang,
-                        'የሚከፍሉት መጠን (ETB — በከፊል ወይም በሙሉ)',
-                        'Payment Amount (ETB — Full or Partial)'
-                      )}
-                    </label>
                     <input
                       type="number"
                       min={1}
-                      value={customAmount !== '' ? customAmount : defaultSuggestedAmount || ''}
-                      onChange={(e) => setCustomAmount(e.target.value)}
+                      step="any"
+                      disabled={paymentAmountMode === 'full'}
+                      value={
+                        paymentAmountMode === 'custom'
+                          ? customAmount
+                          : defaultSuggestedAmount || ''
+                      }
+                      onChange={(e) => {
+                        setPaymentAmountMode('custom');
+                        setCustomAmount(e.target.value);
+                      }}
                       placeholder={String(defaultSuggestedAmount || 0)}
-                      className="w-full px-3 py-2 text-sm font-mono font-bold text-[#064E3B] border border-slate-300 rounded-lg bg-white"
+                      className={`w-full px-3.5 py-2.5 text-sm font-mono font-bold border rounded-lg ${
+                        paymentAmountMode === 'custom'
+                          ? 'border-[#D97706] bg-white text-[#064E3B]'
+                          : 'border-slate-200 bg-slate-50 text-slate-700'
+                      }`}
                     />
                   </div>
-                  <p className="text-[11px] text-slate-500 pt-4">
-                    {getText(
-                      lang,
-                      'በከፊል ከሆነ የሚከፍሉትን ብር ይጻፉ፤ ገንዘብ ያዥ ሲያረጋግጥ በቀሪው ላይ ይቀነሳል።',
-                      'Enter a partial amount if paying in installments; verified payments credit your category balance.'
+                  <div className="text-xs text-slate-600 space-y-0.5">
+                    {computedPayAmount > 0 && remainingAfterPayment > 0 && (
+                      <p className="font-semibold text-[#D97706]">
+                        {getText(
+                          lang,
+                          `ከዚህ በከፊል ክፍያ በኋላ ቀሪ፡ ${formatETB(remainingAfterPayment, 'am')}`,
+                          `Remaining after partial payment: ${formatETB(remainingAfterPayment, 'en')}`
+                        )}
+                      </p>
                     )}
-                  </p>
+                    {computedPayAmount > 0 && advanceOverTarget > 0 && (
+                      <p className="font-semibold text-[#047857]">
+                        {getText(
+                          lang,
+                          `ቅድመ/ትርፍ ክፍያ፡ +${formatETB(advanceOverTarget, 'am')}`,
+                          `Advance credit above target: +${formatETB(advanceOverTarget, 'en')}`
+                        )}
+                      </p>
+                    )}
+                    {computedPayAmount > 0 &&
+                      remainingAfterPayment === 0 &&
+                      advanceOverTarget === 0 && (
+                        <p className="font-semibold text-[#047857]">
+                          {getText(
+                            lang,
+                            'የተመረጠውን ሂሳብ በሙሉ ይሸፍናል።',
+                            'Settles the selected balance in full.'
+                          )}
+                        </p>
+                      )}
+                  </div>
                 </div>
               </div>
 
-              {/* 2. Bank Selection (CBE & Coop only) */}
-              <div className="pt-4 border-t border-slate-100 space-y-4">
-                <label className="block text-xs font-bold text-[#064E3B]">
-                  {getText(lang, '2. ባንክ ይምረጡ (Bank)', '2. Select Bank')}
+              {/* 3. Bank Account (Compact LOV) */}
+              <div className="pt-4 border-t border-slate-100 space-y-3">
+                <label
+                  htmlFor="bank-channel-lov"
+                  className="block text-xs font-bold text-[#064E3B]"
+                >
+                  {getText(lang, '3. የባንክ ሂሳብ ይምረጡ (Bank)', '3. Select Bank Account')}
                 </label>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {(
-                    [
-                      {
-                        id: 'CBE',
-                        titleAm: 'CBE (የኢትዮጵያ ንግድ ባንክ)',
-                        titleEn: 'CBE (Commercial Bank of Ethiopia)',
-                        account: cbeAccount,
-                      },
-                      {
-                        id: 'Coop',
-                        titleAm: 'Coop (ኮኦፕ ባንክ)',
-                        titleEn: 'Coop (Cooperative Bank of Oromia)',
-                        account: coopAccount,
-                      },
-                    ] as const
-                  ).map((bank) => {
-                    const active = channel === bank.id;
-                    return (
-                      <button
-                        key={bank.id}
-                        type="button"
-                        onClick={() => setChannel(bank.id)}
-                        className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-xl border text-left cursor-pointer transition-colors ${
-                          active
-                            ? 'bg-[#064E3B] border-[#064E3B] text-white'
-                            : 'bg-white border-slate-200 text-[#064E3B] hover:bg-slate-50'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <Building2
-                            className={`w-5 h-5 shrink-0 ${
-                              active ? 'text-[#F59E0B]' : 'text-[#047857]'
-                            }`}
-                          />
-                          <div className="min-w-0">
-                            <p className="text-xs sm:text-sm font-bold truncate">
-                              {getText(lang, bank.titleAm, bank.titleEn)}
-                            </p>
-                            <p
-                              className={`text-xs font-mono tabular-nums ${
-                                active ? 'text-[#F59E0B]' : 'text-slate-600'
-                              }`}
-                            >
-                              {bank.account}
-                            </p>
-                          </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center">
+                  <select
+                    id="bank-channel-lov"
+                    value={channel}
+                    onChange={(e) =>
+                      setChannel(e.target.value as PaymentReceipt['channel'])
+                    }
+                    className="sm:col-span-6 px-3.5 py-2.5 text-xs sm:text-sm font-semibold border border-slate-300 rounded-lg bg-white text-[#064E3B]"
+                  >
+                    <option value="CBE">
+                      CBE ({getText(lang, 'የኢትዮጵያ ንግድ ባንክ', 'Commercial Bank')}) — {cbeAccount}
+                    </option>
+                    <option value="Coop">
+                      Coop ({getText(lang, 'ኮኦፕ ባንክ', 'Cooperative Bank')}) — {coopAccount}
+                    </option>
+                  </select>
 
-                {/* Selected Bank Payment Details */}
-                <div className="p-5 bg-slate-50 border border-[#064E3B]/20 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
-                  <div className="space-y-1">
-                    <p className="text-xs font-bold text-[#064E3B]">
-                      {channel === 'CBE'
-                        ? getText(
-                            lang,
-                            'የኢትዮጵያ ንግድ ባንክ (CBE)',
-                            'Commercial Bank of Ethiopia (CBE)'
-                          )
-                        : getText(
-                            lang,
-                            'ኮኦፕ ባንክ (Coop Bank)',
-                            'Cooperative Bank of Oromia (Coop)'
-                          )}
-                    </p>
-                    <p className="text-xs text-slate-600">
-                      {getText(lang, 'የተቀባይ ስም፡ ', 'Account Name: ')}
-                      <strong className="text-slate-900">{cbeAccountName}</strong>
-                    </p>
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      <span className="text-xs text-slate-600">
-                        {getText(lang, 'የሂሳብ ቁጥር፡', 'Account No:')}
-                      </span>
-                      <code className="px-2.5 py-1 bg-white border border-slate-200 rounded-md text-sm font-mono font-bold text-[#064E3B] select-all">
-                        {channel === 'CBE' ? cbeAccount : coopAccount}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          copyValue(
-                            'account',
-                            channel === 'CBE' ? cbeAccount : coopAccount
-                          )
-                        }
-                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-[#064E3B] rounded-md cursor-pointer"
-                      >
-                        {copiedKey === 'account' ? (
-                          <Check className="w-3.5 h-3.5 text-[#047857]" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" />
-                        )}
-                        <span>
-                          {copiedKey === 'account'
-                            ? COPY[lang].copied
-                            : getText(lang, 'ቁጥር ቅዳ', 'Copy')}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+                  <div className="sm:col-span-6 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => copyValue('amount', String(computedPayAmount))}
-                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 bg-white border border-slate-200 hover:bg-slate-100 text-xs font-bold text-[#064E3B] rounded-lg cursor-pointer"
+                      onClick={() =>
+                        copyValue(
+                          'account',
+                          channel === 'CBE' ? cbeAccount : coopAccount
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-50 border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-[#064E3B] rounded-lg cursor-pointer"
                     >
-                      {copiedKey === 'amount' ? (
+                      {copiedKey === 'account' ? (
                         <Check className="w-3.5 h-3.5 text-[#047857]" />
                       ) : (
                         <Copy className="w-3.5 h-3.5" />
                       )}
-                      <span className="font-mono tabular-nums">
-                        {copiedKey === 'amount'
+                      <span>
+                        {copiedKey === 'account'
                           ? COPY[lang].copied
-                          : formatETB(computedPayAmount, lang)}
+                          : `${getText(lang, 'ሂሳብ ቅዳ', 'Copy')}: ${
+                              channel === 'CBE' ? cbeAccount : coopAccount
+                            }`}
                       </span>
                     </button>
-
                     <a
                       href={channel === 'CBE' ? 'tel:*889%23' : 'tel:*841%23'}
-                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-bold rounded-lg whitespace-nowrap"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-bold rounded-lg whitespace-nowrap"
                     >
                       <PhoneCall className="w-3.5 h-3.5" />
-                      <span>
-                        {channel === 'CBE'
-                          ? getText(lang, 'በCBE (*889#) ክፈል', 'Pay via *889#')
-                          : getText(lang, 'በCoop (*841#) ክፈል', 'Pay via *841#')}
-                      </span>
+                      <span>{channel === 'CBE' ? '*889#' : '*841#'}</span>
                     </a>
                   </div>
                 </div>
+                <p className="text-[11px] text-slate-500">
+                  {getText(lang, 'የተቀባይ ስም፡ ', 'Account Name: ')}
+                  <strong className="text-slate-800">{cbeAccountName}</strong>
+                </p>
               </div>
 
-              {/* 3. Pay & Confirm (Receipt Required, No Ref No.) */}
+              {/* 4. Attach Receipt + Auto-Extraction + Duplicate Detection */}
               <div className="pt-4 border-t border-slate-100 space-y-4">
                 <label className="block text-xs font-bold text-[#064E3B]">
                   {getText(
                     lang,
-                    '3. ደረሰኝ አታች ያድርጉ እና ክፍያ ይላኩ (Pay)',
-                    '3. Attach Receipt & Pay'
+                    '4. ደረሰኝ አታች ያድርጉ (መረጃ በራስ-ሰር ይነበባል እና ተደጋጋሚ ደረሰኝ ይከለከላል)',
+                    '4. Attach Receipt (Auto-Extracts Details & Blocks Duplicates)'
                   )}
                 </label>
 
@@ -1725,14 +1644,18 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                           : 'bg-slate-50 hover:bg-slate-100 border-dashed border-[#D97706] text-[#064E3B]'
                       }`}
                     >
-                      {receiptDataUrl ? (
-                        <CheckCircle2 className="w-4 h-4 text-[#047857] shrink-0" />
+                      {uploadingReceipt || extractingReceipt ? (
+                        <Loader2 className="w-4 h-4 text-[#D97706] animate-spin shrink-0" />
+                      ) : receiptDataUrl ? (
+                        <FileCheck2 className="w-4 h-4 text-[#047857] shrink-0" />
                       ) : (
                         <Upload className="w-4 h-4 text-[#047857] shrink-0" />
                       )}
                       <span className="truncate">
                         {uploadingReceipt
-                          ? getText(lang, 'በመጫን ላይ...', 'Attaching receipt...')
+                          ? getText(lang, 'ደረሰኝ በመጫን ላይ...', 'Uploading receipt...')
+                          : extractingReceipt
+                          ? getText(lang, 'መረጃ በማንበብ ላይ...', 'Reading receipt details...')
                           : receiptFileName && receiptDataUrl
                           ? `${receiptFileName} (${getText(lang, 'ተያይዟል', 'Attached')})`
                           : getText(
@@ -1745,6 +1668,94 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                   </div>
                 </div>
 
+                {extractionStatus && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+                      extractionStatus.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-[#064E3B]'
+                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                    }`}
+                  >
+                    <Sparkles className="w-4 h-4 shrink-0 mt-0.5 text-[#D97706]" />
+                    <span>{extractionStatus.text}</span>
+                  </div>
+                )}
+
+                {/* Extracted / Verified Receipt Fields: Transaction ID, Payer Name, Amount */}
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {getText(
+                        lang,
+                        'ትራንዛክሽን ID (Transaction ID) *',
+                        'Transaction ID / Ref No. *'
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={txIdInput}
+                      onChange={(e) => {
+                        setTxIdInput(e.target.value);
+                        setPayError('');
+                      }}
+                      placeholder="e.g. FT24315ABC12"
+                      className={`w-full px-3 py-2 text-xs font-mono font-bold border rounded-lg bg-white ${
+                        liveDuplicate.isDuplicate
+                          ? 'border-red-500 text-red-700'
+                          : 'border-slate-300 text-slate-900'
+                      }`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {getText(
+                        lang,
+                        'በደረሰኙ ላይ ያለ ስም (Name)',
+                        'Payer Name (on Receipt)'
+                      )}
+                    </label>
+                    <input
+                      type="text"
+                      value={payerNameInput}
+                      onChange={(e) => setPayerNameInput(e.target.value)}
+                      placeholder={currentUser.fullNameEn}
+                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {getText(
+                        lang,
+                        'በደረሰኙ የተነበበ / የሚላክ ብር (Amount)',
+                        'Verified Amount (ETB)'
+                      )}
+                    </label>
+                    <div className="px-3 py-2 text-xs font-mono font-bold border border-slate-200 rounded-lg bg-white text-[#064E3B] tabular-nums">
+                      {formatETB(computedPayAmount, lang)}
+                    </div>
+                  </div>
+                </div>
+
+                {liveDuplicate.isDuplicate && (
+                  <div className="p-3 bg-red-50 border border-red-300 rounded-lg text-xs text-red-800 font-bold flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                    <span>
+                      {liveDuplicate.reason === 'file_hash'
+                        ? getText(
+                            lang,
+                            'ተመሳሳይ የደረሰኝ ፋይል ቀደም ብሎ ገብቷል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።',
+                            'Duplicate receipt file detected. Submitting the same receipt twice is blocked.'
+                          )
+                        : getText(
+                            lang,
+                            `ይህ ትራንዛክሽን ID (${txIdInput.trim()}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
+                            `Duplicate Transaction ID (${txIdInput.trim()}) detected. This receipt was already submitted.`
+                          )}
+                    </span>
+                  </div>
+                )}
+
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2 border-t border-slate-100">
                   <div className="text-left">
                     <p className="text-[11px] text-slate-500">
@@ -1756,7 +1767,12 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                   </div>
                   <button
                     type="submit"
-                    disabled={computedPayAmount <= 0 || uploadingReceipt}
+                    disabled={
+                      computedPayAmount <= 0 ||
+                      uploadingReceipt ||
+                      extractingReceipt ||
+                      liveDuplicate.isDuplicate
+                    }
                     className="inline-flex items-center justify-center gap-2 px-7 py-3.5 bg-[#064E3B] hover:bg-[#047857] text-white text-sm font-bold rounded-xl cursor-pointer disabled:opacity-50"
                   >
                     <Send className="w-4 h-4 text-[#F59E0B]" />

@@ -82,6 +82,7 @@ import {
   markLocalNotifRead,
   showBrowserPushNotification,
 } from './utils/pushNotifications';
+import { findDuplicateReceipt } from './utils/receiptUtils';
 import { GoogleAuthPayload, LoginView } from './components/LoginView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { ChairmanModule } from './components/ChairmanModule';
@@ -475,7 +476,27 @@ export default function App() {
 
   const handleSubmitReceipt = (
     payload: Omit<PaymentReceipt, 'id' | 'status' | 'submittedAt'>
-  ) => {
+  ): { ok: boolean; errorAm?: string; errorEn?: string } => {
+    const dup = findDuplicateReceipt(state.paymentReceipts, {
+      fileHash: payload.fileHash,
+      transactionId: payload.referenceNumber,
+    });
+    if (dup.isDuplicate) {
+      return dup.reason === 'file_hash'
+        ? {
+            ok: false,
+            errorAm:
+              'ተመሳሳይ የክፍያ ደረሰኝ ፋይል ቀደም ብሎ ተልኳል። አንድን ደረሰኝ ሁለት ጊዜ መላክ አይቻልም።',
+            errorEn:
+              'Duplicate receipt detected: this exact receipt file was already submitted.',
+          }
+        : {
+            ok: false,
+            errorAm: `ይህ ትራንዛክሽን ID (${payload.referenceNumber}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
+            errorEn: `Duplicate Transaction ID (${payload.referenceNumber}): this receipt reference has already been submitted.`,
+          };
+    }
+
     const newRec: PaymentReceipt = {
       ...payload,
       id: `rec-${Date.now()}`,
@@ -494,6 +515,7 @@ export default function App() {
         details: `${payload.memberCode} submitted ${payload.amount} ETB via ${payload.channel} (${payload.referenceNumber}).`,
       }
     );
+    return { ok: true };
   };
 
   const handleSubmitEmergency = (

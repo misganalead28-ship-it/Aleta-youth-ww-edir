@@ -426,6 +426,9 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                     </span>{' '}
                     · {pendingReceipts[0].channel} · Ref:{' '}
                     {pendingReceipts[0].referenceNumber}
+                    {pendingReceipts[0].extractedPayerName
+                      ? ` · ${getText(lang, 'ከፋይ፡', 'Payer:')} ${pendingReceipts[0].extractedPayerName}`
+                      : ''}
                   </p>
                 </div>
                 <div className="flex gap-2 shrink-0">
@@ -484,8 +487,11 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                               ? ` (+${formatETB(r.penaltyIncluded, lang)} ${getText(lang, 'ቅጣት', 'penalty')})`
                               : ''}
                           </span>{' '}
-                          · {r.channel} · Ref: {r.referenceNumber} · {r.paymentDate} ·{' '}
-                          {COPY[lang][r.status]}
+                          · {r.channel} · Ref: {r.referenceNumber}
+                          {r.extractedPayerName
+                            ? ` · ${getText(lang, 'ከፋይ፡', 'Payer:')} ${r.extractedPayerName}`
+                            : ''}{' '}
+                          · {r.paymentDate} · {COPY[lang][r.status]}
                         </p>
                       </div>
                       {r.status === 'pending' && (
