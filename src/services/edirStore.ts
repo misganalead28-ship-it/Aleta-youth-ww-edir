@@ -1,4 +1,6 @@
 import {
+  arrayRemove,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
@@ -18,14 +20,25 @@ import {
   DEFAULT_RATE_TIMELINE,
   INITIAL_EDIR_STATE,
 } from '../data/seedData';
-import { AuditLogEntry, EdirState, MemberRecord, Role } from '../types';
+import {
+  AuditLogEntry,
+  DeletedMemberRecord,
+  EdirState,
+  MemberRecord,
+  Role,
+} from '../types';
 
 const LOCAL_CACHE_KEY = 'aleta_wondo_edir_state_v1';
+const DELETED_IDS_CACHE_KEY = 'aleta_wondo_deleted_ids_v1';
 const LEGACY_CSV_V2_CACHE_FLAG = 'aleta_wondo_csv_v2_imported';
 const LEGACY_ENAGU_PAYMENTS_CACHE_FLAG = 'aleta_wondo_enagu_2017_2019_v1';
 const CSV_AND_PAYMENTS_PURGED_FLAG = 'aleta_wondo_csv_payments_purged_v1';
 const KIFYA_2017_2019_V3_FLAG = 'aleta_wondo_kifya_2017_2019_v3_imported';
 const TENT_CHAIR_V4_FLAG = 'aleta_wondo_tent_chair_v4_imported';
+const OPENING_BALANCE_ZERO_V5_FLAG = 'aleta_wondo_opening_balance_zero_v5';
+const ASSET_VALUE_ZERO_V6_FLAG = 'aleta_wondo_asset_value_zero_v6';
+
+const DEFAULT_SEED_ASSET_IDS = new Set(['ast-1', 'ast-2', 'ast-3', 'ast-4']);
 
 export const COMMITTEE_MEMBER_IDS = new Set([
   'mem-chairman',
@@ -104,6 +117,73 @@ const COLLECTION_KEYS: (keyof Omit<EdirState, 'billingConfig'>)[] = [
   'polls',
   'notifications',
 ];
+
+export function stripUndefinedDeep<T>(value: T): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (v !== undefined) {
+      out[k] = stripUndefinedDeep(v);
+    }
+  }
+  return out as T;
+}
+
+export function readLocalDeletedTracking(): {
+  deletedIds: Set<string>;
+  permDeletedIds: Set<string>;
+} {
+  try {
+    if (typeof localStorage === 'undefined') {
+      return { deletedIds: new Set(), permDeletedIds: new Set() };
+    }
+    const raw = localStorage.getItem(DELETED_IDS_CACHE_KEY);
+    if (!raw) return { deletedIds: new Set(), permDeletedIds: new Set() };
+    const parsed = JSON.parse(raw) as {
+      deletedIds?: unknown;
+      permDeletedIds?: unknown;
+    };
+    return {
+      deletedIds: new Set(
+        Array.isArray(parsed.deletedIds)
+          ? parsed.deletedIds.filter((x): x is string => typeof x === 'string')
+          : []
+      ),
+      permDeletedIds: new Set(
+        Array.isArray(parsed.permDeletedIds)
+          ? parsed.permDeletedIds.filter((x): x is string => typeof x === 'string')
+          : []
+      ),
+    };
+  } catch {
+    return { deletedIds: new Set(), permDeletedIds: new Set() };
+  }
+}
+
+export function writeLocalDeletedTracking(
+  deletedIds: Set<string>,
+  permDeletedIds: Set<string>
+): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(
+      DELETED_IDS_CACHE_KEY,
+      JSON.stringify({
+        deletedIds: Array.from(deletedIds),
+        permDeletedIds: Array.from(permDeletedIds),
+      })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function filterLegacyDummyDocs<T extends { id: string }>(
   key: keyof Omit<EdirState, 'billingConfig'>,
@@ -228,17 +308,44 @@ export function loadCachedState(): EdirState {
       localStorage.getItem(KIFYA_2017_2019_V3_FLAG) === 'true';
     const tentChairV4Applied =
       localStorage.getItem(TENT_CHAIR_V4_FLAG) === 'true';
+    const openingBalanceZeroV5Applied =
+      localStorage.getItem(OPENING_BALANCE_ZERO_V5_FLAG) === 'true';
+    const assetValueZeroV6Applied =
+      localStorage.getItem(ASSET_VALUE_ZERO_V6_FLAG) === 'true';
     const raw = localStorage.getItem(LOCAL_CACHE_KEY);
+    const tracking = readLocalDeletedTracking();
 
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<EdirState>;
-      const normalizedBillingConfig = normalizeBillingConfig({
+      const rawNormalizedBillingConfig = normalizeBillingConfig({
         ...INITIAL_EDIR_STATE.billingConfig,
         ...(parsed.billingConfig || {}),
       });
+      const normalizedBillingConfig = !openingBalanceZeroV5Applied
+        ? { ...rawNormalizedBillingConfig, openingBalance: 0 }
+        : rawNormalizedBillingConfig;
+
+      const parsedDeleted = filterLegacyDummyDocs(
+        'deletedMembers',
+        parsed.deletedMembers || INITIAL_EDIR_STATE.deletedMembers
+      ).filter((d) => !tracking.permDeletedIds.has(d.id));
+
+      const deletedSet = new Set<string>([
+        ...tracking.deletedIds,
+        ...tracking.permDeletedIds,
+        ...parsedDeleted.map((d) => d.id),
+      ]);
+      // Keep local tracking synced with any cached deletedMembers records
+      const mergedDeletedTracking = new Set<string>([
+        ...tracking.deletedIds,
+        ...parsedDeleted.map((d) => d.id),
+      ]);
+      writeLocalDeletedTracking(mergedDeletedTracking, tracking.permDeletedIds);
 
       if (!alreadyPurged || !kifyaV3Applied) {
-        const merged94Members = mergeKifya94Members(parsed.members || []);
+        const merged94Members = mergeKifya94Members(parsed.members || []).filter(
+          (m) => !deletedSet.has(m.id)
+        );
         const filteredAuditLogs = filterLegacyDummyDocs(
           'auditLogs',
           parsed.auditLogs || INITIAL_EDIR_STATE.auditLogs
@@ -248,10 +355,7 @@ export function loadCachedState(): EdirState {
           ...INITIAL_EDIR_STATE,
           ...parsed,
           members: merged94Members,
-          deletedMembers: filterLegacyDummyDocs(
-            'deletedMembers',
-            parsed.deletedMembers || INITIAL_EDIR_STATE.deletedMembers
-          ),
+          deletedMembers: parsedDeleted,
           specialContributions: !alreadyPurged
             ? []
             : filterLegacyDummyDocs(
@@ -325,28 +429,49 @@ export function loadCachedState(): EdirState {
         localStorage.setItem(CSV_AND_PAYMENTS_PURGED_FLAG, 'true');
         localStorage.setItem(KIFYA_2017_2019_V3_FLAG, 'true');
         localStorage.setItem(TENT_CHAIR_V4_FLAG, 'true');
+        localStorage.setItem(OPENING_BALANCE_ZERO_V5_FLAG, 'true');
+        localStorage.setItem(ASSET_VALUE_ZERO_V6_FLAG, 'true');
         saveCachedState(purgedState);
         return purgedState;
       }
 
       const rawMembers = parsed.members || INITIAL_EDIR_STATE.members;
-      const cleanedMembers = filterLegacyDummyDocs('members', rawMembers).map(
-        sanitizeMemberRecord
-      );
+      const cleanedMembers = filterLegacyDummyDocs('members', rawMembers)
+        .filter((m) => !deletedSet.has(m.id))
+        .map(sanitizeMemberRecord);
       const baseMembers =
-        cleanedMembers.length > 0 ? cleanedMembers : INITIAL_EDIR_STATE.members;
-      const members = !tentChairV4Applied
+        cleanedMembers.length > 0
+          ? cleanedMembers
+          : INITIAL_EDIR_STATE.members.filter((m) => !deletedSet.has(m.id));
+      const members = (!tentChairV4Applied
         ? mergeTentChairV4Members(baseMembers)
-        : baseMembers;
+        : baseMembers
+      ).filter((m) => !deletedSet.has(m.id));
+
+      const cachedDisbursements = filterLegacyDummyDocs(
+        'disbursements',
+        parsed.disbursements || INITIAL_EDIR_STATE.disbursements
+      );
+      const paidPurchaseAssetIds = new Set(
+        cachedDisbursements
+          .filter((d) => d.status === 'paid' && d.category === 'asset_purchase' && d.assetId)
+          .map((d) => d.assetId as string)
+      );
+      const rawAssets = parsed.assets || INITIAL_EDIR_STATE.assets;
+      const assets = !assetValueZeroV6Applied
+        ? rawAssets.map((a) =>
+            DEFAULT_SEED_ASSET_IDS.has(a.id) && !paidPurchaseAssetIds.has(a.id)
+              ? { ...a, unitValue: 0 }
+              : a
+          )
+        : rawAssets;
 
       const nextState: EdirState = {
         ...INITIAL_EDIR_STATE,
         ...parsed,
         members,
-        deletedMembers: filterLegacyDummyDocs(
-          'deletedMembers',
-          parsed.deletedMembers || INITIAL_EDIR_STATE.deletedMembers
-        ),
+        deletedMembers: parsedDeleted,
+        assets,
         specialContributions: filterLegacyDummyDocs(
           'specialContributions',
           parsed.specialContributions || INITIAL_EDIR_STATE.specialContributions
@@ -355,10 +480,7 @@ export function loadCachedState(): EdirState {
           'paymentReceipts',
           parsed.paymentReceipts || INITIAL_EDIR_STATE.paymentReceipts
         ),
-        disbursements: filterLegacyDummyDocs(
-          'disbursements',
-          parsed.disbursements || INITIAL_EDIR_STATE.disbursements
-        ),
+        disbursements: cachedDisbursements,
         requests: filterLegacyDummyDocs(
           'requests',
           parsed.requests || INITIAL_EDIR_STATE.requests
@@ -410,8 +532,10 @@ export function loadCachedState(): EdirState {
         billingConfig: normalizedBillingConfig,
       };
 
-      if (!tentChairV4Applied) {
+      if (!tentChairV4Applied || !openingBalanceZeroV5Applied || !assetValueZeroV6Applied) {
         localStorage.setItem(TENT_CHAIR_V4_FLAG, 'true');
+        localStorage.setItem(OPENING_BALANCE_ZERO_V5_FLAG, 'true');
+        localStorage.setItem(ASSET_VALUE_ZERO_V6_FLAG, 'true');
         saveCachedState(nextState);
       }
 
@@ -426,6 +550,8 @@ export function loadCachedState(): EdirState {
     localStorage.setItem(CSV_AND_PAYMENTS_PURGED_FLAG, 'true');
     localStorage.setItem(KIFYA_2017_2019_V3_FLAG, 'true');
     localStorage.setItem(TENT_CHAIR_V4_FLAG, 'true');
+    localStorage.setItem(OPENING_BALANCE_ZERO_V5_FLAG, 'true');
+    localStorage.setItem(ASSET_VALUE_ZERO_V6_FLAG, 'true');
   } catch {
     // Ignore
   }
@@ -520,25 +646,55 @@ async function commitBatchOps(
 export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; error?: string }> {
   try {
     const metaRef = doc(db, 'settings', 'systemMeta');
-    const [metaSnap, membersSnap] = await Promise.all([
+    const [metaSnap, membersSnap, deletedSnap] = await Promise.all([
       getDoc(metaRef),
       getDocs(collection(db, 'members')),
+      getDocs(collection(db, 'deletedMembers')),
     ]);
 
     const metaData = metaSnap.exists() ? metaSnap.data() : null;
     const isSeedLocked = Boolean(metaData?.seedLocked);
+    const localTracking = readLocalDeletedTracking();
 
-    if (membersSnap.empty && !isSeedLocked) {
+    const metaDeletedIds: string[] = Array.isArray(metaData?.deletedMemberIds)
+      ? (metaData.deletedMemberIds as string[])
+      : [];
+    const metaPermDeletedIds: string[] = Array.isArray(
+      metaData?.permanentlyDeletedMemberIds
+    )
+      ? (metaData.permanentlyDeletedMemberIds as string[])
+      : [];
+
+    const deletedDocIds = new Set(deletedSnap.docs.map((d) => d.id));
+    const permDeletedSet = new Set([
+      ...metaPermDeletedIds,
+      ...localTracking.permDeletedIds,
+    ]);
+    const allBlockedMemberIds = new Set<string>([
+      ...DUMMY_MEMBER_IDS,
+      ...deletedDocIds,
+      ...metaDeletedIds,
+      ...permDeletedSet,
+      ...localTracking.deletedIds,
+    ]);
+
+    if (membersSnap.empty && !isSeedLocked && deletedSnap.empty) {
       // Fresh empty database: initialize ONLY the 7 official Executive Committee accounts & baseline config
       const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
       for (const key of COLLECTION_KEYS) {
         const items = INITIAL_EDIR_STATE[key] as { id: string }[];
         for (const item of items) {
-          ops.push((b) => b.set(doc(db, key, item.id), item));
+          if (key === 'members' && allBlockedMemberIds.has(item.id)) continue;
+          ops.push((b) =>
+            b.set(doc(db, key, item.id), stripUndefinedDeep(item))
+          );
         }
       }
       ops.push((b) =>
-        b.set(doc(db, 'settings', 'billingConfig'), INITIAL_EDIR_STATE.billingConfig)
+        b.set(
+          doc(db, 'settings', 'billingConfig'),
+          stripUndefinedDeep(INITIAL_EDIR_STATE.billingConfig)
+        )
       );
       ops.push((b) =>
         b.set(metaRef, {
@@ -548,6 +704,10 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
           csvAndPaymentsPurgedV1: true,
           kifya2017_2019V3Imported: true,
           tentChairV4Imported: true,
+          openingBalanceZeroV5Reset: true,
+          assetValueZeroV6Reset: true,
+          deletedMemberIds: [],
+          permanentlyDeletedMemberIds: [],
           lockedAt: new Date().toISOString(),
         })
       );
@@ -557,20 +717,26 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
       const needsFullCsvAndPaymentsPurge = !metaData?.csvAndPaymentsPurgedV1;
       const needsKifyaV3Import = !metaData?.kifya2017_2019V3Imported;
       const needsTentChairV4Import = !metaData?.tentChairV4Imported;
+      const needsOpeningBalanceZeroV5 = !metaData?.openingBalanceZeroV5Reset;
+      const needsAssetValueZeroV6 = !metaData?.assetValueZeroV6Reset;
 
       if (needsFullCsvAndPaymentsPurge || needsKifyaV3Import) {
         const existingMembers = membersSnap.docs.map((d) => d.data() as MemberRecord);
-        const merged94Members = mergeKifya94Members(existingMembers);
+        const merged94Members = mergeKifya94Members(existingMembers).filter(
+          (m) => !allBlockedMemberIds.has(m.id)
+        );
         const targetMemberIds = new Set(merged94Members.map((m) => m.id));
 
         for (const d of membersSnap.docs) {
-          if (!targetMemberIds.has(d.id)) {
+          if (!targetMemberIds.has(d.id) || allBlockedMemberIds.has(d.id)) {
             purgeOps.push((b) => b.delete(doc(db, 'members', d.id)));
           }
         }
 
         for (const mem of merged94Members) {
-          purgeOps.push((b) => b.set(doc(db, 'members', mem.id), mem));
+          purgeOps.push((b) =>
+            b.set(doc(db, 'members', mem.id), stripUndefinedDeep(mem))
+          );
         }
 
         if (needsFullCsvAndPaymentsPurge) {
@@ -611,17 +777,26 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
           'Members & Payments',
           'Imported 94 aligned members (7 Executive Committee + 87 members) with 2017-2019 founding, monthly, tent, and chair contribution ledgers.'
         );
-        purgeOps.push((b) => b.set(doc(db, 'auditLogs', auditEntry.id), auditEntry));
+        purgeOps.push((b) =>
+          b.set(doc(db, 'auditLogs', auditEntry.id), stripUndefinedDeep(auditEntry))
+        );
       } else if (needsTentChairV4Import) {
         const existingMembers = membersSnap.docs
           .map((d) => d.data() as MemberRecord)
-          .filter((m) => !DUMMY_MEMBER_IDS.has(m.id) && !m.id.startsWith('mem-csv-'));
-        const updatedMembers = mergeTentChairV4Members(existingMembers);
+          .filter(
+            (m) =>
+              !allBlockedMemberIds.has(m.id) && !m.id.startsWith('mem-csv-')
+          );
+        const updatedMembers = mergeTentChairV4Members(existingMembers).filter(
+          (m) => !allBlockedMemberIds.has(m.id)
+        );
         for (const mem of updatedMembers) {
-          purgeOps.push((b) => b.set(doc(db, 'members', mem.id), mem));
+          purgeOps.push((b) =>
+            b.set(doc(db, 'members', mem.id), stripUndefinedDeep(mem))
+          );
         }
         for (const d of membersSnap.docs) {
-          if (DUMMY_MEMBER_IDS.has(d.id) || d.id.startsWith('mem-csv-')) {
+          if (allBlockedMemberIds.has(d.id) || d.id.startsWith('mem-csv-')) {
             purgeOps.push((b) => b.delete(doc(db, 'members', d.id)));
           }
         }
@@ -632,11 +807,50 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
           'Members & Payments',
           'Imported Tent (197,600 ETB) and Chair (25,000 ETB) contributions across 94 members (84 active, 10 inactive after 2017) with phone backfills.'
         );
-        purgeOps.push((b) => b.set(doc(db, 'auditLogs', auditEntry.id), auditEntry));
+        purgeOps.push((b) =>
+          b.set(doc(db, 'auditLogs', auditEntry.id), stripUndefinedDeep(auditEntry))
+        );
       } else {
         for (const d of membersSnap.docs) {
-          if (DUMMY_MEMBER_IDS.has(d.id) || d.id.startsWith('mem-csv-')) {
+          if (allBlockedMemberIds.has(d.id) || d.id.startsWith('mem-csv-')) {
             purgeOps.push((b) => b.delete(doc(db, 'members', d.id)));
+          }
+        }
+      }
+
+      // Clean any permanently deleted records lingering in deletedMembers
+      for (const d of deletedSnap.docs) {
+        if (permDeletedSet.has(d.id) || DUMMY_MEMBER_IDS.has(d.id)) {
+          purgeOps.push((b) => b.delete(doc(db, 'deletedMembers', d.id)));
+        }
+      }
+
+      if (needsOpeningBalanceZeroV5) {
+        purgeOps.push((b) =>
+          b.set(
+            doc(db, 'settings', 'billingConfig'),
+            { openingBalance: 0 },
+            { merge: true }
+          )
+        );
+      }
+
+      if (needsAssetValueZeroV6) {
+        const [assetsSnap, disbSnap] = await Promise.all([
+          getDocs(collection(db, 'assets')),
+          getDocs(collection(db, 'disbursements')),
+        ]);
+        const paidAssetIds = new Set(
+          disbSnap.docs
+            .map((d) => d.data() as { status?: string; category?: string; assetId?: string })
+            .filter((d) => d.status === 'paid' && d.category === 'asset_purchase' && d.assetId)
+            .map((d) => d.assetId as string)
+        );
+        for (const d of assetsSnap.docs) {
+          if (DEFAULT_SEED_ASSET_IDS.has(d.id) && !paidAssetIds.has(d.id)) {
+            purgeOps.push((b) =>
+              b.set(doc(db, 'assets', d.id), { unitValue: 0 }, { merge: true })
+            );
           }
         }
       }
@@ -655,7 +869,9 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
         !metaData?.dummyPurged ||
         needsFullCsvAndPaymentsPurge ||
         needsKifyaV3Import ||
-        needsTentChairV4Import
+        needsTentChairV4Import ||
+        needsOpeningBalanceZeroV5 ||
+        needsAssetValueZeroV6
       ) {
         purgeOps.push((b) =>
           b.set(
@@ -669,8 +885,16 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
               csvAndPaymentsPurgedV1: true,
               kifya2017_2019V3Imported: true,
               tentChairV4Imported: true,
-              tentChairV4ImportedAt: new Date().toISOString(),
-              kifyaV3ImportedAt: metaData?.kifyaV3ImportedAt || new Date().toISOString(),
+              openingBalanceZeroV5Reset: true,
+              assetValueZeroV6Reset: true,
+              assetValueZeroV6ResetAt:
+                metaData?.assetValueZeroV6ResetAt || new Date().toISOString(),
+              openingBalanceZeroV5ResetAt:
+                metaData?.openingBalanceZeroV5ResetAt || new Date().toISOString(),
+              tentChairV4ImportedAt:
+                metaData?.tentChairV4ImportedAt || new Date().toISOString(),
+              kifyaV3ImportedAt:
+                metaData?.kifyaV3ImportedAt || new Date().toISOString(),
               lockedAt: metaData?.lockedAt || new Date().toISOString(),
             },
             { merge: true }
@@ -707,16 +931,40 @@ export async function syncFullStateToFirestore(
 ): Promise<{ ok: boolean; error?: string }> {
   try {
     const ops: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
+    const [existingMembersSnap, existingDeletedSnap] = await Promise.all([
+      getDocs(collection(db, 'members')),
+      getDocs(collection(db, 'deletedMembers')),
+    ]);
+
+    const currentMemberIds = new Set(state.members.map((m) => m.id));
+    const currentDeletedIds = new Set((state.deletedMembers || []).map((d) => d.id));
+
+    for (const d of existingMembersSnap.docs) {
+      if (!currentMemberIds.has(d.id)) {
+        ops.push((b) => b.delete(doc(db, 'members', d.id)));
+      }
+    }
+    for (const d of existingDeletedSnap.docs) {
+      if (!currentDeletedIds.has(d.id)) {
+        ops.push((b) => b.delete(doc(db, 'deletedMembers', d.id)));
+      }
+    }
+
     for (const key of COLLECTION_KEYS) {
       const items = filterLegacyDummyDocs(
         key,
         state[key] as { id: string }[]
       );
       for (const item of items) {
-        ops.push((b) => b.set(doc(db, key, item.id), item));
+        ops.push((b) => b.set(doc(db, key, item.id), stripUndefinedDeep(item)));
       }
     }
-    ops.push((b) => b.set(doc(db, 'settings', 'billingConfig'), state.billingConfig));
+    ops.push((b) =>
+      b.set(
+        doc(db, 'settings', 'billingConfig'),
+        stripUndefinedDeep(state.billingConfig)
+      )
+    );
     ops.push((b) =>
       b.set(
         doc(db, 'settings', 'systemMeta'),
@@ -724,6 +972,8 @@ export async function syncFullStateToFirestore(
           initialCommitteeSeeded: true,
           seedLocked: true,
           dummyPurged: true,
+          openingBalanceZeroV5Reset: true,
+          deletedMemberIds: Array.from(currentDeletedIds),
         },
         { merge: true }
       )
@@ -755,18 +1005,30 @@ export async function clearCollectionsAndSyncState(
       ops.push((b) => b.delete(doc(db, 'members', memId)));
     }
 
+    if (collectionsToWipe.includes('deletedMembers')) {
+      const tracking = readLocalDeletedTracking();
+      writeLocalDeletedTracking(new Set(), tracking.permDeletedIds);
+    }
+
     // Re-persist preserved state (committee/kept members, assets, billingConfig, auditLogs)
     for (const m of nextState.members) {
-      ops.push((b) => b.set(doc(db, 'members', m.id), m));
+      ops.push((b) => b.set(doc(db, 'members', m.id), stripUndefinedDeep(m)));
     }
     for (const asset of nextState.assets) {
-      ops.push((b) => b.set(doc(db, 'assets', asset.id), asset));
+      ops.push((b) =>
+        b.set(doc(db, 'assets', asset.id), stripUndefinedDeep(asset))
+      );
     }
     for (const entry of nextState.auditLogs.slice(0, 50)) {
-      ops.push((b) => b.set(doc(db, 'auditLogs', entry.id), entry));
+      ops.push((b) =>
+        b.set(doc(db, 'auditLogs', entry.id), stripUndefinedDeep(entry))
+      );
     }
     ops.push((b) =>
-      b.set(doc(db, 'settings', 'billingConfig'), nextState.billingConfig)
+      b.set(
+        doc(db, 'settings', 'billingConfig'),
+        stripUndefinedDeep(nextState.billingConfig)
+      )
     );
     ops.push((b) =>
       b.set(
@@ -775,6 +1037,10 @@ export async function clearCollectionsAndSyncState(
           initialCommitteeSeeded: true,
           seedLocked: true,
           dummyPurged: true,
+          openingBalanceZeroV5Reset: true,
+          ...(collectionsToWipe.includes('deletedMembers')
+            ? { deletedMemberIds: [] }
+            : {}),
           lastClearedAt: new Date().toISOString(),
         },
         { merge: true }
@@ -795,12 +1061,52 @@ export function subscribeToEdirFirestore(
 ): () => void {
   const unsubs: (() => void)[] = [];
   let isSystemMetaPresent = false;
+  let metaDeletedIds = new Set<string>();
+  let metaPermDeletedIds = new Set<string>();
+  let deletedCollectionIds = new Set<string>();
+  let latestRawMembers: MemberRecord[] | null = null;
+
+  const emitFilteredMembers = () => {
+    if (!latestRawMembers) return;
+    const tracking = readLocalDeletedTracking();
+    const blocked = new Set<string>([
+      ...DUMMY_MEMBER_IDS,
+      ...metaDeletedIds,
+      ...metaPermDeletedIds,
+      ...deletedCollectionIds,
+      ...tracking.deletedIds,
+      ...tracking.permDeletedIds,
+    ]);
+    const finalMembers = filterLegacyDummyDocs('members', latestRawMembers)
+      .filter((m) => !blocked.has(m.id))
+      .map(sanitizeMemberRecord);
+    if (finalMembers.length > 0 || isSystemMetaPresent) {
+      onPatch({ members: finalMembers });
+    }
+  };
 
   const unsubMeta = onSnapshot(
     doc(db, 'settings', 'systemMeta'),
     (metaSnap) => {
       if (metaSnap.exists()) {
         isSystemMetaPresent = true;
+        const data = metaSnap.data() || {};
+        metaDeletedIds = new Set(
+          Array.isArray(data.deletedMemberIds)
+            ? (data.deletedMemberIds as string[])
+            : []
+        );
+        metaPermDeletedIds = new Set(
+          Array.isArray(data.permanentlyDeletedMemberIds)
+            ? (data.permanentlyDeletedMemberIds as string[])
+            : []
+        );
+        const tracking = readLocalDeletedTracking();
+        writeLocalDeletedTracking(
+          new Set([...tracking.deletedIds, ...metaDeletedIds]),
+          new Set([...tracking.permDeletedIds, ...metaPermDeletedIds])
+        );
+        emitFilteredMembers();
       }
     },
     () => {
@@ -814,17 +1120,41 @@ export function subscribeToEdirFirestore(
       collection(db, key),
       (snapshot) => {
         onSyncStatus(true);
+        if (key === 'members') {
+          if (!snapshot.empty) {
+            latestRawMembers = snapshot.docs.map((d) => d.data() as MemberRecord);
+            emitFilteredMembers();
+          }
+          return;
+        }
+        if (key === 'deletedMembers') {
+          const tracking = readLocalDeletedTracking();
+          const permBlocked = new Set([
+            ...metaPermDeletedIds,
+            ...tracking.permDeletedIds,
+          ]);
+          const rawItems = snapshot.docs.map(
+            (d) => d.data() as DeletedMemberRecord
+          );
+          const filtered = filterLegacyDummyDocs('deletedMembers', rawItems).filter(
+            (d) => !permBlocked.has(d.id)
+          );
+          deletedCollectionIds = new Set(filtered.map((d) => d.id));
+          writeLocalDeletedTracking(
+            new Set([...deletedCollectionIds, ...metaDeletedIds]),
+            permBlocked
+          );
+          if (!snapshot.empty || isSystemMetaPresent) {
+            onPatch({ deletedMembers: filtered });
+          }
+          emitFilteredMembers();
+          return;
+        }
+
         if (!snapshot.empty) {
           const rawItems = snapshot.docs.map((d) => d.data() as { id: string });
           const filtered = filterLegacyDummyDocs(key, rawItems);
-          const finalItems =
-            key === 'members'
-              ? (filtered as MemberRecord[]).map(sanitizeMemberRecord)
-              : filtered;
-          if (key === 'members' && finalItems.length === 0) {
-            return;
-          }
-          onPatch({ [key]: finalItems } as Partial<EdirState>);
+          onPatch({ [key]: filtered } as Partial<EdirState>);
         } else if (isSystemMetaPresent && CLEARABLE_COLLECTIONS.has(key)) {
           onPatch({ [key]: [] } as Partial<EdirState>);
         }
@@ -874,12 +1204,96 @@ export function subscribeToEdirFirestore(
   };
 }
 
+export async function persistDeleteMember(
+  deletedRecord: DeletedMemberRecord
+): Promise<void> {
+  const tracking = readLocalDeletedTracking();
+  tracking.deletedIds.add(deletedRecord.id);
+  tracking.permDeletedIds.delete(deletedRecord.id);
+  writeLocalDeletedTracking(tracking.deletedIds, tracking.permDeletedIds);
+
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'members', deletedRecord.id));
+    batch.set(
+      doc(db, 'deletedMembers', deletedRecord.id),
+      stripUndefinedDeep(deletedRecord)
+    );
+    batch.set(
+      doc(db, 'settings', 'systemMeta'),
+      {
+        deletedMemberIds: arrayUnion(deletedRecord.id),
+        permanentlyDeletedMemberIds: arrayRemove(deletedRecord.id),
+      },
+      { merge: true }
+    );
+    await batch.commit();
+  } catch {
+    // Local cache and deleted-ID tracking already updated optimistically
+  }
+}
+
+export async function persistRestoreMember(
+  restoredMember: MemberRecord
+): Promise<void> {
+  const tracking = readLocalDeletedTracking();
+  tracking.deletedIds.delete(restoredMember.id);
+  tracking.permDeletedIds.delete(restoredMember.id);
+  writeLocalDeletedTracking(tracking.deletedIds, tracking.permDeletedIds);
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(
+      doc(db, 'members', restoredMember.id),
+      stripUndefinedDeep(restoredMember)
+    );
+    batch.delete(doc(db, 'deletedMembers', restoredMember.id));
+    batch.set(
+      doc(db, 'settings', 'systemMeta'),
+      {
+        deletedMemberIds: arrayRemove(restoredMember.id),
+        permanentlyDeletedMemberIds: arrayRemove(restoredMember.id),
+      },
+      { merge: true }
+    );
+    await batch.commit();
+  } catch {
+    // Local cache and deleted-ID tracking already updated optimistically
+  }
+}
+
+export async function persistPermanentDeleteMember(
+  memberId: string
+): Promise<void> {
+  const tracking = readLocalDeletedTracking();
+  tracking.deletedIds.delete(memberId);
+  tracking.permDeletedIds.add(memberId);
+  writeLocalDeletedTracking(tracking.deletedIds, tracking.permDeletedIds);
+
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'members', memberId));
+    batch.delete(doc(db, 'deletedMembers', memberId));
+    batch.set(
+      doc(db, 'settings', 'systemMeta'),
+      {
+        deletedMemberIds: arrayRemove(memberId),
+        permanentlyDeletedMemberIds: arrayUnion(memberId),
+      },
+      { merge: true }
+    );
+    await batch.commit();
+  } catch {
+    // Local cache and deleted-ID tracking already updated optimistically
+  }
+}
+
 export async function persistCollectionDoc<T extends { id: string }>(
   collectionName: keyof Omit<EdirState, 'billingConfig'>,
   item: T
 ): Promise<void> {
   try {
-    await setDoc(doc(db, collectionName, item.id), item);
+    await setDoc(doc(db, collectionName, item.id), stripUndefinedDeep(item));
   } catch {
     // Local cache already updated optimistically
   }
@@ -900,7 +1314,7 @@ export async function persistBillingConfig(
   config: EdirState['billingConfig']
 ): Promise<void> {
   try {
-    await setDoc(doc(db, 'settings', 'billingConfig'), config);
+    await setDoc(doc(db, 'settings', 'billingConfig'), stripUndefinedDeep(config));
   } catch {
     // Local cache already updated
   }

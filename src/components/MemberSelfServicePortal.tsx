@@ -871,8 +871,8 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
             </div>
           )}
 
-          {/* 3 Personal KPIs (Balance & Personal Contribution Breakdown hidden per request) */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 no-print">
+          {/* 4 Personal KPIs including Paid and Unpaid numeric balances */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 no-print">
             {(() => {
               const tierMeta =
                 fin.standingTier === 'superstar'
@@ -979,13 +979,48 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
 
             <div className="bg-white border border-slate-200 border-t-4 border-t-[#047857] rounded-xl p-5 shadow-xs">
               <p className="text-xs text-slate-500 font-medium">
-                {getText(lang, 'የተከፈሉ ወራት', 'Settled Monthly Cycles')}
+                {getText(lang, 'የተከፈለ ገንዘብ', 'Total Paid')}
               </p>
-              <p className="mt-2 text-2xl font-bold text-[#064E3B] font-mono tabular-nums">
-                {fin.paidMonths.length}/{fin.breakdown.monthlyAll.items.length}
+              <p className="mt-2 text-2xl font-bold text-[#047857] font-mono tabular-nums">
+                {formatETB(fin.totalPaidEstimated, lang)}
               </p>
               <p className="text-xs text-slate-500 mt-1.5">
-                {getText(lang, 'ወራት ተከፍለዋል', 'active months settled')}
+                {fin.paidMonths.length}/{fin.breakdown.monthlyAll.items.length}{' '}
+                {getText(lang, 'ወራት ተከፍለዋል', 'months settled')}
+              </p>
+            </div>
+
+            <div
+              className={`bg-white border border-slate-200 border-t-4 ${
+                fin.totalDue > 0 ? 'border-t-red-600' : 'border-t-[#064E3B]'
+              } rounded-xl p-5 shadow-xs`}
+            >
+              <p className="text-xs text-slate-500 font-medium">
+                {getText(lang, 'ያልተከፈለ ገንዘብ', 'Unpaid Balance')}
+              </p>
+              <p
+                className={`mt-2 text-2xl font-bold font-mono tabular-nums ${
+                  fin.totalDue > 0 ? 'text-red-700' : 'text-[#064E3B]'
+                }`}
+              >
+                {formatETB(fin.totalDue, lang)}
+              </p>
+              <p
+                className={`text-xs mt-1.5 ${
+                  fin.autoPenaltyDue > 0
+                    ? 'text-red-600 font-semibold'
+                    : 'text-slate-500'
+                }`}
+              >
+                {fin.autoPenaltyDue > 0
+                  ? getText(
+                      lang,
+                      `ቅጣት ${formatETB(fin.autoPenaltyDue, 'am')}ን ጨምሮ`,
+                      `Includes ${formatETB(fin.autoPenaltyDue, 'en')} penalty`
+                    )
+                  : fin.totalDue > 0
+                  ? getText(lang, 'ጠቅላላ ቀሪ ተከፋይ', 'Total remaining balance')
+                  : getText(lang, 'ሁሉም ክፍያ ተጠናቋል', 'All dues settled')}
               </p>
             </div>
 

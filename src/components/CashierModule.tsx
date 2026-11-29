@@ -14,7 +14,9 @@ import {
 } from 'lucide-react';
 import {
   BankReconciliation,
-  ContributionLedger,
+  DisbursementCategory,
+  DisbursementRequest,
+  EdirAsset,
   EdirState,
   Language,
   MemberRecord,
@@ -44,14 +46,13 @@ interface CashierModuleProps {
   onCreateSpecialContribution: (
     sc: Omit<SpecialContribution, 'id' | 'createdAt' | 'paidMemberIds'>
   ) => void;
+  onCreateDisbursement: (
+    req: Omit<DisbursementRequest, 'id' | 'status' | 'createdAt'>
+  ) => void;
   onExecuteDisbursement: (disbId: string, payoutRef: string) => void;
   onSaveReconciliation: (
     rec: Omit<BankReconciliation, 'id' | 'createdAt'>
   ) => void;
-  onBulkSaveContributions: (
-    updates: { memberId: string; contributions: ContributionLedger }[]
-  ) => void;
-  onUpdateMember: (updatedMember: MemberRecord, changeSummary: string) => void;
   onSendPaymentReminder?: (target: 'all_overdue' | string) => number;
 }
 
@@ -81,15 +82,14 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
   state,
   onVerifyReceipt,
   onCreateSpecialContribution,
+  onCreateDisbursement,
   onExecuteDisbursement,
   onSaveReconciliation,
-  onBulkSaveContributions,
-  onUpdateMember,
   onSendPaymentReminder,
 }) => {
   const [tab, setTab] = useState<CashierTab>('verify_receipts');
   const [feedback, setFeedback] = useState('');
-  const [editingMember, setEditingMember] = useState<MemberRecord | null>(null);
+  const [inspectMember, setInspectMember] = useState<MemberRecord | null>(null);
 
   // Verify receipts (No unsolicited list!)
   const [receiptSearch, setReceiptSearch] = useState('');
@@ -102,16 +102,36 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
   const [spAmount, setSpAmount] = useState(500);
   const [spDue, setSpDue] = useState('2026-12-20');
 
-  // Execute disbursements (No unsolicited list!)
+  // Execute disbursements & request asset purchase / misc expense
   const [payoutRefMap, setPayoutRefMap] = useState<Record<string, string>>({});
   const [showDisbList, setShowDisbList] = useState(false);
   const [openSingleDisb, setOpenSingleDisb] = useState(false);
+  const [showExpenseForm, setShowExpenseForm] = useState(false);
+  const [expCategory, setExpCategory] = useState<
+    Extract<DisbursementCategory, 'asset_purchase' | 'misc_expense'>
+  >('asset_purchase');
+  const [expAssetId, setExpAssetId] = useState<string>(
+    state.assets[0]?.id || 'new'
+  );
+  const [expNewAssetAm, setExpNewAssetAm] = useState('');
+  const [expNewAssetEn, setExpNewAssetEn] = useState('');
+  const [expAssetCat, setExpAssetCat] =
+    useState<EdirAsset['category']>('tent');
+  const [expAssetQty, setExpAssetQty] = useState(1);
+  const [expTitleAm, setExpTitleAm] = useState('');
+  const [expTitleEn, setExpTitleEn] = useState('');
+  const [expAmount, setExpAmount] = useState(0);
+  const [expReason, setExpReason] = useState('');
 
   // Bank reconciliation
   const treasury = computeTreasurySummary(state);
   const [bankBal, setBankBal] = useState<number>(
     treasury.systemCalculatedCashBalance
   );
+  const [bankBalEdited, setBankBalEdited] = useState(false);
+  const effectiveBankBal = bankBalEdited
+    ? bankBal
+    : treasury.systemCalculatedCashBalance;
   const [bankName, setBankName] = useState('Commercial Bank of Ethiopia');
   const [acctLast4, setAcctLast4] = useState('8412');
   const [reconPeriod, setReconPeriod] = useState('November 2026');
@@ -124,7 +144,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
   const authorizedPayouts = state.disbursements.filter(
     (d) => d.status === 'authorized_for_cashier'
   );
-  const variance = bankBal - treasury.systemCalculatedCashBalance;
+  const variance = effectiveBankBal - treasury.systemCalculatedCashBalance;
 
   const searchedReceipts = state.paymentReceipts.filter((r) => {
     const q = receiptSearch.trim().toLowerCase();
@@ -221,7 +241,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
       {/* 1. VERIFY MEMBER PAYMENT RECEIPTS */}
       {tab === 'verify_receipts' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs text-slate-500">
                 {getText(lang, 'ማረጋገጫ የሚጠብቁ ደረሰኞች', 'Pending Receipt Verifications')}
@@ -232,10 +252,18 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs text-slate-500">
-                {getText(lang, 'የተረጋገጠ ጠቅላላ ገቢ', 'Total Verified Receipts')}
+                {getText(lang, 'የተረጋገጡ የደረሰኝ ክፍያዎች', 'Total Verified Receipts')}
+              </p>
+              <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#047857]">
+                {formatETB(treasury.totalVerifiedInflow, lang)}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs text-slate-500">
+                {getText(lang, 'ጠቅላላ የባንክ ባላንስ (በመዝገብ የተሰበሰበ ጨምሮ)', 'Total Bank Balance (Incl. Ledger)')}
               </p>
               <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#064E3B]">
-                {formatETB(treasury.totalVerifiedInflow, lang)}
+                {formatETB(treasury.systemCalculatedCashBalance, lang)}
               </p>
             </div>
           </div>
@@ -521,26 +549,30 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
         </div>
       )}
 
-      {/* 2. CONTRIBUTION LEDGER (BULK GRID + PER-MEMBER EDITOR) */}
+      {/* 2. CONTRIBUTION LEDGER (READ-ONLY FOR SECURITY) */}
       {tab === 'contribution_ledger' && (
         <div className="space-y-6">
           <ContributionBulkGrid
             lang={lang}
             state={state}
-            onBulkSaveContributions={onBulkSaveContributions}
-            onOpenMemberEdit={(m) => setEditingMember(m)}
+            readOnly
+            onOpenMemberEdit={(m) => setInspectMember(m)}
             onNotice={(msg) => setFeedback(msg)}
           />
         </div>
       )}
 
-      {/* 3. EXECUTE AUTHORIZED DISBURSEMENTS */}
+      {/* 3. EXECUTE AUTHORIZED DISBURSEMENTS & REQUEST EXPENSES */}
       {tab === 'execute_payouts' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs text-slate-500">
-                {getText(lang, 'ለክፍያ ዝግጁ የሆኑ (በም/ሰብሳቢ የጸደቁ)', 'Authorized & Ready for Payout')}
+                {getText(
+                  lang,
+                  'ለክፍያ ዝግጁ የሆኑ (በም/ሰብሳቢ ወይም በሰብሳቢ የጸደቁ)',
+                  'Authorized & Ready for Payout'
+                )}
               </p>
               <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#D97706]">
                 {authorizedPayouts.length}
@@ -548,7 +580,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs text-slate-500">
-                {getText(lang, 'ጠቅላላ የተከፈሉ ጥቅማጥቅሞች', 'Total Disbursed')}
+                {getText(lang, 'ጠቅላላ የተከፈሉ ጥቅማጥቅሞች እና ወጪዎች', 'Total Disbursed & Expenses')}
               </p>
               <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#064E3B]">
                 {formatETB(treasury.totalDisbursedOutflow, lang)}
@@ -561,11 +593,25 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
               <h2 className="text-base font-bold text-[#064E3B]">
                 {getText(
                   lang,
-                  'በም/ሰብሳቢ የተፈቀዱ ክፍያዎችን መፈጸም',
-                  'Execute Authorized Benefit Payouts'
+                  'የተፈቀዱ ክፍያዎችን እና የግዥ/ወጪ ጥያቄዎችን መፈጸም',
+                  'Execute Authorized Payouts & Request Expenses'
                 )}
               </h2>
               <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowExpenseForm((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>
+                    {getText(
+                      lang,
+                      'የንብረት ግዥ / የተለያዩ ወጪ መጠየቂያ',
+                      'Request Asset Purchase / Misc Expense'
+                    )}
+                  </span>
+                </button>
                 {authorizedPayouts.length > 0 && (
                   <button
                     type="button"
@@ -596,6 +642,202 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
               </div>
             </div>
 
+            {showExpenseForm && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (expAmount <= 0) return;
+                  if (expCategory === 'asset_purchase') {
+                    const existing =
+                      expAssetId !== 'new'
+                        ? state.assets.find((a) => a.id === expAssetId)
+                        : undefined;
+                    const nameAm = existing
+                      ? existing.nameAm
+                      : expNewAssetAm.trim() || expNewAssetEn.trim();
+                    const nameEn = existing
+                      ? existing.nameEn
+                      : expNewAssetEn.trim() || expNewAssetAm.trim();
+                    if (!nameAm && !nameEn) return;
+                    onCreateDisbursement({
+                      memberId: currentUser.id,
+                      memberNameAm: `የዕድሩ ንብረት ግዥ — ${nameAm}`,
+                      memberNameEn: `Asset Purchase — ${nameEn}`,
+                      category: 'asset_purchase',
+                      benefitType: `Asset Purchase: ${nameEn}`,
+                      reasonAm:
+                        expReason.trim() ||
+                        `${nameAm} (${expAssetQty} ፍሬ) ግዥ`,
+                      reasonEn:
+                        expReason.trim() ||
+                        `Purchase ${expAssetQty} × ${nameEn}`,
+                      amount: expAmount,
+                      assetId: existing ? existing.id : 'new',
+                      assetNameAm: nameAm,
+                      assetNameEn: nameEn,
+                      assetCategory: existing ? existing.category : expAssetCat,
+                      assetQuantity: Math.max(1, expAssetQty),
+                      requestedBy: currentUser.fullNameEn,
+                      requestedByRole: currentUser.role,
+                    });
+                  } else {
+                    const tAm = expTitleAm.trim() || expTitleEn.trim();
+                    const tEn = expTitleEn.trim() || expTitleAm.trim();
+                    if (!tAm && !tEn) return;
+                    onCreateDisbursement({
+                      memberId: currentUser.id,
+                      memberNameAm: tAm,
+                      memberNameEn: tEn,
+                      category: 'misc_expense',
+                      benefitType: `Misc Expense: ${tEn}`,
+                      reasonAm: expReason.trim() || tAm,
+                      reasonEn: expReason.trim() || tEn,
+                      amount: expAmount,
+                      requestedBy: currentUser.fullNameEn,
+                      requestedByRole: currentUser.role,
+                    });
+                  }
+                  setExpNewAssetAm('');
+                  setExpNewAssetEn('');
+                  setExpTitleAm('');
+                  setExpTitleEn('');
+                  setExpAmount(0);
+                  setExpReason('');
+                  setShowExpenseForm(false);
+                  setFeedback(
+                    getText(
+                      lang,
+                      'የወጪ / የንብረት ግዥ ጥያቄ ለሰብሳቢ እና ም/ሰብሳቢ ፍቃድ ተልኳል።',
+                      'Purchase / expense request submitted for Chairman / Vice Chairman approval.'
+                    )
+                  );
+                }}
+                className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <select
+                    value={expCategory}
+                    onChange={(e) =>
+                      setExpCategory(
+                        e.target.value as 'asset_purchase' | 'misc_expense'
+                      )
+                    }
+                    className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white font-semibold"
+                  >
+                    <option value="asset_purchase">
+                      {getText(lang, 'የንብረት ግዥ (Asset Purchase)', 'Asset Purchase')}
+                    </option>
+                    <option value="misc_expense">
+                      {getText(lang, 'የተለያዩ ወጪዎች (Misc Expense)', 'Miscellaneous Expense')}
+                    </option>
+                  </select>
+                  {expCategory === 'asset_purchase' ? (
+                    <select
+                      value={expAssetId}
+                      onChange={(e) => setExpAssetId(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      {state.assets.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {getText(lang, a.nameAm, a.nameEn)} ({a.totalQuantity})
+                        </option>
+                      ))}
+                      <option value="new">
+                        {getText(lang, '+ አዲስ ንብረት ይመዝገብ', '+ Register New Asset')}
+                      </option>
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      placeholder={getText(lang, 'የወጪው ርዕስ (አማርኛ)', 'Expense Title (Amharic)')}
+                      value={expTitleAm}
+                      onChange={(e) => setExpTitleAm(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                  )}
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    placeholder={getText(lang, 'ጠቅላላ ዋጋ (ETB)', 'Total Cost (ETB)')}
+                    value={expAmount || ''}
+                    onChange={(e) => setExpAmount(Number(e.target.value))}
+                    className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                  />
+                </div>
+
+                {expCategory === 'asset_purchase' && expAssetId === 'new' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <input
+                      type="text"
+                      required
+                      placeholder={getText(lang, 'የአዲሱ ንብረት ስም (አማርኛ)', 'New Asset Name (Amharic)')}
+                      value={expNewAssetAm}
+                      onChange={(e) => setExpNewAssetAm(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                    <input
+                      type="text"
+                      placeholder={getText(lang, 'የአዲሱ ንብረት ስም (English)', 'New Asset Name (English)')}
+                      value={expNewAssetEn}
+                      onChange={(e) => setExpNewAssetEn(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                    <select
+                      value={expAssetCat}
+                      onChange={(e) =>
+                        setExpAssetCat(e.target.value as EdirAsset['category'])
+                      }
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="tent">{getText(lang, 'ድንኳን', 'Tent')}</option>
+                      <option value="chair">{getText(lang, 'ወንበር', 'Chair')}</option>
+                      <option value="utensil">{getText(lang, 'የምግብ እቃ', 'Utensil')}</option>
+                      <option value="audio">{getText(lang, 'የድምጽ መሳሪያ', 'Audio')}</option>
+                      <option value="other">{getText(lang, 'ሌላ', 'Other')}</option>
+                    </select>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-center">
+                  {expCategory === 'asset_purchase' ? (
+                    <input
+                      type="number"
+                      min={1}
+                      value={expAssetQty}
+                      onChange={(e) =>
+                        setExpAssetQty(Math.max(1, Number(e.target.value)))
+                      }
+                      placeholder={getText(lang, 'ብዛት', 'Quantity')}
+                      className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                    />
+                  ) : (
+                    <input
+                      type="text"
+                      placeholder={getText(lang, 'የወጪው ርዕስ (English)', 'Expense Title (English)')}
+                      value={expTitleEn}
+                      onChange={(e) => setExpTitleEn(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                  )}
+                  <input
+                    type="text"
+                    placeholder={getText(lang, 'ዝርዝር ምክንያት / ሻጭ...', 'Reason / Vendor details...')}
+                    value={expReason}
+                    onChange={(e) => setExpReason(e.target.value)}
+                    className="sm:col-span-2 px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
+                  >
+                    {COPY[lang].submit}
+                  </button>
+                </div>
+              </form>
+            )}
+
             {authorizedPayouts.length === 0 && (
               <p className="text-xs text-slate-500">
                 {getText(
@@ -609,6 +851,13 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
             {openSingleDisb && authorizedPayouts[0] && (
               <div className="p-4 border border-[#064E3B]/20 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
+                  <span className="inline-block mb-1 px-2 py-0.5 text-[11px] font-bold rounded bg-[#D97706]/15 text-[#D97706]">
+                    {authorizedPayouts[0].category === 'asset_purchase'
+                      ? getText(lang, 'የንብረት ግዥ', 'Asset Purchase')
+                      : authorizedPayouts[0].category === 'misc_expense'
+                      ? getText(lang, 'የተለያዩ ወጪዎች', 'Misc Expense')
+                      : getText(lang, 'ጥቅማጥቅም', 'Benefit')}
+                  </span>
                   <p className="text-sm font-bold text-[#064E3B]">
                     {getText(
                       lang,
@@ -626,6 +875,16 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                       authorizedPayouts[0].reasonAm,
                       authorizedPayouts[0].reasonEn
                     )}
+                    {authorizedPayouts[0].assetQuantity
+                      ? ` · ×${authorizedPayouts[0].assetQuantity}`
+                      : ''}
+                    {authorizedPayouts[0].category === 'asset_purchase'
+                      ? ` — ${getText(
+                          lang,
+                          'ሲከፈል ወደ ዕድሩ ንብረት ጠቅላላ ዋጋ ይታከላል።',
+                          'Adds to total Edir asset valuation upon payout.'
+                        )}`
+                      : ''}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -672,6 +931,13 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                     className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                   >
                     <div>
+                      <span className="inline-block mb-1 px-2 py-0.5 text-[11px] font-bold rounded bg-[#D97706]/15 text-[#D97706]">
+                        {d.category === 'asset_purchase'
+                          ? getText(lang, 'የንብረት ግዥ', 'Asset Purchase')
+                          : d.category === 'misc_expense'
+                          ? getText(lang, 'የተለያዩ ወጪዎች', 'Misc Expense')
+                          : getText(lang, 'ጥቅማጥቅም', 'Benefit')}
+                      </span>
                       <p className="text-sm font-bold text-slate-900">
                         {getText(lang, d.memberNameAm, d.memberNameEn)} ·{' '}
                         <span className="font-mono text-[#064E3B]">
@@ -680,6 +946,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                       </p>
                       <p className="text-xs text-slate-600">
                         {getText(lang, d.reasonAm, d.reasonEn)}
+                        {d.assetQuantity ? ` · ×${d.assetQuantity}` : ''}
                       </p>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
@@ -694,13 +961,19 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                       />
                       <button
                         type="button"
-                        onClick={() =>
-                          onExecuteDisbursement(
-                            d.id,
+                        onClick={() => {
+                          const ref =
                             payoutRefMap[d.id]?.trim() ||
-                              `PAY-${Date.now().toString().slice(-6)}`
-                          )
-                        }
+                            `PAY-${Date.now().toString().slice(-6)}`;
+                          onExecuteDisbursement(d.id, ref);
+                          setFeedback(
+                            getText(
+                              lang,
+                              `ክፍያ ተፈጽሟል (Ref: ${ref})።`,
+                              `Payout executed (Ref: ${ref}).`
+                            )
+                          );
+                        }}
                         className="px-3.5 py-1.5 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-semibold rounded-lg cursor-pointer"
                       >
                         {COPY[lang].markPaid}
@@ -720,10 +993,20 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs text-slate-500">
-                {getText(lang, 'የስርዓቱ የተጣራ ካዝና', 'System Ledger Balance')}
+                {getText(lang, 'የስርዓቱ የባንክ ባላንስ (ከመዝገብ ገቢ ጋር)', 'System Bank Balance (Incl. Ledger)')}
               </p>
               <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-[#064E3B]">
                 {formatETB(treasury.systemCalculatedCashBalance, lang)}
+              </p>
+              <p className="mt-1 text-[11px] text-slate-500 font-mono">
+                {getText(lang, 'በመዝገብ የተሰበሰበ፡ ', 'Ledger: ')}
+                {formatETB(treasury.totalLedgerContributionsPaid, lang)}
+                {treasury.verifiedNonLedgerReceiptInflow > 0
+                  ? ` + ${formatETB(treasury.verifiedNonLedgerReceiptInflow, lang)}`
+                  : ''}
+                {treasury.totalDisbursedOutflow > 0
+                  ? ` − ${formatETB(treasury.totalDisbursedOutflow, lang)}`
+                  : ''}
               </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -731,7 +1014,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                 {getText(lang, 'የባንክ ሂሳብ መግለጫ', 'Bank Statement Balance')}
               </p>
               <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-slate-900">
-                {formatETB(bankBal, lang)}
+                {formatETB(effectiveBankBal, lang)}
               </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -759,7 +1042,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                   reconciliationDate: new Date().toISOString().slice(0, 10),
                   periodLabel: reconPeriod,
                   systemCalculatedBalance: treasury.systemCalculatedCashBalance,
-                  bankStatementBalance: bankBal,
+                  bankStatementBalance: effectiveBankBal,
                   variance,
                   bankName,
                   accountLast4: acctLast4,
@@ -803,8 +1086,11 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
               />
               <input
                 type="number"
-                value={bankBal}
-                onChange={(e) => setBankBal(Number(e.target.value))}
+                value={effectiveBankBal}
+                onChange={(e) => {
+                  setBankBalEdited(true);
+                  setBankBal(Number(e.target.value));
+                }}
                 className="px-3 py-2 text-xs font-mono font-bold border border-slate-200 rounded-lg"
               />
               <input
@@ -869,24 +1155,15 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
         </div>
       )}
 
-      {editingMember && (
+      {inspectMember && (
         <EditMemberModal
           lang={lang}
-          member={editingMember}
+          member={inspectMember}
           canEditRoleAndAccess={false}
+          readOnly
           billingConfig={state.billingConfig}
-          onClose={() => setEditingMember(null)}
-          onSave={(updatedMember, changeSummary) => {
-            onUpdateMember(updatedMember, changeSummary);
-            setEditingMember(null);
-            setFeedback(
-              getText(
-                lang,
-                `የ${updatedMember.fullNameAm} መዋጮ መዝገብ ተዘምኗል።`,
-                `Updated contribution ledger for ${updatedMember.fullNameEn}.`
-              )
-            );
-          }}
+          onClose={() => setInspectMember(null)}
+          onSave={() => setInspectMember(null)}
         />
       )}
     </div>

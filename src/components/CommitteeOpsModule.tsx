@@ -1,12 +1,20 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, HeartHandshake, Package } from 'lucide-react';
-import { EdirAsset, EdirState, Language } from '../types';
+import { Eye, EyeOff, HeartHandshake, Package, Plus } from 'lucide-react';
+import {
+  DisbursementCategory,
+  DisbursementRequest,
+  EdirAsset,
+  EdirState,
+  Language,
+  MemberRecord,
+} from '../types';
 import { COPY, formatETB, getText } from '../i18n';
 
 type CommitteeOpsTab = 'property_tracking' | 'bereavement_support';
 
 interface CommitteeOpsModuleProps {
   lang: Language;
+  currentUser: MemberRecord;
   state: EdirState;
   onAssetAction: (
     assetId: string,
@@ -21,6 +29,9 @@ interface CommitteeOpsModuleProps {
     }
   ) => void;
   onAddAsset: (asset: Omit<EdirAsset, 'id'>) => void;
+  onCreateDisbursement: (
+    req: Omit<DisbursementRequest, 'id' | 'status' | 'createdAt'>
+  ) => void;
   onResolveEmergency: (
     emgId: string,
     status: 'acknowledged' | 'resolved'
@@ -29,9 +40,11 @@ interface CommitteeOpsModuleProps {
 
 export const CommitteeOpsModule: React.FC<CommitteeOpsModuleProps> = ({
   lang,
+  currentUser,
   state,
   onAssetAction,
   onAddAsset,
+  onCreateDisbursement,
   onResolveEmergency,
 }) => {
   const [tab, setTab] = useState<CommitteeOpsTab>('property_tracking');
@@ -48,12 +61,31 @@ export const CommitteeOpsModule: React.FC<CommitteeOpsModuleProps> = ({
   const [assetCondition, setAssetCondition] = useState<'good' | 'damaged'>('good');
   const [assetNotes, setAssetNotes] = useState('');
 
-  // Add asset state
+  // Add asset state (valuation defaults to 0 until recorded via paid purchase expense)
   const [newAssetNameAm, setNewAssetNameAm] = useState('');
   const [newAssetNameEn, setNewAssetNameEn] = useState('');
   const [newAssetQty, setNewAssetQty] = useState(10);
-  const [newAssetVal, setNewAssetVal] = useState(1000);
+  const [newAssetVal, setNewAssetVal] = useState(0);
   const [showInventoryList, setShowInventoryList] = useState(false);
+
+  // Asset Purchase & Misc Expense request form
+  const [showExpenseForm, setShowExpenseForm] = useState(false);
+  const [showExpenseList, setShowExpenseList] = useState(false);
+  const [expCategory, setExpCategory] = useState<
+    Extract<DisbursementCategory, 'asset_purchase' | 'misc_expense'>
+  >('asset_purchase');
+  const [expAssetId, setExpAssetId] = useState<string>(
+    state.assets[0]?.id || 'new'
+  );
+  const [expNewAssetAm, setExpNewAssetAm] = useState('');
+  const [expNewAssetEn, setExpNewAssetEn] = useState('');
+  const [expAssetCat, setExpAssetCat] =
+    useState<EdirAsset['category']>('tent');
+  const [expAssetQty, setExpAssetQty] = useState(1);
+  const [expTitleAm, setExpTitleAm] = useState('');
+  const [expTitleEn, setExpTitleEn] = useState('');
+  const [expAmount, setExpAmount] = useState(0);
+  const [expReason, setExpReason] = useState('');
 
   // Bereavement coordination
   const [openSingleAlert, setOpenSingleAlert] = useState(false);
@@ -72,6 +104,9 @@ export const CommitteeOpsModule: React.FC<CommitteeOpsModuleProps> = ({
   );
   const activeEmergencies = state.emergencies.filter(
     (e) => e.status !== 'resolved'
+  );
+  const expenseRequests = state.disbursements.filter(
+    (d) => d.category === 'asset_purchase' || d.category === 'misc_expense'
   );
 
   const buttons: {
@@ -382,21 +417,38 @@ export const CommitteeOpsModule: React.FC<CommitteeOpsModuleProps> = ({
                   className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
                 />
                 <div className="grid grid-cols-2 gap-2.5">
-                  <input
-                    type="number"
-                    min={1}
-                    value={newAssetQty}
-                    onChange={(e) => setNewAssetQty(Number(e.target.value))}
-                    className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                  />
-                  <input
-                    type="number"
-                    min={0}
-                    value={newAssetVal}
-                    onChange={(e) => setNewAssetVal(Number(e.target.value))}
-                    className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
-                  />
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">
+                      {getText(lang, 'ብዛት', 'Quantity')}
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={newAssetQty}
+                      onChange={(e) => setNewAssetQty(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">
+                      {getText(lang, 'የአንዱ ዋጋ (ETB)', 'Unit Value (ETB)')}
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={newAssetVal}
+                      onChange={(e) => setNewAssetVal(Number(e.target.value))}
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg"
+                    />
+                  </div>
                 </div>
+                <p className="text-[11px] text-slate-500">
+                  {getText(
+                    lang,
+                    'የንብረት ዋጋ በዲፎልት 0 ነው፤ ግዥ በወጪ ሲመዘገብ እና ሲከፈል ዋጋው በራስ-ሰር ይታያል።',
+                    'Default asset valuation starts at 0 ETB and updates automatically when paid via Asset Purchase expense.'
+                  )}
+                </p>
                 <button
                   type="submit"
                   className="px-4 py-2.5 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-bold rounded-lg cursor-pointer"
@@ -406,6 +458,305 @@ export const CommitteeOpsModule: React.FC<CommitteeOpsModuleProps> = ({
               </form>
             </section>
           </div>
+
+          {/* Asset Purchase & Miscellaneous Expense Request & Status */}
+          <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+              <h3 className="text-base font-bold text-[#064E3B]">
+                {getText(
+                  lang,
+                  'የንብረት ግዥ እና የተለያዩ ወጪዎች መጠየቂያ',
+                  'Asset Purchase & Miscellaneous Expense Requests'
+                )}
+              </h3>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowExpenseForm((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>
+                    {getText(
+                      lang,
+                      'አዲስ የንብረት ግዥ / ወጪ ጥያቄ',
+                      'New Purchase / Expense Request'
+                    )}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowExpenseList((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-200 hover:bg-slate-50 text-[#064E3B] text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  {showExpenseList ? (
+                    <EyeOff className="w-3.5 h-3.5" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {showExpenseList
+                      ? getText(lang, 'ዝርዝር ደብቅ', 'Hide List')
+                      : getText(
+                          lang,
+                          `ጥያቄዎችን አሳይ (${expenseRequests.length})`,
+                          `View Requests (${expenseRequests.length})`
+                        )}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {showExpenseForm && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (expAmount <= 0) return;
+                  if (expCategory === 'asset_purchase') {
+                    const existing =
+                      expAssetId !== 'new'
+                        ? state.assets.find((a) => a.id === expAssetId)
+                        : undefined;
+                    const nameAm = existing
+                      ? existing.nameAm
+                      : expNewAssetAm.trim() || expNewAssetEn.trim();
+                    const nameEn = existing
+                      ? existing.nameEn
+                      : expNewAssetEn.trim() || expNewAssetAm.trim();
+                    if (!nameAm && !nameEn) return;
+                    onCreateDisbursement({
+                      memberId: currentUser.id,
+                      memberNameAm: `የዕድሩ ንብረት ግዥ — ${nameAm}`,
+                      memberNameEn: `Asset Purchase — ${nameEn}`,
+                      category: 'asset_purchase',
+                      benefitType: `Asset Purchase: ${nameEn}`,
+                      reasonAm:
+                        expReason.trim() ||
+                        `${nameAm} (${expAssetQty} ፍሬ) ግዥ`,
+                      reasonEn:
+                        expReason.trim() ||
+                        `Purchase ${expAssetQty} × ${nameEn}`,
+                      amount: expAmount,
+                      assetId: existing ? existing.id : 'new',
+                      assetNameAm: nameAm,
+                      assetNameEn: nameEn,
+                      assetCategory: existing ? existing.category : expAssetCat,
+                      assetQuantity: Math.max(1, expAssetQty),
+                      requestedBy: currentUser.fullNameEn,
+                      requestedByRole: currentUser.role,
+                    });
+                  } else {
+                    const tAm = expTitleAm.trim() || expTitleEn.trim();
+                    const tEn = expTitleEn.trim() || expTitleAm.trim();
+                    if (!tAm && !tEn) return;
+                    onCreateDisbursement({
+                      memberId: currentUser.id,
+                      memberNameAm: tAm,
+                      memberNameEn: tEn,
+                      category: 'misc_expense',
+                      benefitType: `Misc Expense: ${tEn}`,
+                      reasonAm: expReason.trim() || tAm,
+                      reasonEn: expReason.trim() || tEn,
+                      amount: expAmount,
+                      requestedBy: currentUser.fullNameEn,
+                      requestedByRole: currentUser.role,
+                    });
+                  }
+                  setExpNewAssetAm('');
+                  setExpNewAssetEn('');
+                  setExpTitleAm('');
+                  setExpTitleEn('');
+                  setExpAmount(0);
+                  setExpReason('');
+                  setShowExpenseForm(false);
+                  setShowExpenseList(true);
+                  setFeedback(
+                    getText(
+                      lang,
+                      'የንብረት ግዥ / የተለያዩ ወጪ ጥያቄ ለሰብሳቢ እና ም/ሰብሳቢ ፍቃድ ተልኳል።',
+                      'Asset purchase / expense request submitted for approval.'
+                    )
+                  );
+                }}
+                className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <select
+                    value={expCategory}
+                    onChange={(e) =>
+                      setExpCategory(
+                        e.target.value as 'asset_purchase' | 'misc_expense'
+                      )
+                    }
+                    className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white font-semibold"
+                  >
+                    <option value="asset_purchase">
+                      {getText(lang, 'የንብረት ግዥ (Asset Purchase)', 'Asset Purchase')}
+                    </option>
+                    <option value="misc_expense">
+                      {getText(lang, 'የተለያዩ ወጪዎች (Misc Expense)', 'Miscellaneous Expense')}
+                    </option>
+                  </select>
+                  {expCategory === 'asset_purchase' ? (
+                    <select
+                      value={expAssetId}
+                      onChange={(e) => setExpAssetId(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      {state.assets.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {getText(lang, a.nameAm, a.nameEn)} ({a.totalQuantity})
+                        </option>
+                      ))}
+                      <option value="new">
+                        {getText(lang, '+ አዲስ ንብረት ይመዝገብ', '+ Register New Asset')}
+                      </option>
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      placeholder={getText(lang, 'የወጪው ርዕስ (አማርኛ)', 'Expense Title (Amharic)')}
+                      value={expTitleAm}
+                      onChange={(e) => setExpTitleAm(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                  )}
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    placeholder={getText(lang, 'ጠቅላላ ዋጋ (ETB)', 'Total Cost (ETB)')}
+                    value={expAmount || ''}
+                    onChange={(e) => setExpAmount(Number(e.target.value))}
+                    className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                  />
+                </div>
+
+                {expCategory === 'asset_purchase' && expAssetId === 'new' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <input
+                      type="text"
+                      required
+                      placeholder={getText(lang, 'የአዲሱ ንብረት ስም (አማርኛ)', 'New Asset Name (Amharic)')}
+                      value={expNewAssetAm}
+                      onChange={(e) => setExpNewAssetAm(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                    <input
+                      type="text"
+                      placeholder={getText(lang, 'የአዲሱ ንብረት ስም (English)', 'New Asset Name (English)')}
+                      value={expNewAssetEn}
+                      onChange={(e) => setExpNewAssetEn(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                    <select
+                      value={expAssetCat}
+                      onChange={(e) =>
+                        setExpAssetCat(e.target.value as EdirAsset['category'])
+                      }
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="tent">{getText(lang, 'ድንኳን', 'Tent')}</option>
+                      <option value="chair">{getText(lang, 'ወንበር', 'Chair')}</option>
+                      <option value="utensil">{getText(lang, 'የምግብ እቃ', 'Utensil')}</option>
+                      <option value="audio">{getText(lang, 'የድምጽ መሳሪያ', 'Audio')}</option>
+                      <option value="other">{getText(lang, 'ሌላ', 'Other')}</option>
+                    </select>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-center">
+                  {expCategory === 'asset_purchase' ? (
+                    <input
+                      type="number"
+                      min={1}
+                      value={expAssetQty}
+                      onChange={(e) =>
+                        setExpAssetQty(Math.max(1, Number(e.target.value)))
+                      }
+                      placeholder={getText(lang, 'ብዛት', 'Quantity')}
+                      className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                    />
+                  ) : (
+                    <input
+                      type="text"
+                      placeholder={getText(lang, 'የወጪው ርዕስ (English)', 'Expense Title (English)')}
+                      value={expTitleEn}
+                      onChange={(e) => setExpTitleEn(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                  )}
+                  <input
+                    type="text"
+                    placeholder={getText(lang, 'ዝርዝር ምክንያት / ሻጭ...', 'Reason / Vendor details...')}
+                    value={expReason}
+                    onChange={(e) => setExpReason(e.target.value)}
+                    className="sm:col-span-2 px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
+                  >
+                    {COPY[lang].submit}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {showExpenseList && (
+              <div className="divide-y divide-slate-100 pt-2 text-xs">
+                {expenseRequests.length === 0 ? (
+                  <p className="text-slate-500">{COPY[lang].noRecords}</p>
+                ) : (
+                  expenseRequests.map((d) => (
+                    <div
+                      key={d.id}
+                      className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    >
+                      <div>
+                        <span className="inline-block mr-2 px-2 py-0.5 text-[10px] font-bold rounded bg-[#D97706]/15 text-[#D97706]">
+                          {d.category === 'asset_purchase'
+                            ? getText(lang, 'የንብረት ግዥ', 'Asset Purchase')
+                            : getText(lang, 'የተለያዩ ወጪዎች', 'Misc Expense')}
+                        </span>
+                        <span className="font-bold text-slate-900">
+                          {getText(lang, d.memberNameAm, d.memberNameEn)}
+                        </span>
+                        <p className="text-slate-500 mt-0.5">
+                          {getText(lang, d.reasonAm, d.reasonEn)}
+                          {d.assetQuantity ? ` · ×${d.assetQuantity}` : ''} ·{' '}
+                          {d.createdAt}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="font-mono font-bold text-[#064E3B]">
+                          {formatETB(d.amount, lang)}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded font-bold ${
+                            d.status === 'paid'
+                              ? 'bg-[#047857]/15 text-[#047857]'
+                              : d.status === 'rejected'
+                              ? 'bg-red-50 text-red-700'
+                              : 'bg-[#F59E0B]/20 text-[#D97706]'
+                          }`}
+                        >
+                          {d.status === 'pending_vice_chairman'
+                            ? getText(lang, 'ፍቃድ የሚጠብቅ', 'Pending Approval')
+                            : d.status === 'authorized_for_cashier'
+                            ? getText(lang, 'ለካሸር የተፈቀደ', 'Authorized')
+                            : d.status === 'paid'
+                            ? COPY[lang].paid
+                            : COPY[lang].rejected}
+                        </span>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </section>
 
           {/* Inventory & Movement Log (Hidden Until Requested) */}
           <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
@@ -441,7 +792,8 @@ export const CommitteeOpsModule: React.FC<CommitteeOpsModuleProps> = ({
                         <th className="py-2.5 px-3 text-right">{getText(lang, 'ጠቅላላ', 'Total')}</th>
                         <th className="py-2.5 px-3 text-right">{getText(lang, 'ዝግጁ', 'Available')}</th>
                         <th className="py-2.5 px-3 text-right">{getText(lang, 'የወጣ', 'Out')}</th>
-                        <th className="py-2.5 px-3 text-right">{getText(lang, 'ዋጋ', 'Unit Value')}</th>
+                        <th className="py-2.5 px-3 text-right">{getText(lang, 'የአንዱ ዋጋ', 'Unit Value')}</th>
+                        <th className="py-2.5 px-3 text-right">{getText(lang, 'ጠቅላላ ዋጋ', 'Total Value')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -461,6 +813,9 @@ export const CommitteeOpsModule: React.FC<CommitteeOpsModuleProps> = ({
                           </td>
                           <td className="py-2.5 px-3 text-right font-mono tabular-nums">
                             {formatETB(a.unitValue, lang)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-[#064E3B] tabular-nums">
+                            {formatETB(a.totalQuantity * a.unitValue, lang)}
                           </td>
                         </tr>
                       ))}

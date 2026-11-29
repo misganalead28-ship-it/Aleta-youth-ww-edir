@@ -36,6 +36,7 @@ interface EditMemberModalProps {
   lang: Language;
   member: MemberRecord;
   canEditRoleAndAccess: boolean;
+  readOnly?: boolean;
   billingConfig: BillingConfig;
   onClose: () => void;
   onSave: (updatedMember: MemberRecord, changeSummary: string) => void;
@@ -70,6 +71,7 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
   lang,
   member,
   canEditRoleAndAccess,
+  readOnly = false,
   billingConfig,
   onClose,
   onSave,
@@ -280,6 +282,7 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     if (!fullNameAm.trim() && !fullNameEn.trim()) {
       setFormError(
         getText(lang, 'እባክዎ የአባሉን ስም ያስገቡ።', 'Please provide the member full name.')
@@ -364,6 +367,11 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
               <h3 className="text-sm sm:text-base font-bold truncate">
                 {getText(lang, 'የአባል መረጃ እና የመዋጮ መዝገብ', 'Member Record & Contribution Matrix')} —{' '}
                 <span className="font-mono text-[#F59E0B]">{member.memberCode}</span>
+                {readOnly && (
+                  <span className="ml-2 inline-block px-2 py-0.5 text-[10px] font-bold bg-white/15 text-[#F59E0B] rounded">
+                    {getText(lang, 'ለዕይታ ብቻ (የተጠበቀ)', 'Read-Only')}
+                  </span>
+                )}
               </h3>
               <p className="text-[11px] text-white/80 truncate">
                 {getText(lang, member.fullNameAm, member.fullNameEn)}
@@ -382,11 +390,22 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
 
         {/* Scrollable Form Body */}
         <form onSubmit={handleSubmit} className="overflow-y-auto p-5 sm:p-6 space-y-6">
+          {readOnly && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs font-semibold text-amber-900">
+              {getText(
+                lang,
+                'ለደህንነት ሲባል ይህ የአባል ክፍያ ዝርዝር ለዕይታ ብቻ የቀረበ ነው — የተከፈሉ ክፍያዎችን መቀየር ወይም መሰረዝ አይቻልም።',
+                'Read-only security mode: paid contributions cannot be modified or deleted from this view.'
+              )}
+            </div>
+          )}
           {formError && (
             <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs font-semibold text-red-700">
               {formError}
             </div>
           )}
+
+          <fieldset disabled={readOnly} className="space-y-6">
 
           {/* 1. Identity & Contact */}
           <section className="space-y-3">
@@ -1212,6 +1231,8 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
             </div>
           </section>
 
+          </fieldset>
+
           {/* Footer Actions */}
           <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
             <button
@@ -1219,15 +1240,17 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
               onClick={onClose}
               className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
             >
-              {COPY[lang].cancel}
+              {readOnly ? getText(lang, 'ዝጋ', 'Close') : COPY[lang].cancel}
             </button>
-            <button
-              type="submit"
-              className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-bold text-white bg-[#064E3B] hover:bg-[#047857] rounded-lg cursor-pointer"
-            >
-              <Save className="w-4 h-4 text-[#F59E0B]" />
-              <span>{getText(lang, 'ለውጦችን አስቀምጥ', 'Save Member & Contributions')}</span>
-            </button>
+            {!readOnly && (
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-bold text-white bg-[#064E3B] hover:bg-[#047857] rounded-lg cursor-pointer"
+              >
+                <Save className="w-4 h-4 text-[#F59E0B]" />
+                <span>{getText(lang, 'ለውጦችን አስቀምጥ', 'Save Member & Contributions')}</span>
+              </button>
+            )}
           </div>
         </form>
       </div>

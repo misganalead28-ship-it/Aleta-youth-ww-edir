@@ -9,10 +9,13 @@ import {
   Plus,
   Receipt,
   Search,
+  Table2,
   XCircle,
 } from 'lucide-react';
 import {
+  DisbursementCategory,
   DisbursementRequest,
+  EdirAsset,
   EdirRequest,
   EdirState,
   Language,
@@ -21,12 +24,15 @@ import {
 import { COPY, formatETB, formatMonthLabel, getText } from '../i18n';
 import { computeMemberFinancials, computeTreasurySummary } from '../utils/billing';
 import { ReportGeneratorView } from './ReportGeneratorView';
+import { ContributionBulkGrid } from './ContributionBulkGrid';
+import { EditMemberModal } from './EditMemberModal';
 
 type ViceChairmanTab =
   | 'authorize_payments'
   | 'verify_member_receipts'
   | 'review_property'
-  | 'lov_reports';
+  | 'lov_reports'
+  | 'contribution_ledger';
 
 interface ViceChairmanModuleProps {
   lang: Language;
@@ -53,6 +59,7 @@ interface ViceChairmanModuleProps {
 
 export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
   lang,
+  currentUser,
   state,
   onCreateDisbursement,
   onAuthorizeDisbursement,
@@ -63,6 +70,7 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
   const [showPaymentsList, setShowPaymentsList] = useState(false);
   const [openSinglePayment, setOpenSinglePayment] = useState(false);
   const [showCreatePaymentForm, setShowCreatePaymentForm] = useState(false);
+  const [inspectMember, setInspectMember] = useState<MemberRecord | null>(null);
 
   const [showPropertyList, setShowPropertyList] = useState(false);
   const [openSingleProperty, setOpenSingleProperty] = useState(false);
@@ -72,9 +80,20 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
   const [showReceiptsList, setShowReceiptsList] = useState(false);
   const [openSingleReceipt, setOpenSingleReceipt] = useState(false);
 
-  // Create disbursement request state
+  // Create disbursement / expense request state
+  const [disbCategory, setDisbCategory] =
+    useState<DisbursementCategory>('benefit');
   const [disbMemberId, setDisbMemberId] = useState(state.members[0]?.id || '');
   const [disbRuleId, setDisbRuleId] = useState(state.benefitRules[0]?.id || '');
+  const [disbAssetId, setDisbAssetId] = useState(state.assets[0]?.id || 'new');
+  const [disbNewAssetAm, setDisbNewAssetAm] = useState('');
+  const [disbNewAssetEn, setDisbNewAssetEn] = useState('');
+  const [disbAssetCat, setDisbAssetCat] =
+    useState<EdirAsset['category']>('tent');
+  const [disbAssetQty, setDisbAssetQty] = useState(1);
+  const [disbMiscTitleAm, setDisbMiscTitleAm] = useState('');
+  const [disbMiscTitleEn, setDisbMiscTitleEn] = useState('');
+  const [disbCustomAmount, setDisbCustomAmount] = useState(0);
   const [disbReason, setDisbReason] = useState('');
   const [feedback, setFeedback] = useState('');
 
@@ -154,14 +173,29 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
       ),
       icon: <FileBarChart2 className="w-4 h-4" />,
     },
+    {
+      id: 'contribution_ledger',
+      label: getText(lang, 'የአባላት የክፍያ ዝርዝር', 'Member Payment Ledger'),
+      icon: <Table2 className="w-4 h-4" />,
+    },
   ];
+
+  const categoryBadgeLabel = (cat?: DisbursementCategory) => {
+    if (cat === 'asset_purchase') {
+      return getText(lang, 'የንብረት ግዥ', 'Asset Purchase');
+    }
+    if (cat === 'misc_expense') {
+      return getText(lang, 'የተለያዩ ወጪዎች', 'Misc Expense');
+    }
+    return getText(lang, 'ጥቅማጥቅም', 'Benefit');
+  };
 
   return (
     <div className="space-y-6">
       {/* Vice Chairman Action Buttons */}
       <nav
         aria-label="Vice Chairman Actions"
-        className="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 no-print"
+        className="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 no-print"
       >
         {buttons.map((btn) => {
           const active = tab === btn.id;
@@ -281,65 +315,259 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const mem = state.members.find((m) => m.id === disbMemberId);
-                  const rule = state.benefitRules.find((b) => b.id === disbRuleId);
-                  if (!mem || !rule) return;
-                  onCreateDisbursement({
-                    memberId: mem.id,
-                    memberNameAm: mem.fullNameAm,
-                    memberNameEn: mem.fullNameEn,
-                    benefitType: rule.categoryEn,
-                    reasonAm: disbReason || rule.categoryAm,
-                    reasonEn: disbReason || rule.categoryEn,
-                    amount: rule.amount,
-                  });
+                  if (disbCategory === 'benefit') {
+                    const mem = state.members.find((m) => m.id === disbMemberId);
+                    const rule = state.benefitRules.find((b) => b.id === disbRuleId);
+                    if (!mem || !rule) return;
+                    onCreateDisbursement({
+                      memberId: mem.id,
+                      memberNameAm: mem.fullNameAm,
+                      memberNameEn: mem.fullNameEn,
+                      category: 'benefit',
+                      benefitType: rule.categoryEn,
+                      reasonAm: disbReason || rule.categoryAm,
+                      reasonEn: disbReason || rule.categoryEn,
+                      amount: rule.amount,
+                      requestedBy: currentUser.fullNameEn,
+                      requestedByRole: currentUser.role,
+                    });
+                  } else if (disbCategory === 'asset_purchase') {
+                    if (disbCustomAmount <= 0) return;
+                    const existing =
+                      disbAssetId !== 'new'
+                        ? state.assets.find((a) => a.id === disbAssetId)
+                        : undefined;
+                    const nameAm = existing
+                      ? existing.nameAm
+                      : disbNewAssetAm.trim() || disbNewAssetEn.trim();
+                    const nameEn = existing
+                      ? existing.nameEn
+                      : disbNewAssetEn.trim() || disbNewAssetAm.trim();
+                    if (!nameAm && !nameEn) return;
+                    onCreateDisbursement({
+                      memberId: currentUser.id,
+                      memberNameAm: `የዕድሩ ንብረት ግዥ — ${nameAm}`,
+                      memberNameEn: `Asset Purchase — ${nameEn}`,
+                      category: 'asset_purchase',
+                      benefitType: `Asset Purchase: ${nameEn}`,
+                      reasonAm:
+                        disbReason.trim() ||
+                        `${nameAm} (${disbAssetQty} ፍሬ) ግዥ`,
+                      reasonEn:
+                        disbReason.trim() ||
+                        `Purchase ${disbAssetQty} × ${nameEn}`,
+                      amount: disbCustomAmount,
+                      assetId: existing ? existing.id : 'new',
+                      assetNameAm: nameAm,
+                      assetNameEn: nameEn,
+                      assetCategory: existing ? existing.category : disbAssetCat,
+                      assetQuantity: Math.max(1, disbAssetQty),
+                      requestedBy: currentUser.fullNameEn,
+                      requestedByRole: currentUser.role,
+                    });
+                  } else {
+                    if (disbCustomAmount <= 0) return;
+                    const tAm = disbMiscTitleAm.trim() || disbMiscTitleEn.trim();
+                    const tEn = disbMiscTitleEn.trim() || disbMiscTitleAm.trim();
+                    if (!tAm && !tEn) return;
+                    onCreateDisbursement({
+                      memberId: currentUser.id,
+                      memberNameAm: tAm,
+                      memberNameEn: tEn,
+                      category: 'misc_expense',
+                      benefitType: `Misc Expense: ${tEn}`,
+                      reasonAm: disbReason.trim() || tAm,
+                      reasonEn: disbReason.trim() || tEn,
+                      amount: disbCustomAmount,
+                      requestedBy: currentUser.fullNameEn,
+                      requestedByRole: currentUser.role,
+                    });
+                  }
                   setDisbReason('');
+                  setDisbNewAssetAm('');
+                  setDisbNewAssetEn('');
+                  setDisbMiscTitleAm('');
+                  setDisbMiscTitleEn('');
+                  setDisbCustomAmount(0);
                   setShowCreatePaymentForm(false);
                   setFeedback(
                     getText(
                       lang,
-                      'አዲስ የክፍያ ጥያቄ ተመዝግቧል።',
-                      'New disbursement request created.'
+                      'አዲስ የክፍያ / የወጪ ጥያቄ ተመዝግቧል።',
+                      'New disbursement / expense request created.'
                     )
                   );
                 }}
-                className="p-4 bg-slate-50 border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+                className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
               >
-                <select
-                  value={disbMemberId}
-                  onChange={(e) => setDisbMemberId(e.target.value)}
-                  className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                >
-                  {state.members.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {getText(lang, m.fullNameAm, m.fullNameEn)} ({m.memberCode})
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <select
+                    value={disbCategory}
+                    onChange={(e) =>
+                      setDisbCategory(e.target.value as DisbursementCategory)
+                    }
+                    className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white font-semibold"
+                  >
+                    <option value="benefit">
+                      {getText(lang, 'የአባል ጥቅማጥቅም (Benefit)', 'Member Benefit')}
                     </option>
-                  ))}
-                </select>
-                <select
-                  value={disbRuleId}
-                  onChange={(e) => setDisbRuleId(e.target.value)}
-                  className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                >
-                  {state.benefitRules.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {getText(lang, b.categoryAm, b.categoryEn)} ({formatETB(b.amount, lang)})
+                    <option value="asset_purchase">
+                      {getText(lang, 'የንብረት ግዥ (Asset Purchase)', 'Asset Purchase')}
                     </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  placeholder={getText(lang, 'ምክንያት / ማብራሪያ...', 'Reason / Notes...')}
-                  value={disbReason}
-                  onChange={(e) => setDisbReason(e.target.value)}
-                  className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                />
-                <button
-                  type="submit"
-                  className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
-                >
-                  {COPY[lang].submit}
-                </button>
+                    <option value="misc_expense">
+                      {getText(lang, 'የተለያዩ ወጪዎች (Misc Expense)', 'Miscellaneous Expense')}
+                    </option>
+                  </select>
+
+                  {disbCategory === 'benefit' && (
+                    <>
+                      <select
+                        value={disbMemberId}
+                        onChange={(e) => setDisbMemberId(e.target.value)}
+                        className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                      >
+                        {state.members.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {getText(lang, m.fullNameAm, m.fullNameEn)} ({m.memberCode})
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={disbRuleId}
+                        onChange={(e) => setDisbRuleId(e.target.value)}
+                        className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                      >
+                        {state.benefitRules.map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {getText(lang, b.categoryAm, b.categoryEn)} ({formatETB(b.amount, lang)})
+                          </option>
+                        ))}
+                      </select>
+                    </>
+                  )}
+
+                  {disbCategory === 'asset_purchase' && (
+                    <>
+                      <select
+                        value={disbAssetId}
+                        onChange={(e) => setDisbAssetId(e.target.value)}
+                        className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                      >
+                        {state.assets.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {getText(lang, a.nameAm, a.nameEn)} ({a.totalQuantity})
+                          </option>
+                        ))}
+                        <option value="new">
+                          {getText(lang, '+ አዲስ ንብረት ይመዝገብ', '+ Register New Asset')}
+                        </option>
+                      </select>
+                      <input
+                        type="number"
+                        min={1}
+                        required
+                        placeholder={getText(lang, 'ጠቅላላ ዋጋ (ETB)', 'Total Cost (ETB)')}
+                        value={disbCustomAmount || ''}
+                        onChange={(e) => setDisbCustomAmount(Number(e.target.value))}
+                        className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                      />
+                    </>
+                  )}
+
+                  {disbCategory === 'misc_expense' && (
+                    <>
+                      <input
+                        type="text"
+                        required
+                        placeholder={getText(lang, 'የወጪው ርዕስ (አማርኛ)', 'Expense Title (Amharic)')}
+                        value={disbMiscTitleAm}
+                        onChange={(e) => setDisbMiscTitleAm(e.target.value)}
+                        className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        required
+                        placeholder={getText(lang, 'ጠቅላላ ወጪ (ETB)', 'Total Amount (ETB)')}
+                        value={disbCustomAmount || ''}
+                        onChange={(e) => setDisbCustomAmount(Number(e.target.value))}
+                        className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                      />
+                    </>
+                  )}
+                </div>
+
+                {disbCategory === 'asset_purchase' && disbAssetId === 'new' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <input
+                      type="text"
+                      required
+                      placeholder={getText(lang, 'የአዲሱ ንብረት ስም (አማርኛ)', 'New Asset Name (Amharic)')}
+                      value={disbNewAssetAm}
+                      onChange={(e) => setDisbNewAssetAm(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                    <input
+                      type="text"
+                      placeholder={getText(lang, 'የአዲሱ ንብረት ስም (English)', 'New Asset Name (English)')}
+                      value={disbNewAssetEn}
+                      onChange={(e) => setDisbNewAssetEn(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                    <select
+                      value={disbAssetCat}
+                      onChange={(e) =>
+                        setDisbAssetCat(e.target.value as EdirAsset['category'])
+                      }
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="tent">{getText(lang, 'ድንኳን', 'Tent')}</option>
+                      <option value="chair">{getText(lang, 'ወንበር', 'Chair')}</option>
+                      <option value="utensil">{getText(lang, 'የምግብ እቃ', 'Utensil')}</option>
+                      <option value="audio">{getText(lang, 'የድምጽ መሳሪያ', 'Audio')}</option>
+                      <option value="other">{getText(lang, 'ሌላ', 'Other')}</option>
+                    </select>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-center">
+                  {disbCategory === 'asset_purchase' && (
+                    <input
+                      type="number"
+                      min={1}
+                      value={disbAssetQty}
+                      onChange={(e) =>
+                        setDisbAssetQty(Math.max(1, Number(e.target.value)))
+                      }
+                      placeholder={getText(lang, 'ብዛት', 'Quantity')}
+                      className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                    />
+                  )}
+                  {disbCategory === 'misc_expense' && (
+                    <input
+                      type="text"
+                      placeholder={getText(lang, 'የወጪው ርዕስ (English)', 'Expense Title (English)')}
+                      value={disbMiscTitleEn}
+                      onChange={(e) => setDisbMiscTitleEn(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                  )}
+                  <input
+                    type="text"
+                    placeholder={getText(lang, 'ምክንያት / ማብራሪያ...', 'Reason / Vendor / Notes...')}
+                    value={disbReason}
+                    onChange={(e) => setDisbReason(e.target.value)}
+                    className={`${
+                      disbCategory === 'benefit' ? 'sm:col-span-3' : 'sm:col-span-2'
+                    } px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white`}
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
+                  >
+                    {COPY[lang].submit}
+                  </button>
+                </div>
               </form>
             )}
 
@@ -356,6 +584,9 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
             {openSinglePayment && pendingPayments[0] && (
               <div className="p-4 border border-[#064E3B]/20 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
+                  <span className="inline-block mb-1 px-2 py-0.5 text-[11px] font-bold rounded bg-[#D97706]/15 text-[#D97706]">
+                    {categoryBadgeLabel(pendingPayments[0].category)}
+                  </span>
                   <p className="text-sm font-bold text-[#064E3B]">
                     {getText(
                       lang,
@@ -373,7 +604,13 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
                       pendingPayments[0].reasonAm,
                       pendingPayments[0].reasonEn
                     )}{' '}
+                    {pendingPayments[0].assetQuantity
+                      ? `· ×${pendingPayments[0].assetQuantity} `
+                      : ''}
                     · {pendingPayments[0].createdAt}
+                    {pendingPayments[0].requestedBy
+                      ? ` · ${getText(lang, 'ጠያቂ:', 'By:')} ${pendingPayments[0].requestedBy}`
+                      : ''}
                   </p>
                 </div>
                 <div className="flex gap-2 shrink-0">
@@ -417,6 +654,9 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
                     className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                   >
                     <div>
+                      <span className="inline-block mb-1 px-2 py-0.5 text-[11px] font-bold rounded bg-[#D97706]/15 text-[#D97706]">
+                        {categoryBadgeLabel(d.category)}
+                      </span>
                       <p className="text-sm font-bold text-slate-900">
                         {getText(lang, d.memberNameAm, d.memberNameEn)} ·{' '}
                         <span className="font-mono text-[#064E3B]">
@@ -424,7 +664,12 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
                         </span>
                       </p>
                       <p className="text-xs text-slate-600">
-                        {getText(lang, d.reasonAm, d.reasonEn)} · {d.createdAt}
+                        {getText(lang, d.reasonAm, d.reasonEn)}
+                        {d.assetQuantity ? ` · ×${d.assetQuantity}` : ''} ·{' '}
+                        {d.createdAt}
+                        {d.requestedBy
+                          ? ` · ${getText(lang, 'ጠያቂ:', 'By:')} ${d.requestedBy}`
+                          : ''}
                       </p>
                     </div>
                     <div className="flex gap-2 shrink-0">
@@ -890,6 +1135,31 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
             requireExplicitLoad
           />
         </div>
+      )}
+
+      {/* 5. READ-ONLY MEMBER PAYMENT LEDGER */}
+      {tab === 'contribution_ledger' && (
+        <div className="space-y-6">
+          <ContributionBulkGrid
+            lang={lang}
+            state={state}
+            readOnly
+            onOpenMemberEdit={(m) => setInspectMember(m)}
+            onNotice={(msg) => setFeedback(msg)}
+          />
+        </div>
+      )}
+
+      {inspectMember && (
+        <EditMemberModal
+          lang={lang}
+          member={inspectMember}
+          canEditRoleAndAccess={false}
+          readOnly
+          billingConfig={state.billingConfig}
+          onClose={() => setInspectMember(null)}
+          onSave={() => setInspectMember(null)}
+        />
       )}
     </div>
   );

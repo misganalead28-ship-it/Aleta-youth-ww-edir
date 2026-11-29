@@ -8,12 +8,17 @@ import {
   EyeOff,
   ListChecks,
   Megaphone,
+  Plus,
   Search,
+  Table2,
   UserCheck,
   XCircle,
 } from 'lucide-react';
 import {
   CommitteeDirective,
+  DisbursementCategory,
+  DisbursementRequest,
+  EdirAsset,
   EdirRequest,
   EdirState,
   Language,
@@ -21,10 +26,17 @@ import {
   MemberRecord,
   Role,
 } from '../types';
-import { COPY, ROLE_LABELS, getText } from '../i18n';
+import { COPY, ROLE_LABELS, formatETB, getText } from '../i18n';
 import { formatWhatsAppSmsMessage } from '../utils/exportUtils';
+import { ContributionBulkGrid } from './ContributionBulkGrid';
+import { EditMemberModal } from './EditMemberModal';
 
-type ChairmanTab = 'message' | 'meeting' | 'member_approval' | 'property_approval';
+type ChairmanTab =
+  | 'message'
+  | 'meeting'
+  | 'member_approval'
+  | 'property_approval'
+  | 'contribution_ledger';
 
 interface ChairmanModuleProps {
   lang: Language;
@@ -47,6 +59,13 @@ interface ChairmanModuleProps {
     emgId: string,
     status: 'acknowledged' | 'resolved'
   ) => void;
+  onAuthorizeDisbursement?: (
+    disId: string,
+    decision: 'authorized_for_cashier' | 'rejected'
+  ) => void;
+  onCreateDisbursement?: (
+    req: Omit<DisbursementRequest, 'id' | 'status' | 'createdAt'>
+  ) => void;
 }
 
 export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
@@ -59,6 +78,8 @@ export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
   onApproveMember,
   onAdvanceRequest,
   onResolveEmergency,
+  onAuthorizeDisbursement,
+  onCreateDisbursement,
 }) => {
   const [tab, setTab] = useState<ChairmanTab>('message');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -88,6 +109,25 @@ export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
   // Property & Chairman approvals (No unsolicited list!)
   const [showPropertyList, setShowPropertyList] = useState(false);
   const [openSingleProperty, setOpenSingleProperty] = useState(false);
+  const [inspectMember, setInspectMember] = useState<MemberRecord | null>(null);
+
+  // Asset Purchase & Miscellaneous Expense Request form (Chairman)
+  const [showExpenseForm, setShowExpenseForm] = useState(false);
+  const [expCategory, setExpCategory] = useState<
+    Extract<DisbursementCategory, 'asset_purchase' | 'misc_expense'>
+  >('asset_purchase');
+  const [expAssetId, setExpAssetId] = useState<string>(
+    state.assets[0]?.id || 'new'
+  );
+  const [expNewAssetAm, setExpNewAssetAm] = useState('');
+  const [expNewAssetEn, setExpNewAssetEn] = useState('');
+  const [expAssetCat, setExpAssetCat] =
+    useState<EdirAsset['category']>('tent');
+  const [expAssetQty, setExpAssetQty] = useState(1);
+  const [expTitleAm, setExpTitleAm] = useState('');
+  const [expTitleEn, setExpTitleEn] = useState('');
+  const [expAmount, setExpAmount] = useState(0);
+  const [expReason, setExpReason] = useState('');
 
   const pendingMembers = state.members.filter(
     (m) => m.approvalStatus === 'pending_chairman'
@@ -98,6 +138,11 @@ export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
   const activeMeeting = state.meetings.find((m) => m.status === 'active');
   const vcReviewedRequests = state.requests.filter(
     (r) => r.status === 'vice_chairman_reviewed'
+  );
+  const pendingExpenses = state.disbursements.filter(
+    (d) =>
+      d.status === 'pending_vice_chairman' &&
+      (d.category === 'asset_purchase' || d.category === 'misc_expense')
   );
   const activeEmergencies = state.emergencies.filter((e) => e.status !== 'resolved');
 
@@ -144,20 +189,28 @@ export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
       id: 'property_approval',
       label: getText(
         lang,
-        'የቋሚ ንብረት እና የሚመለከቱትን ማጽደቂያ',
-        'Approve Property & Chairman Approvals'
+        'የንብረት፣ ግዥ እና ወጪ ማጽደቂያ',
+        'Property, Purchase & Expense Approvals'
       ),
       icon: <ListChecks className="w-4 h-4" />,
-      badge: vcReviewedRequests.length + activeEmergencies.length,
+      badge:
+        vcReviewedRequests.length +
+        pendingExpenses.length +
+        activeEmergencies.length,
+    },
+    {
+      id: 'contribution_ledger',
+      label: getText(lang, 'የአባላት የክፍያ ዝርዝር', 'Member Payment Ledger'),
+      icon: <Table2 className="w-4 h-4" />,
     },
   ];
 
   return (
     <div className="space-y-6">
-      {/* 4 Exclusive Chairman Action Buttons */}
+      {/* Chairman Action Buttons */}
       <nav
         aria-label="Chairman Actions"
-        className="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5"
+        className="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5"
       >
         {actionButtons.map((btn) => {
           const active = tab === btn.id;
@@ -726,10 +779,10 @@ export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
         </div>
       )}
 
-      {/* 4. APPROVE PROPERTY & CHAIRMAN APPROVALS */}
+      {/* 4. APPROVE PROPERTY, ASSET PURCHASES, EXPENSES & CHAIRMAN APPROVALS */}
       {tab === 'property_approval' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs text-slate-500">
                 {getText(
@@ -740,6 +793,18 @@ export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
               </p>
               <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#064E3B]">
                 {vcReviewedRequests.length}
+              </p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs text-slate-500">
+                {getText(
+                  lang,
+                  'ፍቃድ የሚጠብቁ የንብረት ግዥ እና ወጪዎች',
+                  'Pending Asset Purchases & Misc Expenses'
+                )}
+              </p>
+              <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#D97706]">
+                {pendingExpenses.length}
               </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -757,12 +822,30 @@ export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
               <h2 className="text-base font-bold text-[#064E3B]">
                 {getText(
                   lang,
-                  'የዋና ሰብሳቢ የመጨረሻ ማጽደቂያ',
-                  'Chairman Final Approvals'
+                  'የዋና ሰብሳቢ የመጨረሻ ማጽደቂያ (ንብረት፣ ግዥ እና ወጪ)',
+                  'Chairman Approvals (Property, Asset Purchases & Expenses)'
                 )}
               </h2>
               <div className="flex flex-wrap gap-2">
-                {(vcReviewedRequests.length > 0 || activeEmergencies.length > 0) && (
+                {onCreateDisbursement && (
+                  <button
+                    type="button"
+                    onClick={() => setShowExpenseForm((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>
+                      {getText(
+                        lang,
+                        'የንብረት ግዥ / የተለያዩ ወጪ መጠየቂያ',
+                        'Request Asset Purchase / Misc Expense'
+                      )}
+                    </span>
+                  </button>
+                )}
+                {(vcReviewedRequests.length > 0 ||
+                  pendingExpenses.length > 0 ||
+                  activeEmergencies.length > 0) && (
                   <button
                     type="button"
                     onClick={() => setOpenSingleProperty((v) => !v)}
@@ -792,11 +875,278 @@ export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
               </div>
             </div>
 
-            {vcReviewedRequests.length === 0 && activeEmergencies.length === 0 && (
-              <p className="text-xs text-slate-500">{COPY[lang].noRecords}</p>
+            {showExpenseForm && onCreateDisbursement && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (expAmount <= 0) return;
+                  if (expCategory === 'asset_purchase') {
+                    const existing =
+                      expAssetId !== 'new'
+                        ? state.assets.find((a) => a.id === expAssetId)
+                        : undefined;
+                    const nameAm = existing
+                      ? existing.nameAm
+                      : expNewAssetAm.trim() || expNewAssetEn.trim();
+                    const nameEn = existing
+                      ? existing.nameEn
+                      : expNewAssetEn.trim() || expNewAssetAm.trim();
+                    if (!nameAm && !nameEn) return;
+                    onCreateDisbursement({
+                      memberId: currentUser.id,
+                      memberNameAm: `የዕድሩ ንብረት ግዥ — ${nameAm}`,
+                      memberNameEn: `Asset Purchase — ${nameEn}`,
+                      category: 'asset_purchase',
+                      benefitType: `Asset Purchase: ${nameEn}`,
+                      reasonAm:
+                        expReason.trim() ||
+                        `${nameAm} (${expAssetQty} ፍሬ) ግዥ`,
+                      reasonEn:
+                        expReason.trim() ||
+                        `Purchase ${expAssetQty} × ${nameEn}`,
+                      amount: expAmount,
+                      assetId: existing ? existing.id : 'new',
+                      assetNameAm: nameAm,
+                      assetNameEn: nameEn,
+                      assetCategory: existing ? existing.category : expAssetCat,
+                      assetQuantity: Math.max(1, expAssetQty),
+                      requestedBy: currentUser.fullNameEn,
+                      requestedByRole: currentUser.role,
+                    });
+                  } else {
+                    const tAm = expTitleAm.trim() || expTitleEn.trim();
+                    const tEn = expTitleEn.trim() || expTitleAm.trim();
+                    if (!tAm && !tEn) return;
+                    onCreateDisbursement({
+                      memberId: currentUser.id,
+                      memberNameAm: tAm,
+                      memberNameEn: tEn,
+                      category: 'misc_expense',
+                      benefitType: `Misc Expense: ${tEn}`,
+                      reasonAm: expReason.trim() || tAm,
+                      reasonEn: expReason.trim() || tEn,
+                      amount: expAmount,
+                      requestedBy: currentUser.fullNameEn,
+                      requestedByRole: currentUser.role,
+                    });
+                  }
+                  setExpNewAssetAm('');
+                  setExpNewAssetEn('');
+                  setExpTitleAm('');
+                  setExpTitleEn('');
+                  setExpAmount(0);
+                  setExpReason('');
+                  setShowExpenseForm(false);
+                  setFeedback(
+                    getText(
+                      lang,
+                      'የወጪ / የንብረት ግዥ ጥያቄ ተመዝግቧል።',
+                      'Asset purchase / expense request submitted.'
+                    )
+                  );
+                }}
+                className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <select
+                    value={expCategory}
+                    onChange={(e) =>
+                      setExpCategory(
+                        e.target.value as 'asset_purchase' | 'misc_expense'
+                      )
+                    }
+                    className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white font-semibold"
+                  >
+                    <option value="asset_purchase">
+                      {getText(lang, 'የንብረት ግዥ (Asset Purchase)', 'Asset Purchase')}
+                    </option>
+                    <option value="misc_expense">
+                      {getText(lang, 'የተለያዩ ወጪዎች (Misc Expense)', 'Miscellaneous Expense')}
+                    </option>
+                  </select>
+                  {expCategory === 'asset_purchase' ? (
+                    <select
+                      value={expAssetId}
+                      onChange={(e) => setExpAssetId(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      {state.assets.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {getText(lang, a.nameAm, a.nameEn)} ({a.totalQuantity})
+                        </option>
+                      ))}
+                      <option value="new">
+                        {getText(lang, '+ አዲስ ንብረት ይመዝገብ', '+ Register New Asset')}
+                      </option>
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      placeholder={getText(lang, 'የወጪው ርዕስ (አማርኛ)', 'Expense Title (Amharic)')}
+                      value={expTitleAm}
+                      onChange={(e) => setExpTitleAm(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                  )}
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    placeholder={getText(lang, 'ጠቅላላ ዋጋ (ETB)', 'Total Cost (ETB)')}
+                    value={expAmount || ''}
+                    onChange={(e) => setExpAmount(Number(e.target.value))}
+                    className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                  />
+                </div>
+
+                {expCategory === 'asset_purchase' && expAssetId === 'new' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <input
+                      type="text"
+                      required
+                      placeholder={getText(lang, 'የአዲሱ ንብረት ስም (አማርኛ)', 'New Asset Name (Amharic)')}
+                      value={expNewAssetAm}
+                      onChange={(e) => setExpNewAssetAm(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                    <input
+                      type="text"
+                      placeholder={getText(lang, 'የአዲሱ ንብረት ስም (English)', 'New Asset Name (English)')}
+                      value={expNewAssetEn}
+                      onChange={(e) => setExpNewAssetEn(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                    <select
+                      value={expAssetCat}
+                      onChange={(e) =>
+                        setExpAssetCat(e.target.value as EdirAsset['category'])
+                      }
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="tent">{getText(lang, 'ድንኳን', 'Tent')}</option>
+                      <option value="chair">{getText(lang, 'ወንበር', 'Chair')}</option>
+                      <option value="utensil">{getText(lang, 'የምግብ እቃ', 'Utensil')}</option>
+                      <option value="audio">{getText(lang, 'የድምጽ መሳሪያ', 'Audio')}</option>
+                      <option value="other">{getText(lang, 'ሌላ', 'Other')}</option>
+                    </select>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-center">
+                  {expCategory === 'asset_purchase' ? (
+                    <input
+                      type="number"
+                      min={1}
+                      value={expAssetQty}
+                      onChange={(e) =>
+                        setExpAssetQty(Math.max(1, Number(e.target.value)))
+                      }
+                      placeholder={getText(lang, 'ብዛት', 'Quantity')}
+                      className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                    />
+                  ) : (
+                    <input
+                      type="text"
+                      placeholder={getText(lang, 'የወጪው ርዕስ (English)', 'Expense Title (English)')}
+                      value={expTitleEn}
+                      onChange={(e) => setExpTitleEn(e.target.value)}
+                      className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    />
+                  )}
+                  <input
+                    type="text"
+                    placeholder={getText(lang, 'ዝርዝር ምክንያት / ሻጭ...', 'Reason / Vendor details...')}
+                    value={expReason}
+                    onChange={(e) => setExpReason(e.target.value)}
+                    className="sm:col-span-2 px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
+                  >
+                    {COPY[lang].submit}
+                  </button>
+                </div>
+              </form>
             )}
 
-            {openSingleProperty && vcReviewedRequests[0] && (
+            {vcReviewedRequests.length === 0 &&
+              pendingExpenses.length === 0 &&
+              activeEmergencies.length === 0 && (
+                <p className="text-xs text-slate-500">{COPY[lang].noRecords}</p>
+              )}
+
+            {openSingleProperty && pendingExpenses[0] && (
+              <div className="p-4 border border-[#D97706]/30 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <span className="inline-block mb-1 px-2 py-0.5 text-[11px] font-bold rounded bg-[#D97706]/15 text-[#D97706]">
+                    {pendingExpenses[0].category === 'asset_purchase'
+                      ? getText(lang, 'የንብረት ግዥ ጥያቄ', 'Asset Purchase Request')
+                      : getText(lang, 'የተለያዩ ወጪ ጥያቄ', 'Miscellaneous Expense Request')}
+                  </span>
+                  <p className="text-sm font-bold text-[#064E3B]">
+                    {getText(
+                      lang,
+                      pendingExpenses[0].memberNameAm,
+                      pendingExpenses[0].memberNameEn
+                    )}{' '}
+                    ·{' '}
+                    <span className="font-mono">
+                      {formatETB(pendingExpenses[0].amount, lang)}
+                    </span>
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    {getText(
+                      lang,
+                      pendingExpenses[0].reasonAm,
+                      pendingExpenses[0].reasonEn
+                    )}{' '}
+                    {pendingExpenses[0].assetQuantity
+                      ? `· ×${pendingExpenses[0].assetQuantity} `
+                      : ''}
+                    · {pendingExpenses[0].createdAt}
+                    {pendingExpenses[0].requestedBy
+                      ? ` · ${getText(lang, 'ጠያቂ:', 'By:')} ${pendingExpenses[0].requestedBy}`
+                      : ''}
+                  </p>
+                </div>
+                {onAuthorizeDisbursement && (
+                  <div className="flex gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onAuthorizeDisbursement(
+                          pendingExpenses[0].id,
+                          'authorized_for_cashier'
+                        );
+                        setFeedback(
+                          getText(
+                            lang,
+                            'የወጪ / ግዥ ጥያቄው ጸድቆ ለገንዘብ ያዥ ተልኳል።',
+                            'Purchase / expense approved and sent to Cashier.'
+                          )
+                        );
+                      }}
+                      className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
+                    >
+                      {getText(lang, 'ፍቀድ / ለካሸር ላክ', 'Approve & Send to Cashier')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onAuthorizeDisbursement(pendingExpenses[0].id, 'rejected')
+                      }
+                      className="px-3.5 py-2 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold rounded-lg cursor-pointer"
+                    >
+                      {COPY[lang].reject}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {openSingleProperty && !pendingExpenses[0] && vcReviewedRequests[0] && (
               <div className="p-4 border border-[#064E3B]/20 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <p className="text-sm font-bold text-slate-900">
@@ -839,48 +1189,111 @@ export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
               </div>
             )}
 
-            {openSingleProperty && !vcReviewedRequests[0] && activeEmergencies[0] && (
-              <div className="p-4 border border-red-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <p className="text-sm font-bold text-slate-900">
-                    {getText(
-                      lang,
-                      activeEmergencies[0].memberNameAm,
-                      activeEmergencies[0].memberNameEn
-                    )}{' '}
-                    · <span className="text-red-700">{activeEmergencies[0].relationAffected}</span>
-                  </p>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    {activeEmergencies[0].location} — {activeEmergencies[0].message}
-                  </p>
-                </div>
-                <div className="flex gap-2 shrink-0">
-                  {activeEmergencies[0].status === 'active' && (
+            {openSingleProperty &&
+              !pendingExpenses[0] &&
+              !vcReviewedRequests[0] &&
+              activeEmergencies[0] && (
+                <div className="p-4 border border-red-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <p className="text-sm font-bold text-slate-900">
+                      {getText(
+                        lang,
+                        activeEmergencies[0].memberNameAm,
+                        activeEmergencies[0].memberNameEn
+                      )}{' '}
+                      · <span className="text-red-700">{activeEmergencies[0].relationAffected}</span>
+                    </p>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      {activeEmergencies[0].location} — {activeEmergencies[0].message}
+                    </p>
+                  </div>
+                  <div className="flex gap-2 shrink-0">
+                    {activeEmergencies[0].status === 'active' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onResolveEmergency(activeEmergencies[0].id, 'acknowledged')
+                        }
+                        className="px-3.5 py-2 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-bold rounded-lg cursor-pointer"
+                      >
+                        {getText(lang, 'ተቀብያለሁ', 'Acknowledge')}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() =>
-                        onResolveEmergency(activeEmergencies[0].id, 'acknowledged')
+                        onResolveEmergency(activeEmergencies[0].id, 'resolved')
                       }
-                      className="px-3.5 py-2 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-bold rounded-lg cursor-pointer"
+                      className="px-3.5 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
                     >
-                      {getText(lang, 'ተቀብያለሁ', 'Acknowledge')}
+                      {getText(lang, 'ተፈጽሟል', 'Resolve')}
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onResolveEmergency(activeEmergencies[0].id, 'resolved')
-                    }
-                    className="px-3.5 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
-                  >
-                    {getText(lang, 'ተፈጽሟል', 'Resolve')}
-                  </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
             {showPropertyList && (
               <div className="divide-y divide-slate-100 pt-2">
+                {pendingExpenses.map((d) => (
+                  <div
+                    key={d.id}
+                    className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div>
+                      <span className="inline-block mb-1 px-2 py-0.5 text-[11px] font-bold rounded bg-[#D97706]/15 text-[#D97706]">
+                        {d.category === 'asset_purchase'
+                          ? getText(lang, 'የንብረት ግዥ', 'Asset Purchase')
+                          : getText(lang, 'የተለያዩ ወጪ', 'Misc Expense')}
+                      </span>
+                      <p className="text-sm font-bold text-slate-900">
+                        {getText(lang, d.memberNameAm, d.memberNameEn)} ·{' '}
+                        <span className="font-mono text-[#064E3B]">
+                          {formatETB(d.amount, lang)}
+                        </span>
+                      </p>
+                      <p className="text-xs text-slate-600">
+                        {getText(lang, d.reasonAm, d.reasonEn)}
+                        {d.assetQuantity ? ` · ×${d.assetQuantity}` : ''} ·{' '}
+                        {d.createdAt}
+                        {d.requestedBy
+                          ? ` · ${getText(lang, 'ጠያቂ:', 'By:')} ${d.requestedBy}`
+                          : ''}
+                      </p>
+                    </div>
+                    {onAuthorizeDisbursement && (
+                      <div className="flex gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onAuthorizeDisbursement(
+                              d.id,
+                              'authorized_for_cashier'
+                            );
+                            setFeedback(
+                              getText(
+                                lang,
+                                'የወጪ / ግዥ ጥያቄው ጸድቆ ለገንዘብ ያዥ ተልኳል።',
+                                'Purchase / expense approved and sent to Cashier.'
+                              )
+                            );
+                          }}
+                          className="px-3.5 py-1.5 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                        >
+                          {getText(lang, 'ፍቀድ / ለካሸር ላክ', 'Approve & Send to Cashier')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAuthorizeDisbursement(d.id, 'rejected')
+                          }
+                          className="px-3.5 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold rounded-lg cursor-pointer"
+                        >
+                          {COPY[lang].reject}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
                 {vcReviewedRequests.map((req) => (
                   <div
                     key={req.id}
@@ -951,6 +1364,31 @@ export const ChairmanModule: React.FC<ChairmanModuleProps> = ({
             )}
           </section>
         </div>
+      )}
+
+      {/* 5. READ-ONLY MEMBER PAYMENT LEDGER */}
+      {tab === 'contribution_ledger' && (
+        <div className="space-y-6">
+          <ContributionBulkGrid
+            lang={lang}
+            state={state}
+            readOnly
+            onOpenMemberEdit={(m) => setInspectMember(m)}
+            onNotice={(msg) => setFeedback(msg)}
+          />
+        </div>
+      )}
+
+      {inspectMember && (
+        <EditMemberModal
+          lang={lang}
+          member={inspectMember}
+          canEditRoleAndAccess={false}
+          readOnly
+          billingConfig={state.billingConfig}
+          onClose={() => setInspectMember(null)}
+          onSave={() => setInspectMember(null)}
+        />
       )}
     </div>
   );

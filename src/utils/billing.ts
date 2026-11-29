@@ -570,6 +570,8 @@ export function computeMemberFinancials(
 
 export interface TreasurySummary {
   totalVerifiedInflow: number;
+  verifiedNonLedgerReceiptInflow: number;
+  totalBankInflow: number;
   totalLedgerContributionsPaid: number;
   totalDisbursedOutflow: number;
   openingBalance: number;
@@ -581,18 +583,27 @@ export interface TreasurySummary {
 }
 
 export function computeTreasurySummary(state: EdirState): TreasurySummary {
-  const totalVerifiedInflow = state.paymentReceipts
-    .filter((r) => r.status === 'verified')
-    .reduce((sum, r) => sum + r.amount, 0);
+  let totalVerifiedInflow = 0;
+  let verifiedNonLedgerReceiptInflow = 0;
+
+  (state.paymentReceipts || []).forEach((r) => {
+    if (r.status !== 'verified') return;
+    const amt = Math.max(0, Number(r.amount) || 0);
+    totalVerifiedInflow += amt;
+    // Monthly principal, founding, tent, and chair receipts are credited directly
+    // into member contribution ledgers upon verification; only penalties and special
+    // contributions are outside totalLedgerContributionsPaid.
+    if (r.paymentType === 'penalty_settlement' || r.paymentType === 'special') {
+      verifiedNonLedgerReceiptInflow += amt;
+    } else if (r.paymentType === 'monthly') {
+      const pen = Math.min(amt, Math.max(0, Number(r.penaltyIncluded) || 0));
+      verifiedNonLedgerReceiptInflow += pen;
+    }
+  });
 
   const totalDisbursedOutflow = state.disbursements
     .filter((d) => d.status === 'paid')
     .reduce((sum, d) => sum + d.amount, 0);
-
-  const systemCalculatedCashBalance =
-    state.billingConfig.openingBalance +
-    totalVerifiedInflow -
-    totalDisbursedOutflow;
 
   let totalOutstandingReceivables = 0;
   let totalArrearsPenalties = 0;
@@ -607,6 +618,14 @@ export function computeTreasurySummary(state: EdirState): TreasurySummary {
     totalOverpaymentCredit += fin.totalCredit;
   });
 
+  const totalBankInflow =
+    totalLedgerContributionsPaid + verifiedNonLedgerReceiptInflow;
+
+  const systemCalculatedCashBalance =
+    state.billingConfig.openingBalance +
+    totalBankInflow -
+    totalDisbursedOutflow;
+
   const totalAssetValue = state.assets.reduce(
     (sum, a) => sum + a.totalQuantity * a.unitValue,
     0
@@ -614,6 +633,8 @@ export function computeTreasurySummary(state: EdirState): TreasurySummary {
 
   return {
     totalVerifiedInflow,
+    verifiedNonLedgerReceiptInflow,
+    totalBankInflow,
     totalLedgerContributionsPaid,
     totalDisbursedOutflow,
     openingBalance: state.billingConfig.openingBalance,

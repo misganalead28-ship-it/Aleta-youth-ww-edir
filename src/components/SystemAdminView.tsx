@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
@@ -138,6 +138,9 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
   const [openingBalance, setOpeningBalance] = useState(
     effectiveConfig.openingBalance
   );
+  useEffect(() => {
+    setOpeningBalance(effectiveConfig.openingBalance);
+  }, [effectiveConfig.openingBalance]);
   const [foundingTarget, setFoundingTarget] = useState(
     effectiveConfig.contributionTargets?.foundingFee ?? 1000
   );

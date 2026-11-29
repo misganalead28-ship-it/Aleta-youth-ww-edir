@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertOctagon,
   ArrowLeft,
@@ -35,6 +35,9 @@ export const ClearTestDataModal: React.FC<ClearTestDataModalProps> = ({
   const [openingBalanceInput, setOpeningBalanceInput] = useState<number>(
     state.billingConfig.openingBalance
   );
+  useEffect(() => {
+    setOpeningBalanceInput(state.billingConfig.openingBalance);
+  }, [state.billingConfig.openingBalance]);
   const [typedPhrase, setTypedPhrase] = useState('');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');

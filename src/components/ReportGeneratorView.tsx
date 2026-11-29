@@ -338,6 +338,15 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
 
       case 'disbursements_payouts': {
         let paidTotal = 0;
+        const categoryLabel = (cat?: string) => {
+          if (cat === 'asset_purchase') {
+            return getText(lang, 'የንብረት ግዥ', 'Asset Purchase');
+          }
+          if (cat === 'misc_expense') {
+            return getText(lang, 'የተለያዩ ወጪዎች', 'Misc Expense');
+          }
+          return getText(lang, 'የአባል ጥቅማጥቅም', 'Member Benefit');
+        };
         const rows = state.disbursements
           .filter((d) => inRange(d.createdAt))
           .filter((d) => statusFilter === 'all' || d.status === statusFilter)
@@ -345,6 +354,7 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
             if (d.status === 'paid') paidTotal += d.amount;
             return [
               d.createdAt,
+              categoryLabel(d.category),
               getText(lang, d.memberNameAm, d.memberNameEn),
               d.benefitType,
               d.amount,
@@ -357,16 +367,17 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
         return {
           headers: [
             getText(lang, 'ቀን', 'Date'),
-            getText(lang, 'ተቀባይ', 'Recipient'),
-            getText(lang, 'አይነት', 'Benefit Type'),
+            getText(lang, 'ምድብ', 'Category'),
+            getText(lang, 'ተቀባይ / ዝርዝር', 'Recipient / Item'),
+            getText(lang, 'አይነት', 'Type'),
             getText(lang, 'መጠን (ETB)', 'Amount'),
             getText(lang, 'ሁኔታ', 'Status'),
-            getText(lang, 'ፈቃጅ (VC)', 'Authorized By'),
+            getText(lang, 'ፈቃጅ', 'Authorized By'),
             getText(lang, 'ከፋይ (Cashier)', 'Paid By'),
             getText(lang, 'መለያ Ref', 'Payout Ref'),
           ],
           rows,
-          summary: `${getText(lang, 'ጠቅላላ የተከፈለ ወጪ፡ ', 'Total Paid Disbursements: ')}${formatETB(paidTotal, lang)}`,
+          summary: `${getText(lang, 'ጠቅላላ የተከፈለ ወጪ፡ ', 'Total Paid Disbursements & Expenses: ')}${formatETB(paidTotal, lang)}`,
         };
       }
 

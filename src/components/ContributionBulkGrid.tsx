@@ -31,7 +31,8 @@ import { downloadCsvUtf8 } from '../utils/exportUtils';
 interface ContributionBulkGridProps {
   lang: Language;
   state: EdirState;
-  onBulkSaveContributions: (
+  readOnly?: boolean;
+  onBulkSaveContributions?: (
     updates: { memberId: string; contributions: ContributionLedger }[]
   ) => void;
   onOpenMemberEdit?: (member: MemberRecord) => void;
@@ -41,6 +42,7 @@ interface ContributionBulkGridProps {
 export const ContributionBulkGrid: React.FC<ContributionBulkGridProps> = ({
   lang,
   state,
+  readOnly = false,
   onBulkSaveContributions,
   onOpenMemberEdit,
   onNotice,
@@ -139,6 +141,7 @@ export const ContributionBulkGrid: React.FC<ContributionBulkGridProps> = ({
     member: MemberRecord,
     updater: (ledger: ContributionLedger) => ContributionLedger
   ) => {
+    if (readOnly) return;
     setDrafts((prev) => {
       const current = prev[member.id] || getMemberContributionLedger(member, effectiveConfig);
       return {
@@ -148,10 +151,10 @@ export const ContributionBulkGrid: React.FC<ContributionBulkGridProps> = ({
     });
   };
 
-  const dirtyCount = Object.keys(drafts).length;
+  const dirtyCount = readOnly ? 0 : Object.keys(drafts).length;
 
   const handleSaveBatch = () => {
-    if (dirtyCount === 0) return;
+    if (readOnly || !onBulkSaveContributions || dirtyCount === 0) return;
     const updates = Object.entries(drafts).map(([memberId, contributions]) => ({
       memberId,
       contributions: {
@@ -230,27 +233,44 @@ export const ContributionBulkGrid: React.FC<ContributionBulkGridProps> = ({
       {/* Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-100">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Table2 className="w-5 h-5 text-[#064E3B]" />
             <h3 className="text-base font-bold text-[#064E3B]">
-              {getText(
-                lang,
-                'ፈጣን የአባላት መዋጮ መዝገብ እና የጅምላ ማስተካከያ (Grid)',
-                'Fast Member Contribution Ledger & Bulk Entry Grid'
-              )}
+              {readOnly
+                ? getText(
+                    lang,
+                    'የአባላት የክፍያ ዝርዝር (ለዕይታ ብቻ)',
+                    'Member Contribution & Payment Ledger (Read-Only)'
+                  )
+                : getText(
+                    lang,
+                    'ፈጣን የአባላት መዋጮ መዝገብ እና የጅምላ ማስተካከያ (Grid)',
+                    'Fast Member Contribution Ledger & Bulk Entry Grid'
+                  )}
             </h3>
+            {readOnly && (
+              <span className="px-2 py-0.5 text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 rounded">
+                {getText(lang, 'የተጠበቀ — መቀየር አይቻልም', 'Protected — View Only')}
+              </span>
+            )}
           </div>
           <p className="text-xs text-slate-600">
-            {getText(
-              lang,
-              'የመመስረቻ (1,000)፣ የ2017 ወርሃዊ (100/ወር)፣ የ2018+ ወርሃዊ (200/ወር)፣ የድንኳን (3,000) እና የወንበር (1,300) ክፍያዎችን በሙሉ ወይም በከፊል በፍጥነት ያስገቡ።',
-              'Enter full, partial, or unpaid amounts inline for Founding (1,000), 2017 Monthly (100/mo), 2018+ Monthly (200/mo), Tent (3,000), and Chair (1,300).'
-            )}
+            {readOnly
+              ? getText(
+                  lang,
+                  'ለደህንነት እና የተከፈሉ ክፍያዎች በስህተት እንዳይሰረዙ ዝርዝሩን በንባብ ብቻ መመልከት እና ወደ Excel/CSV ማውረድ ይቻላል።',
+                  'For security and to prevent accidental deletion of paid dues, this payment ledger is strictly read-only (view and export only).'
+                )
+              : getText(
+                  lang,
+                  'የመመስረቻ (1,000)፣ የ2017 ወርሃዊ (100/ወር)፣ የ2018+ ወርሃዊ (200/ወር)፣ የድንኳን (3,000) እና የወንበር (1,300) ክፍያዎችን በሙሉ ወይም በከፊል በፍጥነት ያስገቡ።',
+                  'Enter full, partial, or unpaid amounts inline for Founding (1,000), 2017 Monthly (100/mo), 2018+ Monthly (200/mo), Tent (3,000), and Chair (1,300).'
+                )}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {dirtyCount > 0 && (
+          {!readOnly && dirtyCount > 0 && (
             <button
               type="button"
               onClick={handleSaveBatch}
@@ -446,220 +466,250 @@ export const ContributionBulkGrid: React.FC<ContributionBulkGridProps> = ({
 
                     {/* Founding */}
                     <td className="py-2 px-2">
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min={0}
-                          step="any"
-                          value={breakdown.founding.paid}
-                          onChange={(e) => {
-                            const val = Math.max(0, Number(e.target.value) || 0);
-                            updateMemberDraft(member, (l) => ({
-                              ...l,
-                              foundingPaid: val,
-                            }));
-                          }}
-                          className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-right"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateMemberDraft(member, (l) => ({
-                              ...l,
-                              foundingPaid:
-                                l.foundingPaid >= targets.foundingFee
-                                  ? 0
-                                  : targets.foundingFee,
-                            }))
-                          }
-                          title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
-                          className={`p-1 rounded cursor-pointer ${
-                            breakdown.founding.status === 'paid_full'
-                              ? 'bg-[#047857] text-white'
-                              : 'bg-slate-100 text-slate-600 hover:bg-[#064E3B] hover:text-white'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3 h-3" />
-                        </button>
-                      </div>
+                      {readOnly ? (
+                        <span className="font-mono font-semibold text-slate-800">
+                          {breakdown.founding.paid.toLocaleString()}
+                        </span>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={breakdown.founding.paid}
+                            onChange={(e) => {
+                              const val = Math.max(0, Number(e.target.value) || 0);
+                              updateMemberDraft(member, (l) => ({
+                                ...l,
+                                foundingPaid: val,
+                              }));
+                            }}
+                            className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-right"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateMemberDraft(member, (l) => ({
+                                ...l,
+                                foundingPaid:
+                                  l.foundingPaid >= targets.foundingFee
+                                    ? 0
+                                    : targets.foundingFee,
+                              }))
+                            }
+                            title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
+                            className={`p-1 rounded cursor-pointer ${
+                              breakdown.founding.status === 'paid_full'
+                                ? 'bg-[#047857] text-white'
+                                : 'bg-slate-100 text-slate-600 hover:bg-[#064E3B] hover:text-white'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </td>
 
                     {/* 2017 Monthly */}
                     <td className="py-2 px-2">
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min={0}
-                          step="any"
-                          value={breakdown.monthly2017.paid}
-                          onChange={(e) => {
-                            const val = Math.max(0, Number(e.target.value) || 0);
-                            updateMemberDraft(member, (l) => ({
-                              ...l,
-                              monthlyPayments: allocateMonthlyPayments(
-                                months2017,
-                                effectiveConfig,
-                                val,
-                                l.monthlyPayments
-                              ),
-                            }));
-                          }}
-                          className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-right"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateMemberDraft(member, (l) => ({
-                              ...l,
-                              monthlyPayments: allocateMonthlyPayments(
-                                months2017,
-                                effectiveConfig,
-                                breakdown.monthly2017.status === 'paid_full'
-                                  ? 0
-                                  : breakdown.monthly2017.target,
-                                l.monthlyPayments
-                              ),
-                            }))
-                          }
-                          title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
-                          className={`p-1 rounded cursor-pointer ${
-                            breakdown.monthly2017.status === 'paid_full'
-                              ? 'bg-[#047857] text-white'
-                              : 'bg-slate-100 text-slate-600 hover:bg-[#064E3B] hover:text-white'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3 h-3" />
-                        </button>
-                      </div>
+                      {readOnly ? (
+                        <span className="font-mono font-semibold text-slate-800">
+                          {breakdown.monthly2017.paid.toLocaleString()}
+                        </span>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={breakdown.monthly2017.paid}
+                            onChange={(e) => {
+                              const val = Math.max(0, Number(e.target.value) || 0);
+                              updateMemberDraft(member, (l) => ({
+                                ...l,
+                                monthlyPayments: allocateMonthlyPayments(
+                                  months2017,
+                                  effectiveConfig,
+                                  val,
+                                  l.monthlyPayments
+                                ),
+                              }));
+                            }}
+                            className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-right"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateMemberDraft(member, (l) => ({
+                                ...l,
+                                monthlyPayments: allocateMonthlyPayments(
+                                  months2017,
+                                  effectiveConfig,
+                                  breakdown.monthly2017.status === 'paid_full'
+                                    ? 0
+                                    : breakdown.monthly2017.target,
+                                  l.monthlyPayments
+                                ),
+                              }))
+                            }
+                            title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
+                            className={`p-1 rounded cursor-pointer ${
+                              breakdown.monthly2017.status === 'paid_full'
+                                ? 'bg-[#047857] text-white'
+                                : 'bg-slate-100 text-slate-600 hover:bg-[#064E3B] hover:text-white'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </td>
 
                     {/* 2018+ Monthly */}
                     <td className="py-2 px-2">
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min={0}
-                          step="any"
-                          value={breakdown.monthly2018Plus.paid}
-                          onChange={(e) => {
-                            const val = Math.max(0, Number(e.target.value) || 0);
-                            updateMemberDraft(member, (l) => ({
-                              ...l,
-                              monthlyPayments: allocateMonthlyPayments(
-                                months2018Plus,
-                                effectiveConfig,
-                                val,
-                                l.monthlyPayments
-                              ),
-                            }));
-                          }}
-                          className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-right"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateMemberDraft(member, (l) => ({
-                              ...l,
-                              monthlyPayments: allocateMonthlyPayments(
-                                months2018Plus,
-                                effectiveConfig,
-                                breakdown.monthly2018Plus.status === 'paid_full'
-                                  ? 0
-                                  : breakdown.monthly2018Plus.target,
-                                l.monthlyPayments
-                              ),
-                            }))
-                          }
-                          title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
-                          className={`p-1 rounded cursor-pointer ${
-                            breakdown.monthly2018Plus.status === 'paid_full'
-                              ? 'bg-[#047857] text-white'
-                              : 'bg-slate-100 text-slate-600 hover:bg-[#064E3B] hover:text-white'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3 h-3" />
-                        </button>
-                      </div>
+                      {readOnly ? (
+                        <span className="font-mono font-semibold text-slate-800">
+                          {breakdown.monthly2018Plus.paid.toLocaleString()}
+                        </span>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={breakdown.monthly2018Plus.paid}
+                            onChange={(e) => {
+                              const val = Math.max(0, Number(e.target.value) || 0);
+                              updateMemberDraft(member, (l) => ({
+                                ...l,
+                                monthlyPayments: allocateMonthlyPayments(
+                                  months2018Plus,
+                                  effectiveConfig,
+                                  val,
+                                  l.monthlyPayments
+                                ),
+                              }));
+                            }}
+                            className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-right"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateMemberDraft(member, (l) => ({
+                                ...l,
+                                monthlyPayments: allocateMonthlyPayments(
+                                  months2018Plus,
+                                  effectiveConfig,
+                                  breakdown.monthly2018Plus.status === 'paid_full'
+                                    ? 0
+                                    : breakdown.monthly2018Plus.target,
+                                  l.monthlyPayments
+                                ),
+                              }))
+                            }
+                            title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
+                            className={`p-1 rounded cursor-pointer ${
+                              breakdown.monthly2018Plus.status === 'paid_full'
+                                ? 'bg-[#047857] text-white'
+                                : 'bg-slate-100 text-slate-600 hover:bg-[#064E3B] hover:text-white'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </td>
 
                     {/* Tent */}
                     <td className="py-2 px-2">
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min={0}
-                          step="any"
-                          value={breakdown.tent.paid}
-                          onChange={(e) => {
-                            const val = Math.max(0, Number(e.target.value) || 0);
-                            updateMemberDraft(member, (l) => ({
-                              ...l,
-                              tentPaid: val,
-                            }));
-                          }}
-                          className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-right"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateMemberDraft(member, (l) => ({
-                              ...l,
-                              tentPaid:
-                                l.tentPaid >= breakdown.tent.target
-                                  ? 0
-                                  : breakdown.tent.target,
-                            }))
-                          }
-                          title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
-                          className={`p-1 rounded cursor-pointer ${
-                            breakdown.tent.status === 'paid_full'
-                              ? 'bg-[#047857] text-white'
-                              : 'bg-slate-100 text-slate-600 hover:bg-[#064E3B] hover:text-white'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3 h-3" />
-                        </button>
-                      </div>
+                      {readOnly ? (
+                        <span className="font-mono font-semibold text-slate-800">
+                          {breakdown.tent.paid.toLocaleString()}
+                        </span>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={breakdown.tent.paid}
+                            onChange={(e) => {
+                              const val = Math.max(0, Number(e.target.value) || 0);
+                              updateMemberDraft(member, (l) => ({
+                                ...l,
+                                tentPaid: val,
+                              }));
+                            }}
+                            className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-right"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateMemberDraft(member, (l) => ({
+                                ...l,
+                                tentPaid:
+                                  l.tentPaid >= breakdown.tent.target
+                                    ? 0
+                                    : breakdown.tent.target,
+                              }))
+                            }
+                            title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
+                            className={`p-1 rounded cursor-pointer ${
+                              breakdown.tent.status === 'paid_full'
+                                ? 'bg-[#047857] text-white'
+                                : 'bg-slate-100 text-slate-600 hover:bg-[#064E3B] hover:text-white'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </td>
 
                     {/* Chair */}
                     <td className="py-2 px-2">
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          min={0}
-                          step="any"
-                          value={breakdown.chair.paid}
-                          onChange={(e) => {
-                            const val = Math.max(0, Number(e.target.value) || 0);
-                            updateMemberDraft(member, (l) => ({
-                              ...l,
-                              chairPaid: val,
-                            }));
-                          }}
-                          className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-right"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateMemberDraft(member, (l) => ({
-                              ...l,
-                              chairPaid:
-                                l.chairPaid >= breakdown.chair.target
-                                  ? 0
-                                  : breakdown.chair.target,
-                            }))
-                          }
-                          title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
-                          className={`p-1 rounded cursor-pointer ${
-                            breakdown.chair.status === 'paid_full'
-                              ? 'bg-[#047857] text-white'
-                              : 'bg-slate-100 text-slate-600 hover:bg-[#064E3B] hover:text-white'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3 h-3" />
-                        </button>
-                      </div>
+                      {readOnly ? (
+                        <span className="font-mono font-semibold text-slate-800">
+                          {breakdown.chair.paid.toLocaleString()}
+                        </span>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={breakdown.chair.paid}
+                            onChange={(e) => {
+                              const val = Math.max(0, Number(e.target.value) || 0);
+                              updateMemberDraft(member, (l) => ({
+                                ...l,
+                                chairPaid: val,
+                              }));
+                            }}
+                            className="w-16 px-1.5 py-1 text-xs font-mono border border-slate-300 rounded bg-white text-right"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateMemberDraft(member, (l) => ({
+                                ...l,
+                                chairPaid:
+                                  l.chairPaid >= breakdown.chair.target
+                                    ? 0
+                                    : breakdown.chair.target,
+                              }))
+                            }
+                            title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
+                            className={`p-1 rounded cursor-pointer ${
+                              breakdown.chair.status === 'paid_full'
+                                ? 'bg-[#047857] text-white'
+                                : 'bg-slate-100 text-slate-600 hover:bg-[#064E3B] hover:text-white'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </td>
 
                     {/* Total Paid / Remaining */}
@@ -717,7 +767,7 @@ export const ContributionBulkGrid: React.FC<ContributionBulkGridProps> = ({
                           onClick={() => onOpenMemberEdit(member)}
                           className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-[#064E3B] text-[11px] font-semibold rounded cursor-pointer"
                         >
-                          <Edit3 className="w-3 h-3" />
+                          {readOnly ? <Eye className="w-3 h-3" /> : <Edit3 className="w-3 h-3" />}
                           <span>{getText(lang, 'ዝርዝር', 'Detail')}</span>
                         </button>
                       </td>

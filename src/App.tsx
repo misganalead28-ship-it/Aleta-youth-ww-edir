@@ -57,10 +57,13 @@ import {
   broadcastLiveAlert,
   clearCollectionsAndSyncState,
   createAuditEntry,
-  deleteCollectionDoc,
   loadCachedState,
   persistBillingConfig,
   persistCollectionDoc,
+  persistDeleteMember,
+  persistPermanentDeleteMember,
+  persistRestoreMember,
+  readLocalDeletedTracking,
   saveCachedState,
   seedFirestoreIfEmpty,
   subscribeToEdirFirestore,
@@ -142,7 +145,21 @@ export default function App() {
         unsubscribeFirestore = subscribeToEdirFirestore(
           (patch) => {
             setState((prev) => {
-              const next = { ...prev, ...patch };
+              const merged = { ...prev, ...patch };
+              const tracking = readLocalDeletedTracking();
+              const blockedIds = new Set<string>([
+                ...tracking.deletedIds,
+                ...tracking.permDeletedIds,
+                ...(merged.deletedMembers || []).map((d) => d.id),
+              ]);
+              const cleanDeletedMembers = (merged.deletedMembers || []).filter(
+                (d) => !tracking.permDeletedIds.has(d.id)
+              );
+              const next: EdirState = {
+                ...merged,
+                members: merged.members.filter((m) => !blockedIds.has(m.id)),
+                deletedMembers: cleanDeletedMembers,
+              };
               saveCachedState(next);
               return next;
             });
@@ -1049,7 +1066,13 @@ export default function App() {
     disId: string,
     decision: 'authorized_for_cashier' | 'rejected'
   ) => {
-    if (currentUser?.role !== 'vice_chairman') return;
+    if (
+      currentUser?.role !== 'vice_chairman' &&
+      currentUser?.role !== 'chairman'
+    ) {
+      return;
+    }
+    const actorLabel = `${currentUser.fullNameEn} (${ROLE_LABELS[currentUser.role].en})`;
     commitState(
       (prev) => {
         const disbursements = prev.disbursements.map((d) =>
@@ -1057,7 +1080,7 @@ export default function App() {
             ? {
                 ...d,
                 status: decision,
-                authorizedBy: currentUser.fullNameEn,
+                authorizedBy: actorLabel,
                 authorizedAt: new Date().toISOString().slice(0, 10),
               }
             : d
@@ -1072,7 +1095,7 @@ export default function App() {
             ? 'DISBURSEMENT_AUTHORIZED'
             : 'DISBURSEMENT_REJECTED',
         module: 'Finance',
-        details: `Vice Chairman ${decision} disbursement ${disId}.`,
+        details: `${ROLE_LABELS[currentUser.role].en} ${currentUser.fullNameEn} ${decision} disbursement ${disId}.`,
       }
     );
   };
@@ -1080,8 +1103,12 @@ export default function App() {
   const handleCreateDisbursement = (
     payload: Omit<DisbursementRequest, 'id' | 'status' | 'createdAt'>
   ) => {
+    const category = payload.category || 'benefit';
     const newDis: DisbursementRequest = {
       ...payload,
+      category,
+      requestedBy: payload.requestedBy || currentUser?.fullNameEn,
+      requestedByRole: payload.requestedByRole || currentUser?.role,
       id: `dis-${Date.now()}`,
       status: 'pending_vice_chairman',
       createdAt: new Date().toISOString().slice(0, 10),
@@ -1092,7 +1119,7 @@ export default function App() {
       {
         action: 'DISBURSEMENT_REQUESTED',
         module: 'Finance',
-        details: `Created ${payload.benefitType} disbursement request for ${payload.memberNameEn} (${payload.amount} ETB).`,
+        details: `Created ${category} (${payload.benefitType}) request for ${payload.memberNameEn} (${payload.amount} ETB).`,
       }
     );
   };
@@ -1100,20 +1127,71 @@ export default function App() {
   const handleExecuteDisbursement = (disId: string, payoutRef: string) => {
     commitState(
       (prev) => {
+        const target = prev.disbursements.find((d) => d.id === disId);
+        if (!target || target.status === 'paid') return prev;
+        const today = new Date().toISOString().slice(0, 10);
         const disbursements = prev.disbursements.map((d) =>
           d.id === disId
             ? {
                 ...d,
                 status: 'paid' as const,
                 paidBy: currentUser?.fullNameEn,
-                paidAt: new Date().toISOString().slice(0, 10),
+                paidAt: today,
                 payoutRef,
               }
             : d
         );
         const updated = disbursements.find((d) => d.id === disId);
         if (updated) persistCollectionDoc('disbursements', updated);
-        return { ...prev, disbursements };
+
+        let nextAssets = prev.assets;
+        if (target.category === 'asset_purchase') {
+          const existingAsset =
+            target.assetId && target.assetId !== 'new'
+              ? prev.assets.find((a) => a.id === target.assetId)
+              : undefined;
+          if (existingAsset) {
+            const addQty = Math.max(0, target.assetQuantity || 0);
+            const nextTotalQty = existingAsset.totalQuantity + addQty;
+            const nextAvailQty = existingAsset.availableQuantity + addQty;
+            const existingTotalValue =
+              existingAsset.totalQuantity * existingAsset.unitValue;
+            const nextUnitValue =
+              nextTotalQty > 0
+                ? (existingTotalValue + target.amount) / nextTotalQty
+                : 0;
+            const updatedAsset: EdirAsset = {
+              ...existingAsset,
+              totalQuantity: nextTotalQty,
+              availableQuantity: nextAvailQty,
+              unitValue: nextUnitValue,
+            };
+            persistCollectionDoc('assets', updatedAsset);
+            nextAssets = prev.assets.map((a) =>
+              a.id === updatedAsset.id ? updatedAsset : a
+            );
+          } else {
+            const qty = Math.max(1, target.assetQuantity || 1);
+            const newAsset: EdirAsset = {
+              id:
+                target.assetId && target.assetId !== 'new'
+                  ? target.assetId
+                  : `ast-${Date.now()}`,
+              nameAm: target.assetNameAm || target.benefitType,
+              nameEn: target.assetNameEn || target.benefitType,
+              category: target.assetCategory || 'other',
+              totalQuantity: qty,
+              availableQuantity: qty,
+              conditionSummaryAm: 'በወጪ ግዥ የተመዘገበ',
+              conditionSummaryEn: 'Recorded via paid purchase expense',
+              unitValue: target.amount / qty,
+            };
+            persistCollectionDoc('assets', newAsset);
+            nextAssets = [...prev.assets, newAsset];
+          }
+        }
+
+        return { ...prev, disbursements, assets: nextAssets };
       },
       {
         action: 'DISBURSEMENT_PAID',
@@ -1895,14 +1973,13 @@ export default function App() {
     if (!currentUser) return;
     const isAdmin = isItSystemAdmin(currentUser);
     const isSec = currentUser.role === 'secretary';
-    const isCashier = currentUser.role === 'cashier';
-    if (!isAdmin && !isSec && !isCashier) return;
+    if (!isAdmin && !isSec) return;
 
     commitState(
       (prev) => {
         const existing = prev.members.find((m) => m.id === updated.id);
         if (!existing) return prev;
-        // Enforce RBAC: only IT System Admin may change role, accessStatus, approvalStatus, or lock state
+        // Enforce RBAC: only IT System Admin may change role, accessStatus, approvalStatus, lock state, or historical contribution ledger
         const safeMember: MemberRecord = isAdmin
           ? updated
           : {
@@ -1913,6 +1990,11 @@ export default function App() {
               isItAdmin: existing.isItAdmin,
               googleAdminPermission: existing.googleAdminPermission,
               locked: existing.locked,
+              contributions: existing.contributions,
+              paidMonths: existing.paidMonths,
+              legacyPaidBalance: existing.legacyPaidBalance,
+              legacyBalanceDueAdjustment: existing.legacyBalanceDueAdjustment,
+              legacyImportNote: existing.legacyImportNote,
             };
         persistCollectionDoc('members', safeMember);
         return {
@@ -1924,11 +2006,7 @@ export default function App() {
       },
       {
         action: 'MEMBER_RECORD_UPDATED',
-        module: isAdmin
-          ? 'IT System Admin & Members'
-          : isCashier
-          ? 'Cashier & Contributions'
-          : 'Secretary & Members',
+        module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
         details: `${currentUser.fullNameEn} (${currentUser.memberCode}) ${changeSummary}`,
       }
     );
@@ -1954,11 +2032,11 @@ export default function App() {
       ...(cleanReason ? { deleteReason: cleanReason } : {}),
     };
 
+    void persistDeleteMember(deletedRecord);
+
     commitState(
       (prev) => {
         if (!prev.members.some((m) => m.id === memberId)) return prev;
-        deleteCollectionDoc('members', memberId);
-        persistCollectionDoc('deletedMembers', deletedRecord);
         return {
           ...prev,
           members: prev.members.filter((m) => m.id !== memberId),
@@ -1994,20 +2072,18 @@ export default function App() {
       ...restoredMember
     } = target;
 
+    void persistRestoreMember(restoredMember);
+
     commitState(
-      (prev) => {
-        persistCollectionDoc('members', restoredMember);
-        deleteCollectionDoc('deletedMembers', memberId);
-        return {
-          ...prev,
-          members: prev.members.some((m) => m.id === memberId)
-            ? prev.members
-            : [...prev.members, restoredMember],
-          deletedMembers: (prev.deletedMembers || []).filter(
-            (d) => d.id !== memberId
-          ),
-        };
-      },
+      (prev) => ({
+        ...prev,
+        members: prev.members.some((m) => m.id === memberId)
+          ? prev.members
+          : [...prev.members, restoredMember],
+        deletedMembers: (prev.deletedMembers || []).filter(
+          (d) => d.id !== memberId
+        ),
+      }),
       {
         action: 'MEMBER_RESTORED',
         module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
@@ -2021,16 +2097,15 @@ export default function App() {
     const target = (state.deletedMembers || []).find((m) => m.id === memberId);
     if (!target) return;
 
+    void persistPermanentDeleteMember(memberId);
+
     commitState(
-      (prev) => {
-        deleteCollectionDoc('deletedMembers', memberId);
-        return {
-          ...prev,
-          deletedMembers: (prev.deletedMembers || []).filter(
-            (d) => d.id !== memberId
-          ),
-        };
-      },
+      (prev) => ({
+        ...prev,
+        deletedMembers: (prev.deletedMembers || []).filter(
+          (d) => d.id !== memberId
+        ),
+      }),
       {
         action: 'MEMBER_PERMANENTLY_DELETED',
         module: 'IT System Admin & Members',
@@ -2042,10 +2117,9 @@ export default function App() {
   const handleBulkSaveContributions = (
     updates: { memberId: string; contributions: ContributionLedger }[]
   ) => {
-    if (!currentUser) return;
-    const allowed =
-      isItSystemAdmin(currentUser) || currentUser.role === 'cashier';
-    if (!allowed || updates.length === 0) return;
+    if (!currentUser || !isItSystemAdmin(currentUser) || updates.length === 0) {
+      return;
+    }
 
     const updateMap = new Map(updates.map((u) => [u.memberId, u.contributions]));
     commitState(
@@ -2700,6 +2774,8 @@ export default function App() {
             onApproveMember={handleApproveMember}
             onAdvanceRequest={handleAdvanceRequest}
             onResolveEmergency={handleResolveEmergency}
+            onAuthorizeDisbursement={handleAuthorizeDisbursement}
+            onCreateDisbursement={handleCreateDisbursement}
           />
         );
       case 'vice_chairman':
@@ -2739,10 +2815,9 @@ export default function App() {
             state={state}
             onVerifyReceipt={handleVerifyReceipt}
             onCreateSpecialContribution={handleCreateSpecialContribution}
+            onCreateDisbursement={handleCreateDisbursement}
             onExecuteDisbursement={handleExecuteDisbursement}
             onSaveReconciliation={handleSaveReconciliation}
-            onBulkSaveContributions={handleBulkSaveContributions}
-            onUpdateMember={handleUpdateMemberRecord}
             onSendPaymentReminder={handleSendPaymentReminder}
           />
         );
@@ -2784,9 +2859,11 @@ export default function App() {
         return (
           <CommitteeOpsModule
             lang={lang}
+            currentUser={currentUser}
             state={state}
             onAssetAction={handleAssetAction}
             onAddAsset={handleAddAsset}
+            onCreateDisbursement={handleCreateDisbursement}
             onResolveEmergency={handleResolveEmergency}
           />
         );

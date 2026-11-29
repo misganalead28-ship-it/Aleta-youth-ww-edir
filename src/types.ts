@@ -152,15 +152,25 @@ export interface BenefitRule {
   eligibilityNoteEn: string;
 }
 
+export type DisbursementCategory = 'benefit' | 'asset_purchase' | 'misc_expense';
+
 export interface DisbursementRequest {
   id: string;
   memberId: string;
   memberNameAm: string;
   memberNameEn: string;
+  category?: DisbursementCategory;
   benefitType: string;
   reasonAm: string;
   reasonEn: string;
   amount: number;
+  assetId?: string;
+  assetNameAm?: string;
+  assetNameEn?: string;
+  assetCategory?: EdirAsset['category'];
+  assetQuantity?: number;
+  requestedBy?: string;
+  requestedByRole?: Role;
   status: 'pending_vice_chairman' | 'authorized_for_cashier' | 'paid' | 'rejected';
   createdAt: string;
   authorizedBy?: string;
