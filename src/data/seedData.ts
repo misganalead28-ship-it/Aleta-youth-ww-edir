@@ -1,75 +1,35 @@
-import { ContributionTargets, EdirState, MonthlyRatePeriod } from '../types';
-import { CSV_IMPORTED_MEMBERS } from './csvImportedMembers';
+import { BillingConfig, EdirState, MemberRecord } from '../types';
+import {
+  DEFAULT_CONTRIBUTION_TARGETS,
+  DEFAULT_EC_ACTIVE_MONTHS,
+  DEFAULT_RATE_TIMELINE,
+} from './billingDefaults';
+import {
+  COMMITTEE_KIFYA_2017_2019,
+  REGULAR_KIFYA_2017_2019_MEMBERS,
+} from './edirKifya2017_2019Members';
 
-export const DEFAULT_CONTRIBUTION_TARGETS: ContributionTargets = {
-  foundingFee: 1000,
-  tentFee: 3000,
-  chairFee: 1300,
+export {
+  DEFAULT_CONTRIBUTION_TARGETS,
+  DEFAULT_EC_ACTIVE_MONTHS,
+  DEFAULT_RATE_TIMELINE,
 };
 
-export const DEFAULT_RATE_TIMELINE: MonthlyRatePeriod[] = [
-  {
-    id: 'rate-2017',
-    labelAm: 'ታህሳስ 2017 – ነሀሴ 2017 (100 ብር/ወር)',
-    labelEn: 'Tahsas 2017 – Nehase 2017 (100 ETB/mo)',
-    startMonthKey: 'EC-2017-04',
-    endMonthKey: 'EC-2017-12',
-    monthlyRate: 100,
-  },
-  {
-    id: 'rate-2018',
-    labelAm: 'መስከረም 2018 ጀምሮ (200 ብር/ወር)',
-    labelEn: 'Meskerem 2018 onwards (200 ETB/mo)',
-    startMonthKey: 'EC-2018-01',
-    monthlyRate: 200,
-  },
-];
+const INITIAL_BILLING_CONFIG: BillingConfig = {
+  monthlyFee: 200,
+  latePenaltyFee: 50,
+  penaltyStartMonthKey: 'EC-2019-01',
+  autoPenaltyEnabled: true,
+  activeBillingMonths: DEFAULT_EC_ACTIVE_MONTHS,
+  openingBalance: 145000,
+  cbeAccountNumber: '1000772333898',
+  cbeAccountName: 'Aleta Wondo Youth Mutual Aid Edir',
+  coopAccountNumber: '1062700129895',
+  contributionTargets: DEFAULT_CONTRIBUTION_TARGETS,
+  rateTimeline: DEFAULT_RATE_TIMELINE,
+};
 
-export const DEFAULT_EC_ACTIVE_MONTHS: string[] = [
-  // Tahsas 2017 - Nehase 2017 (9 months @ 100 ETB = 900 ETB)
-  'EC-2017-04',
-  'EC-2017-05',
-  'EC-2017-06',
-  'EC-2017-07',
-  'EC-2017-08',
-  'EC-2017-09',
-  'EC-2017-10',
-  'EC-2017-11',
-  'EC-2017-12',
-  // Meskerem 2018 - Nehase 2018 (12 months @ 200 ETB = 2,400 ETB)
-  'EC-2018-01',
-  'EC-2018-02',
-  'EC-2018-03',
-  'EC-2018-04',
-  'EC-2018-05',
-  'EC-2018-06',
-  'EC-2018-07',
-  'EC-2018-08',
-  'EC-2018-09',
-  'EC-2018-10',
-  'EC-2018-11',
-  'EC-2018-12',
-  // Meskerem 2019 - Hidar 2019 (3 months @ 200 ETB = 600 ETB)
-  'EC-2019-01',
-  'EC-2019-02',
-  'EC-2019-03',
-];
-
-export const INITIAL_EDIR_STATE: EdirState = {
-  billingConfig: {
-    monthlyFee: 200,
-    latePenaltyFee: 50,
-    penaltyStartMonthKey: 'EC-2019-01',
-    autoPenaltyEnabled: true,
-    activeBillingMonths: DEFAULT_EC_ACTIVE_MONTHS,
-    openingBalance: 145000,
-    cbeAccountNumber: '1000772333898',
-    cbeAccountName: 'Aleta Wondo Youth Mutual Aid Edir',
-    coopAccountNumber: '1062700129895',
-    contributionTargets: DEFAULT_CONTRIBUTION_TARGETS,
-    rateTimeline: DEFAULT_RATE_TIMELINE,
-  },
-  members: [
+const BASE_SEED_MEMBERS: MemberRecord[] = [
     {
       id: 'mem-chairman',
       memberCode: 'EAW-001',
@@ -235,8 +195,24 @@ export const INITIAL_EDIR_STATE: EdirState = {
       approvedBy: 'Amin Negash',
       qrToken: 'EAW-ID:EAW-007:mem-committee',
     },
-    ...CSV_IMPORTED_MEMBERS,
-  ],
+];
+
+const COMMITTEE_SEED_WITH_KIFYA: MemberRecord[] = BASE_SEED_MEMBERS.map((member) => {
+  const patch = COMMITTEE_KIFYA_2017_2019[member.id];
+  if (!patch) return member;
+  return {
+    ...member,
+    phone: patch.phone || member.phone,
+    contributions: patch.contributions,
+    paidMonths: patch.paidMonths,
+    legacyImportNote: `የ.ደ.ቁ: ${patch.csvNo}`,
+  };
+});
+
+export const INITIAL_EDIR_STATE: EdirState = {
+  billingConfig: INITIAL_BILLING_CONFIG,
+  members: [...COMMITTEE_SEED_WITH_KIFYA, ...REGULAR_KIFYA_2017_2019_MEMBERS],
+  deletedMembers: [],
   specialContributions: [],
   paymentReceipts: [],
   benefitRules: [

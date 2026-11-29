@@ -1223,15 +1223,15 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                   <option value="tent">
                     {getText(
                       lang,
-                      `የድንኳን መዋጮ — 3,000 ብር (ቀሪ ${formatETB(fin.breakdown.tent.remaining, 'am')})`,
-                      `Tent Contribution — 3,000 ETB (Due: ${formatETB(fin.breakdown.tent.remaining, 'en')})`
+                      `የድንኳን መዋጮ — ${fin.breakdown.tent.target.toLocaleString()} ብር (ቀሪ ${formatETB(fin.breakdown.tent.remaining, 'am')})`,
+                      `Tent Contribution — ${fin.breakdown.tent.target.toLocaleString()} ETB (Due: ${formatETB(fin.breakdown.tent.remaining, 'en')})`
                     )}
                   </option>
                   <option value="chair">
                     {getText(
                       lang,
-                      `የወንበር መዋጮ — 1,300 ብር (ቀሪ ${formatETB(fin.breakdown.chair.remaining, 'am')})`,
-                      `Chair Contribution — 1,300 ETB (Due: ${formatETB(fin.breakdown.chair.remaining, 'en')})`
+                      `የወንበር መዋጮ — ${fin.breakdown.chair.target.toLocaleString()} ብር (ቀሪ ${formatETB(fin.breakdown.chair.remaining, 'am')})`,
+                      `Chair Contribution — ${fin.breakdown.chair.target.toLocaleString()} ETB (Due: ${formatETB(fin.breakdown.chair.remaining, 'en')})`
                     )}
                   </option>
                   <option value="special">

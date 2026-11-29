@@ -31,6 +31,7 @@ import {
   ClearTestDataOptions,
   CommitteeDirective,
   ContributionLedger,
+  DeletedMemberRecord,
   DisbursementRequest,
   DocumentArchiveItem,
   EdirAsset,
@@ -56,6 +57,7 @@ import {
   broadcastLiveAlert,
   clearCollectionsAndSyncState,
   createAuditEntry,
+  deleteCollectionDoc,
   loadCachedState,
   persistBillingConfig,
   persistCollectionDoc,
@@ -125,33 +127,42 @@ export default function App() {
   }, [lang]);
 
   useEffect(() => {
+    let disposed = false;
+    let unsubscribeFirestore = () => {};
+
     seedFirestoreIfEmpty()
       .then((res) => {
-        setFirebaseStatus({ connected: res.connected, note: res.error });
+        if (!disposed) {
+          setFirebaseStatus({ connected: res.connected, note: res.error });
+        }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (disposed) return;
+        unsubscribeFirestore = subscribeToEdirFirestore(
+          (patch) => {
+            setState((prev) => {
+              const next = { ...prev, ...patch };
+              saveCachedState(next);
+              return next;
+            });
+          },
+          (connected, note) => {
+            setFirebaseStatus({ connected, note });
+          }
+        );
+      });
 
     testFirebaseConnection()
       .then((res) => {
-        setFirebaseStatus((prev) => ({
-          connected: res.connected || prev.connected,
-          note: res.error,
-        }));
+        if (!disposed) {
+          setFirebaseStatus((prev) => ({
+            connected: res.connected || prev.connected,
+            note: res.error,
+          }));
+        }
       })
       .catch(() => {});
-
-    const unsubscribe = subscribeToEdirFirestore(
-      (patch) => {
-        setState((prev) => {
-          const next = { ...prev, ...patch };
-          saveCachedState(next);
-          return next;
-        });
-      },
-      (connected, note) => {
-        setFirebaseStatus({ connected, note });
-      }
-    );
 
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       if (fbUser?.email) {
@@ -176,7 +187,8 @@ export default function App() {
     });
 
     return () => {
-      unsubscribe();
+      disposed = true;
+      unsubscribeFirestore();
       unsubAuth();
     };
   }, []);
@@ -1922,6 +1934,111 @@ export default function App() {
     );
   };
 
+  const handleDeleteMember = (memberId: string, reason?: string) => {
+    if (!currentUser) return;
+    const isAdmin = isItSystemAdmin(currentUser);
+    const isSec = currentUser.role === 'secretary';
+    if (!isAdmin && !isSec) return;
+
+    const target = state.members.find((m) => m.id === memberId);
+    if (!target) return;
+    if (target.id === currentUser.id || target.id === 'mem-auditor') return;
+    if (!isAdmin && COMMITTEE_MEMBER_IDS.has(target.id)) return;
+
+    const nowStamp = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const cleanReason = reason?.trim();
+    const deletedRecord: DeletedMemberRecord = {
+      ...target,
+      deletedAt: nowStamp,
+      deletedBy: `${currentUser.fullNameEn} (${currentUser.memberCode})`,
+      ...(cleanReason ? { deleteReason: cleanReason } : {}),
+    };
+
+    commitState(
+      (prev) => {
+        if (!prev.members.some((m) => m.id === memberId)) return prev;
+        deleteCollectionDoc('members', memberId);
+        persistCollectionDoc('deletedMembers', deletedRecord);
+        return {
+          ...prev,
+          members: prev.members.filter((m) => m.id !== memberId),
+          deletedMembers: [
+            deletedRecord,
+            ...(prev.deletedMembers || []).filter((d) => d.id !== memberId),
+          ],
+        };
+      },
+      {
+        action: 'MEMBER_DELETED',
+        module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
+        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) deleted member ${target.fullNameEn} (${target.memberCode})${
+          cleanReason ? ` — Reason: ${cleanReason}` : ''
+        }.`,
+      }
+    );
+  };
+
+  const handleRestoreMember = (memberId: string) => {
+    if (!currentUser) return;
+    const isAdmin = isItSystemAdmin(currentUser);
+    const isSec = currentUser.role === 'secretary';
+    if (!isAdmin && !isSec) return;
+
+    const target = (state.deletedMembers || []).find((m) => m.id === memberId);
+    if (!target) return;
+
+    const {
+      deletedAt: _da,
+      deletedBy: _db,
+      deleteReason: _dr,
+      ...restoredMember
+    } = target;
+
+    commitState(
+      (prev) => {
+        persistCollectionDoc('members', restoredMember);
+        deleteCollectionDoc('deletedMembers', memberId);
+        return {
+          ...prev,
+          members: prev.members.some((m) => m.id === memberId)
+            ? prev.members
+            : [...prev.members, restoredMember],
+          deletedMembers: (prev.deletedMembers || []).filter(
+            (d) => d.id !== memberId
+          ),
+        };
+      },
+      {
+        action: 'MEMBER_RESTORED',
+        module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
+        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) restored deleted member ${target.fullNameEn} (${target.memberCode}).`,
+      }
+    );
+  };
+
+  const handlePermanentDeleteMember = (memberId: string) => {
+    if (!currentUser || !isItSystemAdmin(currentUser)) return;
+    const target = (state.deletedMembers || []).find((m) => m.id === memberId);
+    if (!target) return;
+
+    commitState(
+      (prev) => {
+        deleteCollectionDoc('deletedMembers', memberId);
+        return {
+          ...prev,
+          deletedMembers: (prev.deletedMembers || []).filter(
+            (d) => d.id !== memberId
+          ),
+        };
+      },
+      {
+        action: 'MEMBER_PERMANENTLY_DELETED',
+        module: 'IT System Admin & Members',
+        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) permanently removed deleted member ${target.fullNameEn} (${target.memberCode}).`,
+      }
+    );
+  };
+
   const handleBulkSaveContributions = (
     updates: { memberId: string; contributions: ContributionLedger }[]
   ) => {
@@ -1989,6 +2106,10 @@ export default function App() {
       ? state.members.filter((m) => COMMITTEE_MEMBER_IDS.has(m.id))
       : state.members;
 
+    if (options.removeNonCommitteeMembers) {
+      collectionsToWipe.push('deletedMembers');
+    }
+
     const resetAssets = state.assets.map((a) => ({
       ...a,
       availableQuantity: a.totalQuantity,
@@ -2021,6 +2142,9 @@ export default function App() {
     const nextState: EdirState = {
       ...state,
       members: preservedMembers,
+      deletedMembers: options.removeNonCommitteeMembers
+        ? []
+        : state.deletedMembers || [],
       specialContributions: [],
       paymentReceipts: [],
       disbursements: [],
@@ -2599,6 +2723,8 @@ export default function App() {
             onRegisterMember={handleRegisterMember}
             onImportLegacyMembers={handleImportLegacyMembers}
             onUpdateMember={handleUpdateMemberRecord}
+            onDeleteMember={handleDeleteMember}
+            onRestoreMember={handleRestoreMember}
             onUpdatePhoto={handleUpdatePhoto}
             onMarkAttendance={handleMarkAttendance}
             onScanAttendance={handleScanAttendance}
@@ -2632,6 +2758,9 @@ export default function App() {
             onUpdateBillingConfig={handleUpdateBillingConfig}
             onUpdateBenefitRule={handleUpdateBenefitRule}
             onUpdateMember={handleUpdateMemberRecord}
+            onDeleteMember={handleDeleteMember}
+            onRestoreMember={handleRestoreMember}
+            onPermanentDeleteMember={handlePermanentDeleteMember}
             onBulkSaveContributions={handleBulkSaveContributions}
             onClearTestData={handleClearTestData}
             onMigrateExcelMembers={handleMigrateExcelMembers}

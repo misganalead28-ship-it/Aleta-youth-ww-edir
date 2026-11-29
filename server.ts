@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -182,10 +183,36 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      plugins: hmrDisabled
+        ? [
+            {
+              name: 'disable-vite-client-ws',
+              enforce: 'post',
+              transform(code, id) {
+                const cleanId = id.split('?')[0].replace(/\\/g, '/');
+                if (!cleanId.endsWith('/vite/dist/client/client.mjs')) {
+                  return undefined;
+                }
+                return code
+                  .replace(
+                    'async connect(handlers) {',
+                    'async connect() { return; }, async _disabledConnect(handlers) {',
+                  )
+                  .replace('await wsTransport.disconnect();', 'return;')
+                  .replace('wsTransport.send(data);', 'return;');
+              },
+            },
+          ]
+        : [],
+      server: hmrDisabled
+        ? { middlewareMode: true, hmr: false, ws: false }
+        : { middlewareMode: true, ws: { server: httpServer } },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -199,7 +226,7 @@ async function startServer() {
     }
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${port}`);
   });
 }

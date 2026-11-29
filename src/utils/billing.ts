@@ -10,7 +10,7 @@ import {
   DEFAULT_CONTRIBUTION_TARGETS,
   DEFAULT_EC_ACTIVE_MONTHS,
   DEFAULT_RATE_TIMELINE,
-} from '../data/seedData';
+} from '../data/billingDefaults';
 import {
   EthiopianDate,
   getCurrentEthiopianDate,
@@ -143,8 +143,26 @@ export function getMemberContributionLedger(
     foundingPaid: Math.max(0, Number(member.contributions?.foundingPaid) || 0),
     tentPaid: Math.max(0, Number(member.contributions?.tentPaid) || 0),
     chairPaid: Math.max(0, Number(member.contributions?.chairPaid) || 0),
+    ...(member.contributions?.tentTargetOverride !== undefined
+      ? {
+          tentTargetOverride: Math.max(
+            0,
+            Number(member.contributions.tentTargetOverride) || 0
+          ),
+        }
+      : {}),
+    ...(member.contributions?.chairTargetOverride !== undefined
+      ? {
+          chairTargetOverride: Math.max(
+            0,
+            Number(member.contributions.chairTargetOverride) || 0
+          ),
+        }
+      : {}),
     monthlyPayments: { ...(member.contributions?.monthlyPayments || {}) },
-    lastUpdatedAt: member.contributions?.lastUpdatedAt,
+    ...(member.contributions?.lastUpdatedAt
+      ? { lastUpdatedAt: member.contributions.lastUpdatedAt }
+      : {}),
   };
 
   // Respect explicit EC-month entries stored in paidMonths if not explicitly set in monthlyPayments
@@ -190,7 +208,15 @@ export function derivePaidMonthsFromLedger(
   config: BillingConfig
 ): string[] {
   const eff = getEffectiveBillingConfig(config);
-  return eff.activeBillingMonths
+  const allKeys = Array.from(
+    new Set([
+      ...eff.activeBillingMonths,
+      ...Object.keys(ledger.monthlyPayments || {}).filter((k) =>
+        /^EC-/i.test(k)
+      ),
+    ])
+  );
+  return allKeys
     .filter((mKey) => {
       const rate = getMonthlyRateForEcMonth(mKey, eff);
       const paid = Math.max(0, Number(ledger.monthlyPayments?.[mKey]) || 0);
@@ -208,10 +234,17 @@ export function computeContributionBreakdown(
   const targets = eff.contributionTargets || DEFAULT_CONTRIBUTION_TARGETS;
 
   const founding = computeCategorySummary(ledger.foundingPaid, targets.foundingFee);
-  const tent = computeCategorySummary(ledger.tentPaid, targets.tentFee);
-  const chair = computeCategorySummary(ledger.chairPaid, targets.chairFee);
+  const tent = computeCategorySummary(
+    ledger.tentPaid,
+    ledger.tentTargetOverride ?? targets.tentFee
+  );
+  const chair = computeCategorySummary(
+    ledger.chairPaid,
+    ledger.chairTargetOverride ?? targets.chairFee
+  );
 
   const sortedMonths = [...eff.activeBillingMonths].sort(compareEcMonthKeys);
+  const activeSet = new Set(sortedMonths);
   const itemsAll: MonthlyItemBreakdown[] = sortedMonths.map((monthKey) => {
     const rate = getMonthlyRateForEcMonth(monthKey, eff);
     const paid = Math.max(0, Number(ledger.monthlyPayments[monthKey]) || 0);
@@ -226,19 +259,56 @@ export function computeContributionBreakdown(
     };
   });
 
+  // Include advance payments recorded for future EC months beyond activeBillingMonths
+  let advance2017Paid = 0;
+  let advance2018PlusPaid = 0;
+  for (const [mKey, rawPaid] of Object.entries(ledger.monthlyPayments || {})) {
+    if (!/^EC-/i.test(mKey) || activeSet.has(mKey)) continue;
+    const amt = Math.max(0, Number(rawPaid) || 0);
+    if (amt <= 0) continue;
+    if (/^EC-2017-/i.test(mKey)) {
+      advance2017Paid += amt;
+    } else {
+      advance2018PlusPaid += amt;
+    }
+  }
+
   const items2017 = itemsAll.filter((it) => /^EC-2017-/i.test(it.monthKey));
   const items2018Plus = itemsAll.filter((it) => !/^EC-2017-/i.test(it.monthKey));
 
-  const summarizePeriod = (items: MonthlyItemBreakdown[]) => {
+  const summarizePeriod = (
+    items: MonthlyItemBreakdown[],
+    advancePaid: number
+  ) => {
     const target = items.reduce((s, it) => s + it.rate, 0);
-    const paid = items.reduce((s, it) => s + it.paid, 0);
-    const base = computeCategorySummary(paid, target);
-    return { ...base, items };
+    const activePaid = items.reduce((s, it) => s + it.paid, 0);
+    const activeRemaining = items.reduce((s, it) => s + it.remaining, 0);
+    const base = computeCategorySummary(activePaid, target);
+    const totalPeriodPaid = Math.round((activePaid + advancePaid) * 100) / 100;
+    const totalPeriodCredit =
+      Math.round((base.credit + advancePaid) * 100) / 100;
+    const status: ContributionStatus =
+      totalPeriodPaid <= 0
+        ? 'unpaid'
+        : activeRemaining <= 0
+        ? 'paid_full'
+        : 'partial';
+    return {
+      target: base.target,
+      paid: totalPeriodPaid,
+      remaining: base.remaining,
+      credit: totalPeriodCredit,
+      status,
+      items,
+    };
   };
 
-  const monthly2017 = summarizePeriod(items2017);
-  const monthly2018Plus = summarizePeriod(items2018Plus);
-  const monthlyAll = summarizePeriod(itemsAll);
+  const monthly2017 = summarizePeriod(items2017, advance2017Paid);
+  const monthly2018Plus = summarizePeriod(items2018Plus, advance2018PlusPaid);
+  const monthlyAll = summarizePeriod(
+    itemsAll,
+    advance2017Paid + advance2018PlusPaid
+  );
 
   const totalTarget =
     founding.target + tent.target + chair.target + monthlyAll.target;

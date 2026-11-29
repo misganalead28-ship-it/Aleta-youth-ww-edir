@@ -45,6 +45,9 @@ interface AuditorAdminModuleProps {
   onUpdateBillingConfig: (config: BillingConfig) => void;
   onUpdateBenefitRule: (rule: BenefitRule) => void;
   onUpdateMember: (updatedMember: MemberRecord, changeSummary: string) => void;
+  onDeleteMember: (memberId: string, reason?: string) => void;
+  onRestoreMember: (memberId: string) => void;
+  onPermanentDeleteMember: (memberId: string) => void;
   onBulkSaveContributions: (
     updates: { memberId: string; contributions: ContributionLedger }[]
   ) => void;
@@ -69,6 +72,9 @@ export const AuditorAdminModule: React.FC<AuditorAdminModuleProps> = ({
   onUpdateBillingConfig,
   onUpdateBenefitRule,
   onUpdateMember,
+  onDeleteMember,
+  onRestoreMember,
+  onPermanentDeleteMember,
   onBulkSaveContributions,
   onClearTestData,
   onMigrateExcelMembers,
@@ -320,6 +326,9 @@ export const AuditorAdminModule: React.FC<AuditorAdminModuleProps> = ({
           onUpdateBillingConfig={onUpdateBillingConfig}
           onUpdateBenefitRule={onUpdateBenefitRule}
           onUpdateMember={onUpdateMember}
+          onDeleteMember={onDeleteMember}
+          onRestoreMember={onRestoreMember}
+          onPermanentDeleteMember={onPermanentDeleteMember}
           onBulkSaveContributions={onBulkSaveContributions}
           onClearTestData={onClearTestData}
           onMigrateExcelMembers={onMigrateExcelMembers}

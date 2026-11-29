@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -17,14 +18,14 @@ import {
   DEFAULT_RATE_TIMELINE,
   INITIAL_EDIR_STATE,
 } from '../data/seedData';
-import {
-  COMMITTEE_CSV_CONTACT_UPDATES,
-  CSV_IMPORTED_MEMBERS,
-} from '../data/csvImportedMembers';
 import { AuditLogEntry, EdirState, MemberRecord, Role } from '../types';
 
 const LOCAL_CACHE_KEY = 'aleta_wondo_edir_state_v1';
-const CSV_V2_CACHE_FLAG = 'aleta_wondo_csv_v2_imported';
+const LEGACY_CSV_V2_CACHE_FLAG = 'aleta_wondo_csv_v2_imported';
+const LEGACY_ENAGU_PAYMENTS_CACHE_FLAG = 'aleta_wondo_enagu_2017_2019_v1';
+const CSV_AND_PAYMENTS_PURGED_FLAG = 'aleta_wondo_csv_payments_purged_v1';
+const KIFYA_2017_2019_V3_FLAG = 'aleta_wondo_kifya_2017_2019_v3_imported';
+const TENT_CHAIR_V4_FLAG = 'aleta_wondo_tent_chair_v4_imported';
 
 export const COMMITTEE_MEMBER_IDS = new Set([
   'mem-chairman',
@@ -79,10 +80,12 @@ const CLEARABLE_COLLECTIONS = new Set<keyof Omit<EdirState, 'billingConfig'>>([
   'reconciliations',
   'polls',
   'notifications',
+  'deletedMembers',
 ]);
 
 const COLLECTION_KEYS: (keyof Omit<EdirState, 'billingConfig'>)[] = [
   'members',
+  'deletedMembers',
   'specialContributions',
   'paymentReceipts',
   'benefitRules',
@@ -107,8 +110,11 @@ function filterLegacyDummyDocs<T extends { id: string }>(
   items: T[]
 ): T[] {
   const blocked = LEGACY_DUMMY_DOC_IDS[key];
-  if (!blocked || blocked.size === 0) return items;
-  return items.filter((item) => !blocked.has(item.id));
+  return items.filter((item) => {
+    if (blocked && blocked.has(item.id)) return false;
+    if (key === 'members' && item.id.startsWith('mem-csv-')) return false;
+    return true;
+  });
 }
 
 function sanitizeMemberRecord(m: MemberRecord): MemberRecord {
@@ -129,75 +135,218 @@ function sanitizeMemberRecord(m: MemberRecord): MemberRecord {
   return m;
 }
 
-function normalizeAmName(name: string): string {
-  return name.trim().replace(/\s+/g, ' ');
+function mergeKifya94Members(existingMembers: MemberRecord[]): MemberRecord[] {
+  const existingById = new Map(existingMembers.map((m) => [m.id, m]));
+  return INITIAL_EDIR_STATE.members.map((seedMember) => {
+    const existing = existingById.get(seedMember.id);
+    if (!existing) return sanitizeMemberRecord(seedMember);
+    const merged: MemberRecord = {
+      ...seedMember,
+      ...(existing.photoUrl ? { photoUrl: existing.photoUrl } : {}),
+      ...(existing.googleEmail ? { googleEmail: existing.googleEmail } : {}),
+      ...(existing.googleAdminPermission !== undefined
+        ? { googleAdminPermission: existing.googleAdminPermission }
+        : {}),
+      ...(existing.isItAdmin !== undefined
+        ? { isItAdmin: existing.isItAdmin }
+        : {}),
+      ...(existing.passwordHash
+        ? {
+            passwordHash: existing.passwordHash,
+            mustChangePassword: existing.mustChangePassword,
+          }
+        : {}),
+      ...(existing.lastPasswordResetAt
+        ? { lastPasswordResetAt: existing.lastPasswordResetAt }
+        : {}),
+      ...(existing.lastPasswordResetBy
+        ? { lastPasswordResetBy: existing.lastPasswordResetBy }
+        : {}),
+    };
+    return sanitizeMemberRecord(merged);
+  });
 }
 
-function mergeCsvMembersOnce(existingMembers: MemberRecord[]): {
-  merged: MemberRecord[];
-  changedIds: Set<string>;
-} {
-  const changedIds = new Set<string>();
-  const updatedExisting = existingMembers.map((m) => {
-    const patch = COMMITTEE_CSV_CONTACT_UPDATES[m.id];
-    if (!patch) return m;
-    changedIds.add(m.id);
-    return {
-      ...m,
-      phone: patch.phone,
-      residenceZone: patch.residenceZone,
-      residenceCityAm: patch.residenceCityAm,
-      residenceCityEn: patch.residenceCityEn,
-    };
-  });
+function mergeTentChairV4Members(existingMembers: MemberRecord[]): MemberRecord[] {
+  const existingById = new Map(existingMembers.map((m) => [m.id, m]));
+  const result: MemberRecord[] = [];
+  const handledIds = new Set<string>();
 
-  const existingIds = new Set(updatedExisting.map((m) => m.id));
-  const existingNames = new Set(
-    updatedExisting.map((m) => normalizeAmName(m.fullNameAm))
-  );
-
-  const additions: MemberRecord[] = [];
-  for (const csvMem of CSV_IMPORTED_MEMBERS) {
-    const normName = normalizeAmName(csvMem.fullNameAm);
-    if (existingIds.has(csvMem.id) || existingNames.has(normName)) {
+  for (const seedMember of INITIAL_EDIR_STATE.members) {
+    handledIds.add(seedMember.id);
+    const existing = existingById.get(seedMember.id);
+    if (!existing) {
+      result.push(sanitizeMemberRecord(seedMember));
       continue;
     }
-    existingIds.add(csvMem.id);
-    existingNames.add(normName);
-    changedIds.add(csvMem.id);
-    additions.push(csvMem);
+
+    const seedContrib = seedMember.contributions;
+    const existingContrib = existing.contributions;
+    const nextContrib = seedContrib
+      ? {
+          foundingPaid: existingContrib?.foundingPaid ?? seedContrib.foundingPaid,
+          tentPaid: seedContrib.tentPaid,
+          chairPaid: seedContrib.chairPaid,
+          ...(seedContrib.tentTargetOverride !== undefined
+            ? { tentTargetOverride: seedContrib.tentTargetOverride }
+            : {}),
+          ...(seedContrib.chairTargetOverride !== undefined
+            ? { chairTargetOverride: seedContrib.chairTargetOverride }
+            : {}),
+          monthlyPayments:
+            existingContrib?.monthlyPayments &&
+            Object.keys(existingContrib.monthlyPayments).length > 0
+              ? existingContrib.monthlyPayments
+              : seedContrib.monthlyPayments,
+          lastUpdatedAt: seedContrib.lastUpdatedAt || '2026-11-29',
+        }
+      : existingContrib;
+
+    result.push(
+      sanitizeMemberRecord({
+        ...existing,
+        phone: existing.phone || seedMember.phone,
+        ...(nextContrib ? { contributions: nextContrib } : {}),
+      })
+    );
   }
 
-  return {
-    merged: [...updatedExisting, ...additions],
-    changedIds,
-  };
+  // Preserve any extra members added manually in the app
+  for (const existing of existingMembers) {
+    if (!handledIds.has(existing.id)) {
+      result.push(sanitizeMemberRecord(existing));
+    }
+  }
+  return result;
 }
 
 export function loadCachedState(): EdirState {
   try {
+    const alreadyPurged =
+      localStorage.getItem(CSV_AND_PAYMENTS_PURGED_FLAG) === 'true';
+    const kifyaV3Applied =
+      localStorage.getItem(KIFYA_2017_2019_V3_FLAG) === 'true';
+    const tentChairV4Applied =
+      localStorage.getItem(TENT_CHAIR_V4_FLAG) === 'true';
     const raw = localStorage.getItem(LOCAL_CACHE_KEY);
+
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<EdirState>;
+      const normalizedBillingConfig = normalizeBillingConfig({
+        ...INITIAL_EDIR_STATE.billingConfig,
+        ...(parsed.billingConfig || {}),
+      });
+
+      if (!alreadyPurged || !kifyaV3Applied) {
+        const merged94Members = mergeKifya94Members(parsed.members || []);
+        const filteredAuditLogs = filterLegacyDummyDocs(
+          'auditLogs',
+          parsed.auditLogs || INITIAL_EDIR_STATE.auditLogs
+        ).filter((entry) => entry.action !== 'ENAGU_2017_2019_LEDGER_MIGRATED');
+
+        const purgedState: EdirState = {
+          ...INITIAL_EDIR_STATE,
+          ...parsed,
+          members: merged94Members,
+          deletedMembers: filterLegacyDummyDocs(
+            'deletedMembers',
+            parsed.deletedMembers || INITIAL_EDIR_STATE.deletedMembers
+          ),
+          specialContributions: !alreadyPurged
+            ? []
+            : filterLegacyDummyDocs(
+                'specialContributions',
+                parsed.specialContributions || INITIAL_EDIR_STATE.specialContributions
+              ),
+          paymentReceipts: !alreadyPurged
+            ? []
+            : filterLegacyDummyDocs(
+                'paymentReceipts',
+                parsed.paymentReceipts || INITIAL_EDIR_STATE.paymentReceipts
+              ),
+          disbursements: !alreadyPurged
+            ? []
+            : filterLegacyDummyDocs(
+                'disbursements',
+                parsed.disbursements || INITIAL_EDIR_STATE.disbursements
+              ),
+          reconciliations: !alreadyPurged
+            ? []
+            : filterLegacyDummyDocs(
+                'reconciliations',
+                parsed.reconciliations || INITIAL_EDIR_STATE.reconciliations
+              ),
+          requests: filterLegacyDummyDocs(
+            'requests',
+            parsed.requests || INITIAL_EDIR_STATE.requests
+          ),
+          assetLogs: filterLegacyDummyDocs(
+            'assetLogs',
+            parsed.assetLogs || INITIAL_EDIR_STATE.assetLogs
+          ),
+          meetings: filterLegacyDummyDocs(
+            'meetings',
+            parsed.meetings || INITIAL_EDIR_STATE.meetings
+          ),
+          attendance: filterLegacyDummyDocs(
+            'attendance',
+            parsed.attendance || INITIAL_EDIR_STATE.attendance
+          ),
+          announcements: filterLegacyDummyDocs(
+            'announcements',
+            parsed.announcements || INITIAL_EDIR_STATE.announcements
+          ),
+          directives: filterLegacyDummyDocs(
+            'directives',
+            parsed.directives || INITIAL_EDIR_STATE.directives
+          ),
+          emergencies: filterLegacyDummyDocs(
+            'emergencies',
+            parsed.emergencies || INITIAL_EDIR_STATE.emergencies
+          ),
+          documents: filterLegacyDummyDocs(
+            'documents',
+            parsed.documents || INITIAL_EDIR_STATE.documents
+          ),
+          auditLogs: filteredAuditLogs,
+          polls: filterLegacyDummyDocs(
+            'polls',
+            parsed.polls || INITIAL_EDIR_STATE.polls
+          ),
+          notifications: filterLegacyDummyDocs(
+            'notifications',
+            parsed.notifications || INITIAL_EDIR_STATE.notifications
+          ),
+          billingConfig: normalizedBillingConfig,
+        };
+
+        localStorage.removeItem(LEGACY_CSV_V2_CACHE_FLAG);
+        localStorage.removeItem(LEGACY_ENAGU_PAYMENTS_CACHE_FLAG);
+        localStorage.setItem(CSV_AND_PAYMENTS_PURGED_FLAG, 'true');
+        localStorage.setItem(KIFYA_2017_2019_V3_FLAG, 'true');
+        localStorage.setItem(TENT_CHAIR_V4_FLAG, 'true');
+        saveCachedState(purgedState);
+        return purgedState;
+      }
+
       const rawMembers = parsed.members || INITIAL_EDIR_STATE.members;
       const cleanedMembers = filterLegacyDummyDocs('members', rawMembers).map(
         sanitizeMemberRecord
       );
-      let members =
+      const baseMembers =
         cleanedMembers.length > 0 ? cleanedMembers : INITIAL_EDIR_STATE.members;
-
-      const csvAlreadyApplied =
-        localStorage.getItem(CSV_V2_CACHE_FLAG) === 'true';
-      if (!csvAlreadyApplied) {
-        const { merged } = mergeCsvMembersOnce(members);
-        members = merged;
-        localStorage.setItem(CSV_V2_CACHE_FLAG, 'true');
-      }
+      const members = !tentChairV4Applied
+        ? mergeTentChairV4Members(baseMembers)
+        : baseMembers;
 
       const nextState: EdirState = {
         ...INITIAL_EDIR_STATE,
         ...parsed,
         members,
+        deletedMembers: filterLegacyDummyDocs(
+          'deletedMembers',
+          parsed.deletedMembers || INITIAL_EDIR_STATE.deletedMembers
+        ),
         specialContributions: filterLegacyDummyDocs(
           'specialContributions',
           parsed.specialContributions || INITIAL_EDIR_STATE.specialContributions
@@ -258,22 +407,25 @@ export function loadCachedState(): EdirState {
           'notifications',
           parsed.notifications || INITIAL_EDIR_STATE.notifications
         ),
-        billingConfig: normalizeBillingConfig({
-          ...INITIAL_EDIR_STATE.billingConfig,
-          ...(parsed.billingConfig || {}),
-        }),
+        billingConfig: normalizedBillingConfig,
       };
 
-      if (!csvAlreadyApplied) {
+      if (!tentChairV4Applied) {
+        localStorage.setItem(TENT_CHAIR_V4_FLAG, 'true');
         saveCachedState(nextState);
       }
+
       return nextState;
     }
   } catch {
     // Ignore storage read errors
   }
   try {
-    localStorage.setItem(CSV_V2_CACHE_FLAG, 'true');
+    localStorage.removeItem(LEGACY_CSV_V2_CACHE_FLAG);
+    localStorage.removeItem(LEGACY_ENAGU_PAYMENTS_CACHE_FLAG);
+    localStorage.setItem(CSV_AND_PAYMENTS_PURGED_FLAG, 'true');
+    localStorage.setItem(KIFYA_2017_2019_V3_FLAG, 'true');
+    localStorage.setItem(TENT_CHAIR_V4_FLAG, 'true');
   } catch {
     // Ignore
   }
@@ -393,20 +545,99 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
           initialCommitteeSeeded: true,
           seedLocked: true,
           dummyPurged: true,
-          csvV2MembersImported: true,
+          csvAndPaymentsPurgedV1: true,
+          kifya2017_2019V3Imported: true,
+          tentChairV4Imported: true,
           lockedAt: new Date().toISOString(),
         })
       );
       await commitBatchOps(ops);
     } else {
-      // Existing database: permanently purge any legacy dummy member/sample doc IDs and enforce seedLock
       const purgeOps: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
-      const currentMembers: MemberRecord[] = [];
-      for (const d of membersSnap.docs) {
-        if (DUMMY_MEMBER_IDS.has(d.id)) {
-          purgeOps.push((b) => b.delete(doc(db, 'members', d.id)));
-        } else {
-          currentMembers.push(d.data() as MemberRecord);
+      const needsFullCsvAndPaymentsPurge = !metaData?.csvAndPaymentsPurgedV1;
+      const needsKifyaV3Import = !metaData?.kifya2017_2019V3Imported;
+      const needsTentChairV4Import = !metaData?.tentChairV4Imported;
+
+      if (needsFullCsvAndPaymentsPurge || needsKifyaV3Import) {
+        const existingMembers = membersSnap.docs.map((d) => d.data() as MemberRecord);
+        const merged94Members = mergeKifya94Members(existingMembers);
+        const targetMemberIds = new Set(merged94Members.map((m) => m.id));
+
+        for (const d of membersSnap.docs) {
+          if (!targetMemberIds.has(d.id)) {
+            purgeOps.push((b) => b.delete(doc(db, 'members', d.id)));
+          }
+        }
+
+        for (const mem of merged94Members) {
+          purgeOps.push((b) => b.set(doc(db, 'members', mem.id), mem));
+        }
+
+        if (needsFullCsvAndPaymentsPurge) {
+          const paymentCollectionsToWipe: (keyof Omit<EdirState, 'billingConfig'>)[] = [
+            'paymentReceipts',
+            'specialContributions',
+            'reconciliations',
+            'disbursements',
+          ];
+
+          const [colSnaps, auditSnap] = await Promise.all([
+            Promise.all(paymentCollectionsToWipe.map((c) => getDocs(collection(db, c)))),
+            getDocs(collection(db, 'auditLogs')),
+          ]);
+
+          colSnaps.forEach((snap, idx) => {
+            const colName = paymentCollectionsToWipe[idx];
+            for (const d of snap.docs) {
+              purgeOps.push((b) => b.delete(doc(db, colName, d.id)));
+            }
+          });
+
+          for (const d of auditSnap.docs) {
+            const data = d.data() as Partial<AuditLogEntry>;
+            if (
+              data.action === 'ENAGU_2017_2019_LEDGER_MIGRATED' ||
+              LEGACY_DUMMY_DOC_IDS.auditLogs?.has(d.id)
+            ) {
+              purgeOps.push((b) => b.delete(doc(db, 'auditLogs', d.id)));
+            }
+          }
+        }
+
+        const auditEntry = createAuditEntry(
+          'IT System Admin',
+          'auditor',
+          'KIFYA_2017_2019_94_MEMBERS_IMPORTED',
+          'Members & Payments',
+          'Imported 94 aligned members (7 Executive Committee + 87 members) with 2017-2019 founding, monthly, tent, and chair contribution ledgers.'
+        );
+        purgeOps.push((b) => b.set(doc(db, 'auditLogs', auditEntry.id), auditEntry));
+      } else if (needsTentChairV4Import) {
+        const existingMembers = membersSnap.docs
+          .map((d) => d.data() as MemberRecord)
+          .filter((m) => !DUMMY_MEMBER_IDS.has(m.id) && !m.id.startsWith('mem-csv-'));
+        const updatedMembers = mergeTentChairV4Members(existingMembers);
+        for (const mem of updatedMembers) {
+          purgeOps.push((b) => b.set(doc(db, 'members', mem.id), mem));
+        }
+        for (const d of membersSnap.docs) {
+          if (DUMMY_MEMBER_IDS.has(d.id) || d.id.startsWith('mem-csv-')) {
+            purgeOps.push((b) => b.delete(doc(db, 'members', d.id)));
+          }
+        }
+        const auditEntry = createAuditEntry(
+          'IT System Admin',
+          'auditor',
+          'TENT_CHAIR_2017_2019_IMPORTED',
+          'Members & Payments',
+          'Imported Tent (197,600 ETB) and Chair (25,000 ETB) contributions across 94 members (84 active, 10 inactive after 2017) with phone backfills.'
+        );
+        purgeOps.push((b) => b.set(doc(db, 'auditLogs', auditEntry.id), auditEntry));
+      } else {
+        for (const d of membersSnap.docs) {
+          if (DUMMY_MEMBER_IDS.has(d.id) || d.id.startsWith('mem-csv-')) {
+            purgeOps.push((b) => b.delete(doc(db, 'members', d.id)));
+          }
         }
       }
 
@@ -419,19 +650,12 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
         }
       }
 
-      if (!metaData?.csvV2MembersImported) {
-        const { merged, changedIds } = mergeCsvMembersOnce(currentMembers);
-        for (const mem of merged) {
-          if (changedIds.has(mem.id)) {
-            purgeOps.push((b) => b.set(doc(db, 'members', mem.id), mem));
-          }
-        }
-      }
-
       if (
         !isSeedLocked ||
         !metaData?.dummyPurged ||
-        !metaData?.csvV2MembersImported
+        needsFullCsvAndPaymentsPurge ||
+        needsKifyaV3Import ||
+        needsTentChairV4Import
       ) {
         purgeOps.push((b) =>
           b.set(
@@ -440,7 +664,13 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
               initialCommitteeSeeded: true,
               seedLocked: true,
               dummyPurged: true,
-              csvV2MembersImported: true,
+              csvV2MembersImported: false,
+              enaguPayments2017_2019Imported: false,
+              csvAndPaymentsPurgedV1: true,
+              kifya2017_2019V3Imported: true,
+              tentChairV4Imported: true,
+              tentChairV4ImportedAt: new Date().toISOString(),
+              kifyaV3ImportedAt: metaData?.kifyaV3ImportedAt || new Date().toISOString(),
               lockedAt: metaData?.lockedAt || new Date().toISOString(),
             },
             { merge: true }
@@ -650,6 +880,17 @@ export async function persistCollectionDoc<T extends { id: string }>(
 ): Promise<void> {
   try {
     await setDoc(doc(db, collectionName, item.id), item);
+  } catch {
+    // Local cache already updated optimistically
+  }
+}
+
+export async function deleteCollectionDoc(
+  collectionName: keyof Omit<EdirState, 'billingConfig'>,
+  docId: string
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, collectionName, docId));
   } catch {
     // Local cache already updated optimistically
   }

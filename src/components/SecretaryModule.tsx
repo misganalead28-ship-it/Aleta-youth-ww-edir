@@ -9,8 +9,12 @@ import {
   EyeOff,
   FilePlus2,
   QrCode,
+  RotateCcw,
   Search,
+  Trash2,
   UserPlus,
+  UserX,
+  X,
 } from 'lucide-react';
 import {
   DocumentArchiveItem,
@@ -21,7 +25,7 @@ import {
 } from '../types';
 import { COPY, ROLE_LABELS, getText } from '../i18n';
 import { DEFAULT_TEMP_PASSWORD } from '../utils/password';
-import { uploadFileToStorage } from '../services/edirStore';
+import { COMMITTEE_MEMBER_IDS, uploadFileToStorage } from '../services/edirStore';
 import { DigitalIdCard, QrAttendanceScanner } from './DigitalIdAndScanner';
 import { EditMemberModal } from './EditMemberModal';
 
@@ -56,6 +60,8 @@ interface SecretaryModuleProps {
     }[]
   ) => MemberRecord[];
   onUpdateMember: (updatedMember: MemberRecord, changeSummary: string) => void;
+  onDeleteMember: (memberId: string, reason?: string) => void;
+  onRestoreMember: (memberId: string) => void;
   onUpdatePhoto: (memberId: string, photoUrl: string) => void;
   onMarkAttendance: (
     meetingId: string,
@@ -77,6 +83,8 @@ export const SecretaryModule: React.FC<SecretaryModuleProps> = ({
   onRegisterMember,
   onImportLegacyMembers,
   onUpdateMember,
+  onDeleteMember,
+  onRestoreMember,
   onUpdatePhoto,
   onMarkAttendance,
   onScanAttendance,
@@ -105,6 +113,9 @@ export const SecretaryModule: React.FC<SecretaryModuleProps> = ({
   // Member lookup (no unsolicited list!)
   const [memberSearch, setMemberSearch] = useState('');
   const [showMemberList, setShowMemberList] = useState(false);
+  const [showDeletedList, setShowDeletedList] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<MemberRecord | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
   const [selectedIdMember, setSelectedIdMember] = useState<MemberRecord | null>(null);
   const [editingMember, setEditingMember] = useState<MemberRecord | null>(null);
 
@@ -498,22 +509,42 @@ export const SecretaryModule: React.FC<SecretaryModuleProps> = ({
                   className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg"
                 />
               </div>
-              <button
-                type="button"
-                onClick={() => setShowMemberList((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-200 hover:bg-slate-50 text-[#064E3B] text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                {showMemberList ? (
-                  <EyeOff className="w-3.5 h-3.5" />
-                ) : (
-                  <Eye className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {showMemberList
-                    ? getText(lang, 'ዝርዝር ደብቅ', 'Hide List')
-                    : getText(lang, 'የአባላት ዝርዝር አሳይ', 'View Member List')}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowMemberList((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-200 hover:bg-slate-50 text-[#064E3B] text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  {showMemberList ? (
+                    <EyeOff className="w-3.5 h-3.5" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {showMemberList
+                      ? getText(lang, 'ዝርዝር ደብቅ', 'Hide List')
+                      : getText(lang, 'የአባላት ዝርዝር አሳይ', 'View Member List')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDeletedList((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 border text-xs font-semibold rounded-lg cursor-pointer ${
+                    showDeletedList
+                      ? 'bg-red-700 text-white border-red-700'
+                      : 'border-red-200 bg-red-50/70 hover:bg-red-100 text-red-800'
+                  }`}
+                >
+                  <UserX className="w-3.5 h-3.5" />
+                  <span>
+                    {getText(
+                      lang,
+                      `የተሰረዙ አባላት (${(state.deletedMembers || []).length})`,
+                      `Deleted Members (${(state.deletedMembers || []).length})`
+                    )}
+                  </span>
+                </button>
+              </div>
             </div>
 
             {(showMemberList || memberSearch.trim().length > 0) && (
@@ -562,12 +593,96 @@ export const SecretaryModule: React.FC<SecretaryModuleProps> = ({
                             >
                               {getText(lang, 'መታወቂያ አሳይ', 'View ID')}
                             </button>
+                            {m.id !== currentUser.id && !COMMITTEE_MEMBER_IDS.has(m.id) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDeleteTarget(m);
+                                  setDeleteReason('');
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-semibold rounded cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>{getText(lang, 'ሰርዝ', 'Delete')}</span>
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+              </div>
+            )}
+
+            {showDeletedList && (
+              <div className="pt-4 border-t border-slate-200 space-y-3">
+                <h4 className="text-xs font-bold text-red-800 flex items-center gap-1.5">
+                  <UserX className="w-4 h-4" />
+                  <span>
+                    {getText(
+                      lang,
+                      `የተሰረዙ አባላት (${(state.deletedMembers || []).length})`,
+                      `Deleted Members (${(state.deletedMembers || []).length})`
+                    )}
+                  </span>
+                </h4>
+                {(state.deletedMembers || []).length === 0 ? (
+                  <p className="text-xs text-slate-500 p-4 bg-slate-50 border border-slate-200 rounded-lg text-center">
+                    {getText(lang, 'ምንም የተሰረዘ አባል የለም።', 'No deleted members found.')}
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-red-200 bg-red-50/70 text-red-900 font-bold">
+                          <th className="py-2 px-3">{getText(lang, 'መለያ', 'ID')}</th>
+                          <th className="py-2 px-3">{getText(lang, 'ስም', 'Name')}</th>
+                          <th className="py-2 px-3">{getText(lang, 'የተሰረዘበት ቀን', 'Deleted At')}</th>
+                          <th className="py-2 px-3">{getText(lang, 'ምክንያት', 'Reason')}</th>
+                          <th className="py-2 px-3 text-right">{getText(lang, 'እርምጃ', 'Action')}</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {(state.deletedMembers || []).map((dm) => (
+                          <tr key={dm.id}>
+                            <td className="py-2 px-3 font-mono font-bold text-slate-700">
+                              {dm.memberCode}
+                            </td>
+                            <td className="py-2 px-3 font-semibold text-slate-900">
+                              {getText(lang, dm.fullNameAm, dm.fullNameEn)}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-slate-500">
+                              {dm.deletedAt}
+                            </td>
+                            <td className="py-2 px-3 text-slate-600">
+                              {dm.deleteReason || '—'}
+                            </td>
+                            <td className="py-2 px-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onRestoreMember(dm.id);
+                                  setFeedback(
+                                    getText(
+                                      lang,
+                                      `${dm.fullNameAm} (${dm.memberCode}) ወደ ንቁ አባላት ተመልሷል።`,
+                                      `Restored ${dm.fullNameEn} (${dm.memberCode}) to active members.`
+                                    )
+                                  );
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#064E3B] hover:bg-[#047857] text-white font-semibold rounded cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>{getText(lang, 'መልስ', 'Restore')}</span>
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             )}
 
@@ -941,6 +1056,85 @@ export const SecretaryModule: React.FC<SecretaryModuleProps> = ({
               </div>
             )}
           </section>
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2 text-red-700">
+                <Trash2 className="w-5 h-5 shrink-0" />
+                <h3 className="text-base font-bold">
+                  {getText(lang, 'አባል መሰረዣ ማረጋገጫ', 'Confirm Member Deletion')}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-700 leading-relaxed">
+              {getText(
+                lang,
+                `${deleteTarget.fullNameAm} (${deleteTarget.memberCode}) ከንቁ አባላት ዝርዝር ተሰርዞ ወደ "የተሰረዙ አባላት" እንዲዘዋወር ይፈልጋሉ?`,
+                `Move ${deleteTarget.fullNameEn} (${deleteTarget.memberCode}) to Deleted Members?`
+              )}
+            </p>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                {getText(lang, 'ምክንያት (አማራጭ)', 'Reason (Optional)')}
+              </label>
+              <input
+                type="text"
+                value={deleteReason}
+                onChange={(e) => setDeleteReason(e.target.value)}
+                placeholder={getText(
+                  lang,
+                  'ለምሳሌ፡ ዕድሩን ለቀዋል / የተደጋገመ መዝገብ',
+                  'e.g., Left Edir / Duplicate'
+                )}
+                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-none focus:border-red-600"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+              >
+                {getText(lang, 'ተው', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const t = deleteTarget;
+                  onDeleteMember(t.id, deleteReason);
+                  setDeleteTarget(null);
+                  setDeleteReason('');
+                  setShowDeletedList(true);
+                  setFeedback(
+                    getText(
+                      lang,
+                      `${t.fullNameAm} (${t.memberCode}) ወደ የተሰረዙ አባላት ተዛውሯል።`,
+                      `Moved ${t.fullNameEn} (${t.memberCode}) to Deleted Members.`
+                    )
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-red-700 hover:bg-red-800 rounded-lg cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{getText(lang, 'አዎ፣ ሰርዝ', 'Yes, Delete')}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

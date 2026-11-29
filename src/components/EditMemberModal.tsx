@@ -137,6 +137,17 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
     () => [...effectiveConfig.activeBillingMonths].sort(compareEcMonthKeys),
     [effectiveConfig.activeBillingMonths]
   );
+  const advancePaidMonths = useMemo(() => {
+    const activeSet = new Set(sortedActiveMonths);
+    return Object.keys(monthlyPayments)
+      .filter(
+        (k) =>
+          /^EC-/i.test(k) &&
+          !activeSet.has(k) &&
+          Math.max(0, Number(monthlyPayments[k]) || 0) > 0
+      )
+      .sort(compareEcMonthKeys);
+  }, [sortedActiveMonths, monthlyPayments]);
   const months2017 = useMemo(
     () => sortedActiveMonths.filter((m) => /^EC-2017-/i.test(m)),
     [sortedActiveMonths]
@@ -148,21 +159,42 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
 
   const ledgerSummary = useMemo(() => {
     const founding = computeCategorySummary(foundingPaid, targets.foundingFee);
-    const tent = computeCategorySummary(tentPaid, targets.tentFee);
-    const chair = computeCategorySummary(chairPaid, targets.chairFee);
+    const tent = computeCategorySummary(
+      tentPaid,
+      initialLedger.tentTargetOverride ?? targets.tentFee
+    );
+    const chair = computeCategorySummary(
+      chairPaid,
+      initialLedger.chairTargetOverride ?? targets.chairFee
+    );
 
-    const sumMonths = (keys: string[]) => {
+    const sumMonths = (keys: string[], extraKeys: string[] = []) => {
       let target = 0;
-      let paid = 0;
+      let activePaid = 0;
       keys.forEach((k) => {
         target += getMonthlyRateForEcMonth(k, effectiveConfig);
-        paid += Math.max(0, Number(monthlyPayments[k]) || 0);
+        activePaid += Math.max(0, Number(monthlyPayments[k]) || 0);
       });
-      return computeCategorySummary(paid, target);
+      const advancePaid = extraKeys.reduce(
+        (sum, k) => sum + Math.max(0, Number(monthlyPayments[k]) || 0),
+        0
+      );
+      const base = computeCategorySummary(activePaid, target);
+      return {
+        ...base,
+        paid: Math.round((activePaid + advancePaid) * 100) / 100,
+        credit: Math.round((base.credit + advancePaid) * 100) / 100,
+        status:
+          activePaid + advancePaid <= 0
+            ? ('unpaid' as const)
+            : base.remaining <= 0
+            ? ('paid_full' as const)
+            : ('partial' as const),
+      };
     };
 
     const m2017 = sumMonths(months2017);
-    const m2018Plus = sumMonths(months2018Plus);
+    const m2018Plus = sumMonths(months2018Plus, advancePaidMonths);
 
     const totalTarget =
       founding.target + tent.target + chair.target + m2017.target + m2018Plus.target;
@@ -196,6 +228,7 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
     targets,
     months2017,
     months2018Plus,
+    advancePaidMonths,
     effectiveConfig,
   ]);
 
@@ -258,6 +291,12 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
       foundingPaid: Math.max(0, Number(foundingPaid) || 0),
       tentPaid: Math.max(0, Number(tentPaid) || 0),
       chairPaid: Math.max(0, Number(chairPaid) || 0),
+      ...(initialLedger.tentTargetOverride !== undefined
+        ? { tentTargetOverride: initialLedger.tentTargetOverride }
+        : {}),
+      ...(initialLedger.chairTargetOverride !== undefined
+        ? { chairTargetOverride: initialLedger.chairTargetOverride }
+        : {}),
       monthlyPayments: Object.fromEntries(
         Object.entries(monthlyPayments).map(([k, v]) => [
           k,
@@ -941,6 +980,49 @@ export const EditMemberModal: React.FC<EditMemberModalProps> = ({
                     );
                   })}
                 </div>
+
+                {advancePaidMonths.length > 0 && (
+                  <div className="pt-2 border-t border-slate-200 space-y-2">
+                    <p className="text-[11px] font-bold text-[#047857]">
+                      {getText(
+                        lang,
+                        'ቀድመው የተከፈሉ የወደፊት ወራት (Advance Payments)',
+                        'Advance Paid Future Months'
+                      )}
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {advancePaidMonths.map((mKey) => {
+                        const rate = getMonthlyRateForEcMonth(mKey, effectiveConfig);
+                        const paid = Math.max(0, Number(monthlyPayments[mKey]) || 0);
+                        return (
+                          <div
+                            key={mKey}
+                            className="p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/40 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-[11px] font-bold text-slate-900 truncate">
+                                {formatMonthLabel(mKey, lang)}
+                              </p>
+                              <p className="text-[10px] font-mono text-emerald-700">
+                                {getText(lang, 'ቅድመ ክፍያ · ተመን:', 'Advance · Rate:')} {rate}
+                              </p>
+                            </div>
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              value={paid}
+                              onChange={(e) =>
+                                setMonthPaidValue(mKey, Number(e.target.value))
+                              }
+                              className="w-16 px-2 py-1 text-xs font-mono font-bold border border-slate-300 rounded text-right bg-white"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

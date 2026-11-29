@@ -605,9 +605,9 @@ export const ContributionBulkGrid: React.FC<ContributionBulkGridProps> = ({
                             updateMemberDraft(member, (l) => ({
                               ...l,
                               tentPaid:
-                                l.tentPaid >= targets.tentFee
+                                l.tentPaid >= breakdown.tent.target
                                   ? 0
-                                  : targets.tentFee,
+                                  : breakdown.tent.target,
                             }))
                           }
                           title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}
@@ -645,9 +645,9 @@ export const ContributionBulkGrid: React.FC<ContributionBulkGridProps> = ({
                             updateMemberDraft(member, (l) => ({
                               ...l,
                               chairPaid:
-                                l.chairPaid >= targets.chairFee
+                                l.chairPaid >= breakdown.chair.target
                                   ? 0
-                                  : targets.chairFee,
+                                  : breakdown.chair.target,
                             }))
                           }
                           title={getText(lang, 'በሙሉ / 0', 'Toggle Full / 0')}

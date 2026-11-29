@@ -61,12 +61,20 @@ export interface MemberRecord {
   contributions?: ContributionLedger;
 }
 
+export interface DeletedMemberRecord extends MemberRecord {
+  deletedAt: string;
+  deletedBy: string;
+  deleteReason?: string;
+}
+
 export type ContributionStatus = 'paid_full' | 'partial' | 'unpaid';
 
 export interface ContributionLedger {
   foundingPaid: number;
   tentPaid: number;
   chairPaid: number;
+  tentTargetOverride?: number;
+  chairTargetOverride?: number;
   monthlyPayments: Record<string, number>;
   lastUpdatedAt?: string;
 }
@@ -402,6 +410,7 @@ export interface BillingConfig {
 
 export interface EdirState {
   members: MemberRecord[];
+  deletedMembers: DeletedMemberRecord[];
   specialContributions: SpecialContribution[];
   paymentReceipts: PaymentReceipt[];
   benefitRules: BenefitRule[];
