@@ -419,7 +419,15 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
         return;
       }
 
-      const { url } = await uploadFileToStorage('receipts', file);
+      const [storageResult, extracted] = await Promise.all([
+        uploadFileToStorage('receipts', file),
+        (() => {
+          setExtractingReceipt(true);
+          return extractReceiptFields(file);
+        })(),
+      ]);
+
+      const { url } = storageResult;
       if (!url) {
         setReceiptFileName('');
         setPayError(
@@ -436,11 +444,9 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       setReceiptDataUrl(url);
       setUploadingReceipt(false);
 
-      // Automatically extract Amount, Transaction ID, and Payer Name from attached receipt
-      setExtractingReceipt(true);
-      const extracted = await extractReceiptFields(file);
       if (extracted.ok) {
         const foundParts: string[] = [];
+        const detectedRef = extracted.transactionId || extracted.referenceNumber;
         if (extracted.amount && extracted.amount > 0) {
           setExtractedAmount(extracted.amount);
           if (
@@ -457,10 +463,10 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
             `${getText(lang, 'መጠን', 'Amount')}: ${formatETB(extracted.amount, lang)}`
           );
         }
-        if (extracted.transactionId) {
-          setExtractedTxId(extracted.transactionId);
-          setTxIdInput(extracted.transactionId);
-          foundParts.push(`ID: ${extracted.transactionId}`);
+        if (detectedRef) {
+          setExtractedTxId(detectedRef);
+          setTxIdInput(detectedRef);
+          foundParts.push(`ID/Ref: ${detectedRef}`);
         }
         if (extracted.payerName) {
           setExtractedName(extracted.payerName);
@@ -474,16 +480,16 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
           setPayDate(extracted.paymentDate);
         }
 
-        if (extracted.transactionId) {
+        if (detectedRef) {
           const txDup = findDuplicateReceipt(state.paymentReceipts, {
-            transactionId: extracted.transactionId,
+            transactionId: detectedRef,
           });
           if (txDup.isDuplicate) {
             setPayError(
               getText(
                 lang,
-                `ማስጠንቀቂያ፡ በደረሰኙ ላይ የተገኘው ትራንዛክሽን ID (${extracted.transactionId}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
-                `Duplicate Transaction ID detected: "${extracted.transactionId}" has already been submitted.`
+                `ማስጠንቀቂያ፡ በደረሰኙ ላይ የተገኘው ትራንዛክሽን ID / ሪፈረንስ (${detectedRef}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
+                `Duplicate Transaction ID detected: "${detectedRef}" has already been submitted.`
               )
             );
           }
@@ -1725,7 +1731,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
 
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'ትራንዛክሽን ID *', 'Transaction ID *')}
+                    {getText(lang, 'ትራንዛክሽን ID / ሪፈረንስ *', 'Transaction ID / Reference *')}
                   </label>
                   <input
                     type="text"

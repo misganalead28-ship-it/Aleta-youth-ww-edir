@@ -4,7 +4,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,10 +15,42 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/jpg',
   'image/webp',
   'image/gif',
+  'image/heic',
+  'image/heif',
   'application/pdf',
 ]);
 
-const MAX_BASE64_LENGTH = 12 * 1024 * 1024; // ~9 MB binary file
+function inferMimeTypeFromFileName(fileName: string): string | null {
+  const lower = fileName.trim().toLowerCase();
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.heic')) return 'image/heic';
+  if (lower.endsWith('.heif')) return 'image/heif';
+  return null;
+}
+
+function cleanExtractedId(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'null' ||
+    lower === 'none' ||
+    lower === 'n/a' ||
+    lower === 'na' ||
+    lower === 'unknown' ||
+    trimmed === '-'
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+const MAX_BASE64_LENGTH = 14 * 1024 * 1024; // ~10.5 MB binary file
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -39,7 +71,7 @@ async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   app.post('/api/extract-receipt', async (req, res) => {
     try {
@@ -50,16 +82,22 @@ async function startServer() {
       }
 
       const rawMime = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
+      const rawFileName = typeof body.fileName === 'string' ? body.fileName : '';
       const rawBase64 = typeof body.base64Data === 'string' ? body.base64Data.trim() : '';
+      const rawQrHint = typeof body.qrHint === 'string' ? body.qrHint.trim() : '';
 
-      if (!ALLOWED_MIME_TYPES.has(rawMime)) {
+      const candidateMime = ALLOWED_MIME_TYPES.has(rawMime)
+        ? rawMime
+        : inferMimeTypeFromFileName(rawFileName) || '';
+
+      if (!ALLOWED_MIME_TYPES.has(candidateMime)) {
         res.status(400).json({
           error: 'Unsupported receipt file type. Please upload PNG, JPG, WEBP, GIF, or PDF.',
         });
         return;
       }
 
-      const normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+      const normalizedMime = candidateMime === 'image/jpg' ? 'image/jpeg' : candidateMime;
       const cleanBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
 
       if (!cleanBase64 || cleanBase64.length > MAX_BASE64_LENGTH) {
@@ -84,15 +122,19 @@ async function startServer() {
       }
 
       const prompt = [
-        'You are a financial receipt parser for an Ethiopian community Edir using CBE, Coop Bank of Oromia, Telebirr, or CBE Birr receipts.',
-        'Extract the following fields from the attached payment receipt image or PDF:',
-        '1. amount: numeric payment amount in ETB / Birr (number only, no currency symbol or commas; e.g. 250 or 1000). Use 0 if unreadable.',
-        '2. transactionId: the transaction reference / FT number / Ref No / Receipt No / Trx ID exactly as printed (e.g. FT24315ABC12 or B94K20112). Empty string if unreadable.',
-        '3. payerName: the payer / sender / account holder name printed on the receipt (not the bank name). Empty string if unreadable.',
-        '4. paymentDate: ISO date YYYY-MM-DD if visible on the receipt, else empty string.',
-        '5. bankChannel: "CBE" if Commercial Bank of Ethiopia / CBE Birr, "Coop" if Cooperative Bank of Oromia / Coopay, else empty string.',
+        'You are an accurate Ethiopian bank & mobile money receipt OCR parser (CBE, Coop Bank of Oromia / Coopay, CBE Birr, Telebirr, Bank of Abyssinia, Dashen, Awash, Nib, Zemen).',
+        'Carefully read the attached payment receipt image or PDF (including any QR code URL, English text, or Amharic text such as ትራንዛክሽን ID, ሪፈረንስ, የግብይት መለያ, ደረሰኝ ቁጥር) and extract:',
+        '1. transactionId: the primary Transaction ID / FT number / Trx ID / Receipt No / Confirmation Code (for example FT25344K9L1M, B94K20112, COOP..., etc.). If a QR URL contains ?id=FT..., extract the FT transaction code cleanly. Empty string only if unreadable.',
+        '2. referenceNumber: the Reference Number / Ref No / RRN / Payment Reference / VAT Invoice No printed on the receipt (if separate from transactionId, or same as transactionId if only one code exists). Empty string only if unreadable.',
+        '3. amount: numeric payment amount in ETB / Birr (number only, no currency or commas; e.g. 250 or 1000). Use 0 if unreadable.',
+        '4. payerName: the payer / sender / source account holder name printed on the receipt (never the bank name or receiver Edir name). Empty string if unreadable.',
+        '5. paymentDate: ISO date YYYY-MM-DD if visible, else empty string.',
+        '6. bankChannel: "CBE" if Commercial Bank of Ethiopia / CBE Birr, "Coop" if Cooperative Bank of Oromia / Coopay, else empty string.',
+        rawQrHint ? `Hint decoded from QR code on the receipt: ${rawQrHint}` : '',
         'Return strictly valid JSON matching the schema.',
-      ].join('\n');
+      ]
+        .filter(Boolean)
+        .join('\n');
 
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -108,17 +150,22 @@ async function startServer() {
           ],
         },
         config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
+              transactionId: {
+                type: Type.STRING,
+                description: 'Transaction ID, FT number, or Trx No printed on the receipt.',
+              },
+              referenceNumber: {
+                type: Type.STRING,
+                description: 'Reference Number, Ref No, RRN, or Receipt No printed on the receipt.',
+              },
               amount: {
                 type: Type.NUMBER,
                 description: 'Numeric ETB amount paid on the receipt, or 0 if not readable.',
-              },
-              transactionId: {
-                type: Type.STRING,
-                description: 'Transaction ID, FT number, or Reference number printed on the receipt.',
               },
               payerName: {
                 type: Type.STRING,
@@ -137,7 +184,11 @@ async function startServer() {
         },
       });
 
-      const rawText = (response.text ?? '{}').trim();
+      const rawText = (response.text ?? '{}')
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
       let parsed: Record<string, unknown> = {};
       try {
         parsed = JSON.parse(rawText) as Record<string, unknown>;
@@ -152,14 +203,11 @@ async function startServer() {
         typeof parsed.amount === 'number' && Number.isFinite(parsed.amount) && parsed.amount > 0
           ? Math.round(parsed.amount * 100) / 100
           : undefined;
-      const transactionId =
-        typeof parsed.transactionId === 'string' && parsed.transactionId.trim()
-          ? parsed.transactionId.trim()
-          : undefined;
-      const payerName =
-        typeof parsed.payerName === 'string' && parsed.payerName.trim()
-          ? parsed.payerName.trim()
-          : undefined;
+      const rawTxId = cleanExtractedId(parsed.transactionId);
+      const rawRefNo = cleanExtractedId(parsed.referenceNumber);
+      const transactionId = rawTxId || rawRefNo;
+      const referenceNumber = rawRefNo || rawTxId;
+      const payerName = cleanExtractedId(parsed.payerName);
       const paymentDate =
         typeof parsed.paymentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.paymentDate.trim())
           ? parsed.paymentDate.trim()
@@ -172,6 +220,7 @@ async function startServer() {
       res.json({
         amount,
         transactionId,
+        referenceNumber,
         payerName,
         paymentDate,
         bankChannel,
