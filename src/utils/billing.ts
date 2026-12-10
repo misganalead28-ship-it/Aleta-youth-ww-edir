@@ -340,6 +340,62 @@ export function computeContributionBreakdown(
   };
 }
 
+export function getPayableMonthlyTimeline(
+  member: MemberRecord,
+  config: BillingConfig,
+  monthsAhead = 36,
+  referenceDate?: Date
+): (MonthlyItemBreakdown & { isFuture: boolean })[] {
+  const eff = getEffectiveBillingConfig(config);
+  const ledger = getMemberContributionLedger(member, eff);
+  const ethToday = getCurrentEthiopianDate(referenceDate);
+  const sortedActive = [...eff.activeBillingMonths].sort(compareEcMonthKeys);
+  const startKey = sortedActive[0] || 'EC-2017-04';
+  const latestActiveKey = sortedActive[sortedActive.length - 1] || startKey;
+
+  const parse = (k: string) => {
+    const m = k.replace(/^EC-/i, '').split('-');
+    return {
+      year: parseInt(m[0], 10) || 2017,
+      month: Math.min(12, Math.max(1, parseInt(m[1], 10) || 1)),
+    };
+  };
+
+  const toIdx = (k: string) => {
+    const p = parse(k);
+    return p.year * 12 + (p.month - 1);
+  };
+
+  const fromIdx = (idx: number) => {
+    const year = Math.floor(idx / 12);
+    const month = (idx % 12) + 1;
+    return `EC-${year}-${String(month).padStart(2, '0')}`;
+  };
+
+  const startIdx = Math.min(toIdx(startKey), toIdx('EC-2017-04'));
+  const todayIdx = toIdx(ethToday.monthKey);
+  const latestActiveIdx = toIdx(latestActiveKey);
+  const endIdx = Math.max(todayIdx, latestActiveIdx) + monthsAhead;
+
+  const list: (MonthlyItemBreakdown & { isFuture: boolean })[] = [];
+  for (let idx = startIdx; idx <= endIdx; idx++) {
+    const monthKey = fromIdx(idx);
+    const rate = getMonthlyRateForEcMonth(monthKey, eff);
+    const paid = Math.max(0, Number(ledger.monthlyPayments[monthKey]) || 0);
+    const cat = computeCategorySummary(paid, rate);
+    list.push({
+      monthKey,
+      rate,
+      paid: cat.paid,
+      remaining: cat.remaining,
+      credit: cat.credit,
+      status: cat.status,
+      isFuture: idx > latestActiveIdx,
+    });
+  }
+  return list;
+}
+
 export interface PenaltyItemDetail {
   monthKey: string;
   rate: number;
@@ -454,18 +510,32 @@ export function computeMemberFinancials(
       )
     : [];
 
-  // Deduct verified individual penalty_settlement receipts per month
-  const verifiedPenaltyReceipts = (state.paymentReceipts || []).filter(
-    (r) =>
-      r.memberId === member.id &&
-      r.status === 'verified' &&
-      r.paymentType === 'penalty_settlement'
-  );
+  // Deduct verified individual or combined penalty_settlement line items per month
+  const penaltyEntries: { amount: number; targetMonths?: string[] }[] = [];
+  (state.paymentReceipts || []).forEach((r) => {
+    if (r.memberId !== member.id || r.status !== 'verified') return;
+    if (r.items && r.items.length > 0) {
+      r.items.forEach((item) => {
+        if (item.paymentType === 'penalty_settlement') {
+          penaltyEntries.push({
+            amount: Math.max(0, Number(item.amount) || 0),
+            targetMonths: item.targetMonths ?? r.targetMonths,
+          });
+        }
+      });
+    } else if (r.paymentType === 'penalty_settlement') {
+      penaltyEntries.push({
+        amount: Math.max(0, Number(r.amount) || 0),
+        targetMonths: r.targetMonths,
+      });
+    }
+  });
+
   const settledPenaltyByMonth: Record<string, number> = {};
   let unallocatedPenaltyCredit = 0;
 
-  for (const r of verifiedPenaltyReceipts) {
-    let remAmt = Math.max(0, Number(r.amount) || 0);
+  for (const r of penaltyEntries) {
+    let remAmt = r.amount;
     if (r.targetMonths && r.targetMonths.length > 0) {
       for (const mk of r.targetMonths) {
         if (remAmt <= 0) break;
@@ -593,7 +663,19 @@ export function computeTreasurySummary(state: EdirState): TreasurySummary {
     // Monthly principal, founding, tent, and chair receipts are credited directly
     // into member contribution ledgers upon verification; only penalties and special
     // contributions are outside totalLedgerContributionsPaid.
-    if (r.paymentType === 'penalty_settlement' || r.paymentType === 'special') {
+    if (r.items && r.items.length > 0) {
+      r.items.forEach((item) => {
+        if (
+          item.paymentType === 'penalty_settlement' ||
+          item.paymentType === 'special'
+        ) {
+          verifiedNonLedgerReceiptInflow += Math.max(0, Number(item.amount) || 0);
+        }
+      });
+    } else if (
+      r.paymentType === 'penalty_settlement' ||
+      r.paymentType === 'special'
+    ) {
       verifiedNonLedgerReceiptInflow += amt;
     } else if (r.paymentType === 'monthly') {
       const pen = Math.min(amt, Math.max(0, Number(r.penaltyIncluded) || 0));

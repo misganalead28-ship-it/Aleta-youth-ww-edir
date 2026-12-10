@@ -37,6 +37,7 @@ const KIFYA_2017_2019_V3_FLAG = 'aleta_wondo_kifya_2017_2019_v3_imported';
 const TENT_CHAIR_V4_FLAG = 'aleta_wondo_tent_chair_v4_imported';
 const OPENING_BALANCE_ZERO_V5_FLAG = 'aleta_wondo_opening_balance_zero_v5';
 const ASSET_VALUE_ZERO_V6_FLAG = 'aleta_wondo_asset_value_zero_v6';
+const LATE_PENALTY_100_V7_FLAG = 'aleta_wondo_late_penalty_100_v7';
 
 const DEFAULT_SEED_ASSET_IDS = new Set(['ast-1', 'ast-2', 'ast-3', 'ast-4']);
 
@@ -312,6 +313,8 @@ export function loadCachedState(): EdirState {
       localStorage.getItem(OPENING_BALANCE_ZERO_V5_FLAG) === 'true';
     const assetValueZeroV6Applied =
       localStorage.getItem(ASSET_VALUE_ZERO_V6_FLAG) === 'true';
+    const latePenalty100V7Applied =
+      localStorage.getItem(LATE_PENALTY_100_V7_FLAG) === 'true';
     const raw = localStorage.getItem(LOCAL_CACHE_KEY);
     const tracking = readLocalDeletedTracking();
 
@@ -321,9 +324,12 @@ export function loadCachedState(): EdirState {
         ...INITIAL_EDIR_STATE.billingConfig,
         ...(parsed.billingConfig || {}),
       });
-      const normalizedBillingConfig = !openingBalanceZeroV5Applied
+      const step5Config = !openingBalanceZeroV5Applied
         ? { ...rawNormalizedBillingConfig, openingBalance: 0 }
         : rawNormalizedBillingConfig;
+      const normalizedBillingConfig = !latePenalty100V7Applied
+        ? { ...step5Config, latePenaltyFee: 100 }
+        : step5Config;
 
       const parsedDeleted = filterLegacyDummyDocs(
         'deletedMembers',
@@ -431,6 +437,7 @@ export function loadCachedState(): EdirState {
         localStorage.setItem(TENT_CHAIR_V4_FLAG, 'true');
         localStorage.setItem(OPENING_BALANCE_ZERO_V5_FLAG, 'true');
         localStorage.setItem(ASSET_VALUE_ZERO_V6_FLAG, 'true');
+        localStorage.setItem(LATE_PENALTY_100_V7_FLAG, 'true');
         saveCachedState(purgedState);
         return purgedState;
       }
@@ -465,6 +472,21 @@ export function loadCachedState(): EdirState {
               : a
           )
         : rawAssets;
+
+      const rawDocs = filterLegacyDummyDocs(
+        'documents',
+        parsed.documents || INITIAL_EDIR_STATE.documents
+      );
+      const documents = !latePenalty100V7Applied
+        ? rawDocs.map((docItem) =>
+            docItem.id === 'doc-1' && docItem.textPreview?.includes('50 ብር')
+              ? {
+                  ...docItem,
+                  textPreview: docItem.textPreview.replace('50 ብር', '100 ብር'),
+                }
+              : docItem
+          )
+        : rawDocs;
 
       const nextState: EdirState = {
         ...INITIAL_EDIR_STATE,
@@ -509,10 +531,7 @@ export function loadCachedState(): EdirState {
           'emergencies',
           parsed.emergencies || INITIAL_EDIR_STATE.emergencies
         ),
-        documents: filterLegacyDummyDocs(
-          'documents',
-          parsed.documents || INITIAL_EDIR_STATE.documents
-        ),
+        documents,
         reconciliations: filterLegacyDummyDocs(
           'reconciliations',
           parsed.reconciliations || INITIAL_EDIR_STATE.reconciliations
@@ -532,10 +551,16 @@ export function loadCachedState(): EdirState {
         billingConfig: normalizedBillingConfig,
       };
 
-      if (!tentChairV4Applied || !openingBalanceZeroV5Applied || !assetValueZeroV6Applied) {
+      if (
+        !tentChairV4Applied ||
+        !openingBalanceZeroV5Applied ||
+        !assetValueZeroV6Applied ||
+        !latePenalty100V7Applied
+      ) {
         localStorage.setItem(TENT_CHAIR_V4_FLAG, 'true');
         localStorage.setItem(OPENING_BALANCE_ZERO_V5_FLAG, 'true');
         localStorage.setItem(ASSET_VALUE_ZERO_V6_FLAG, 'true');
+        localStorage.setItem(LATE_PENALTY_100_V7_FLAG, 'true');
         saveCachedState(nextState);
       }
 
@@ -552,6 +577,7 @@ export function loadCachedState(): EdirState {
     localStorage.setItem(TENT_CHAIR_V4_FLAG, 'true');
     localStorage.setItem(OPENING_BALANCE_ZERO_V5_FLAG, 'true');
     localStorage.setItem(ASSET_VALUE_ZERO_V6_FLAG, 'true');
+    localStorage.setItem(LATE_PENALTY_100_V7_FLAG, 'true');
   } catch {
     // Ignore
   }
@@ -566,6 +592,8 @@ function normalizeBillingConfig(
   );
   return {
     ...cfg,
+    latePenaltyFee:
+      typeof cfg.latePenaltyFee === 'number' ? cfg.latePenaltyFee : 100,
     penaltyStartMonthKey: cfg.penaltyStartMonthKey || 'EC-2019-01',
     autoPenaltyEnabled: cfg.autoPenaltyEnabled ?? true,
     activeBillingMonths: hasEcMonths
@@ -706,6 +734,7 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
           tentChairV4Imported: true,
           openingBalanceZeroV5Reset: true,
           assetValueZeroV6Reset: true,
+          latePenalty100V7Reset: true,
           deletedMemberIds: [],
           permanentlyDeletedMemberIds: [],
           lockedAt: new Date().toISOString(),
@@ -719,6 +748,7 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
       const needsTentChairV4Import = !metaData?.tentChairV4Imported;
       const needsOpeningBalanceZeroV5 = !metaData?.openingBalanceZeroV5Reset;
       const needsAssetValueZeroV6 = !metaData?.assetValueZeroV6Reset;
+      const needsLatePenalty100V7 = !metaData?.latePenalty100V7Reset;
 
       if (needsFullCsvAndPaymentsPurge || needsKifyaV3Import) {
         const existingMembers = membersSnap.docs.map((d) => d.data() as MemberRecord);
@@ -855,6 +885,29 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
         }
       }
 
+      if (needsLatePenalty100V7) {
+        purgeOps.push((b) =>
+          b.set(
+            doc(db, 'settings', 'billingConfig'),
+            { latePenaltyFee: 100 },
+            { merge: true }
+          )
+        );
+        const doc1Snap = await getDoc(doc(db, 'documents', 'doc-1'));
+        if (doc1Snap.exists()) {
+          const docData = doc1Snap.data() as { textPreview?: string };
+          if (docData.textPreview?.includes('50 ብር')) {
+            purgeOps.push((b) =>
+              b.set(
+                doc(db, 'documents', 'doc-1'),
+                { textPreview: docData.textPreview?.replace('50 ብር', '100 ብር') },
+                { merge: true }
+              )
+            );
+          }
+        }
+      }
+
       if (!metaData?.dummyPurged) {
         for (const [colKey, blockedIds] of Object.entries(LEGACY_DUMMY_DOC_IDS)) {
           if (!blockedIds || colKey === 'members') continue;
@@ -871,7 +924,8 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
         needsKifyaV3Import ||
         needsTentChairV4Import ||
         needsOpeningBalanceZeroV5 ||
-        needsAssetValueZeroV6
+        needsAssetValueZeroV6 ||
+        needsLatePenalty100V7
       ) {
         purgeOps.push((b) =>
           b.set(
@@ -887,6 +941,9 @@ export async function seedFirestoreIfEmpty(): Promise<{ connected: boolean; erro
               tentChairV4Imported: true,
               openingBalanceZeroV5Reset: true,
               assetValueZeroV6Reset: true,
+              latePenalty100V7Reset: true,
+              latePenalty100V7ResetAt:
+                metaData?.latePenalty100V7ResetAt || new Date().toISOString(),
               assetValueZeroV6ResetAt:
                 metaData?.assetValueZeroV6ResetAt || new Date().toISOString(),
               openingBalanceZeroV5ResetAt:

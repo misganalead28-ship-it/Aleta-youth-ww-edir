@@ -46,6 +46,7 @@ import {
   Language,
   MeetingSession,
   MemberRecord,
+  PaymentLineItem,
   PaymentReceipt,
   ResidenceZone,
   Role,
@@ -1267,54 +1268,80 @@ export default function App() {
         let members = prev.members;
         let specialContributions = prev.specialContributions;
 
-        if (decision === 'verified' && target) {
+        if (decision === 'verified' && target && target.status !== 'verified') {
           const effConfig = getEffectiveBillingConfig(prev.billingConfig);
-          const isCategoryPayment =
-            target.paymentType === 'monthly' ||
-            target.paymentType === 'founding' ||
-            target.paymentType === 'tent' ||
-            target.paymentType === 'chair';
+          const lineItems: PaymentLineItem[] =
+            target.items && target.items.length > 0
+              ? target.items
+              : [
+                  {
+                    paymentType:
+                      target.paymentType === 'combined'
+                        ? 'monthly'
+                        : target.paymentType,
+                    amount: Math.max(
+                      0,
+                      target.paymentType === 'monthly'
+                        ? target.amount - (target.penaltyIncluded || 0)
+                        : target.amount
+                    ),
+                    targetMonths: target.targetMonths,
+                    specialContributionId: target.specialContributionId,
+                  },
+                ];
 
-          if (isCategoryPayment) {
+          const hasLedgerItems = lineItems.some(
+            (it) =>
+              it.paymentType === 'monthly' ||
+              it.paymentType === 'founding' ||
+              it.paymentType === 'tent' ||
+              it.paymentType === 'chair'
+          );
+
+          if (hasLedgerItems) {
             members = prev.members.map((m) => {
               if (m.id !== target.memberId) return m;
               const ledger = getMemberContributionLedger(m, effConfig);
 
-              if (target.paymentType === 'founding') {
-                ledger.foundingPaid =
-                  Math.round((ledger.foundingPaid + target.amount) * 100) / 100;
-              } else if (target.paymentType === 'tent') {
-                ledger.tentPaid =
-                  Math.round((ledger.tentPaid + target.amount) * 100) / 100;
-              } else if (target.paymentType === 'chair') {
-                ledger.chairPaid =
-                  Math.round((ledger.chairPaid + target.amount) * 100) / 100;
-              } else if (target.paymentType === 'monthly') {
-                let principal = Math.max(
-                  0,
-                  target.amount - (target.penaltyIncluded || 0)
-                );
-                const targetMos = (
-                  target.targetMonths && target.targetMonths.length > 0
-                    ? [...target.targetMonths]
-                    : [...effConfig.activeBillingMonths]
-                ).sort(compareEcMonthKeys);
+              for (const item of lineItems) {
+                const itemAmt = Math.max(0, Number(item.amount) || 0);
+                if (itemAmt <= 0) continue;
 
-                for (let i = 0; i < targetMos.length && principal > 0; i++) {
-                  const mKey = targetMos[i];
-                  const rate = getMonthlyRateForEcMonth(mKey, effConfig);
-                  const curPaid = Math.max(
-                    0,
-                    Number(ledger.monthlyPayments[mKey]) || 0
-                  );
-                  const rem = Math.max(0, rate - curPaid);
-                  const creditAmt =
-                    i === targetMos.length - 1
-                      ? principal
-                      : Math.min(rem > 0 ? rem : rate, principal);
-                  ledger.monthlyPayments[mKey] =
-                    Math.round((curPaid + creditAmt) * 100) / 100;
-                  principal = Math.max(0, principal - creditAmt);
+                if (item.paymentType === 'founding') {
+                  ledger.foundingPaid =
+                    Math.round((ledger.foundingPaid + itemAmt) * 100) / 100;
+                } else if (item.paymentType === 'tent') {
+                  ledger.tentPaid =
+                    Math.round((ledger.tentPaid + itemAmt) * 100) / 100;
+                } else if (item.paymentType === 'chair') {
+                  ledger.chairPaid =
+                    Math.round((ledger.chairPaid + itemAmt) * 100) / 100;
+                } else if (item.paymentType === 'monthly') {
+                  let principal = itemAmt;
+                  const targetMos = (
+                    item.targetMonths && item.targetMonths.length > 0
+                      ? [...item.targetMonths]
+                      : target.targetMonths && target.targetMonths.length > 0
+                      ? [...target.targetMonths]
+                      : [...effConfig.activeBillingMonths]
+                  ).sort(compareEcMonthKeys);
+
+                  for (let i = 0; i < targetMos.length && principal > 0; i++) {
+                    const mKey = targetMos[i];
+                    const rate = getMonthlyRateForEcMonth(mKey, effConfig);
+                    const curPaid = Math.max(
+                      0,
+                      Number(ledger.monthlyPayments[mKey]) || 0
+                    );
+                    const rem = Math.max(0, rate - curPaid);
+                    const creditAmt =
+                      i === targetMos.length - 1
+                        ? principal
+                        : Math.min(rem > 0 ? rem : rate, principal);
+                    ledger.monthlyPayments[mKey] =
+                      Math.round((curPaid + creditAmt) * 100) / 100;
+                    principal = Math.max(0, principal - creditAmt);
+                  }
                 }
               }
 
@@ -1333,9 +1360,23 @@ export default function App() {
             });
           }
 
-          if (target.specialContributionId) {
+          const specialIds = Array.from(
+            new Set([
+              ...lineItems
+                .filter(
+                  (it) =>
+                    it.paymentType === 'special' && it.specialContributionId
+                )
+                .map((it) => it.specialContributionId as string),
+              ...(target.specialContributionId
+                ? [target.specialContributionId]
+                : []),
+            ])
+          );
+
+          if (specialIds.length > 0) {
             specialContributions = prev.specialContributions.map((sc) => {
-              if (sc.id !== target.specialContributionId) return sc;
+              if (!specialIds.includes(sc.id)) return sc;
               const updatedSc = {
                 ...sc,
                 paidMemberIds: Array.from(
@@ -2707,7 +2748,7 @@ export default function App() {
     currentUser.role === 'member'
       ? activeMemberModule.label
       : showPersonalPortal
-      ? getText(lang, 'የአባላት መገልገያ', 'Member Self-Service Portal')
+      ? getText(lang, 'የእኔ አባልነት', 'My Membership')
       : committeeMeta.label;
 
   const activeBannerSubtitle =
@@ -2716,8 +2757,8 @@ export default function App() {
       : showPersonalPortal
       ? getText(
           lang,
-          'የእኔ ክፍያዎች፣ ደረሰኝ፣ መታወቂያ፣ ቤተሰብ እና መዛግብት',
-          'My personal dues, receipt upload, Digital ID, family & records'
+          'በመደብ የተደራጁ የአባልነት፣ የፋይናንስ፣ የቤተሰብ እና የመዛግብት ሞጁሎች',
+          'Organized modules for membership status, payments, family services, and records'
         )
       : committeeMeta.subtitle;
 

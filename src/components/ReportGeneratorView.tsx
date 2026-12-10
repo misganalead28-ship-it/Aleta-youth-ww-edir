@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Download, Eye, EyeOff, FileBarChart2, Printer, Search } from 'lucide-react';
 import { EdirState, Language } from '../types';
-import { COPY, ORG_NAME, ROLE_LABELS, formatETB, getText } from '../i18n';
+import { COPY, ORG_NAME, ROLE_LABELS, formatETB, formatReceiptTypeSummary, getText } from '../i18n';
 import { computeMemberFinancials, computeTreasurySummary } from '../utils/billing';
 import { downloadCsvUtf8 } from '../utils/exportUtils';
 
@@ -251,6 +251,7 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
               r.paymentDate,
               r.memberCode,
               getText(lang, r.memberNameAm, r.memberNameEn),
+              formatReceiptTypeSummary(r, lang),
               r.channel,
               r.referenceNumber,
               r.amount,
@@ -263,6 +264,7 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
             getText(lang, 'ቀን', 'Date'),
             getText(lang, 'መለያ', 'Member ID'),
             getText(lang, 'የአባል ስም', 'Member Name'),
+            getText(lang, 'የክፍያ አይነት', 'Payment Type'),
             getText(lang, 'መንገድ', 'Channel'),
             getText(lang, 'Ref No.', 'Ref No.'),
             getText(lang, 'መጠን (ETB)', 'Amount'),

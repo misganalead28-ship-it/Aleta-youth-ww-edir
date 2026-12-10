@@ -106,19 +106,29 @@ export interface SpecialContribution {
   paidMemberIds: string[];
 }
 
+export type SinglePaymentType =
+  | 'monthly'
+  | 'founding'
+  | 'tent'
+  | 'chair'
+  | 'special'
+  | 'penalty_settlement';
+
+export interface PaymentLineItem {
+  paymentType: SinglePaymentType;
+  amount: number;
+  targetMonths?: string[];
+  specialContributionId?: string;
+}
+
 export interface PaymentReceipt {
   id: string;
   memberId: string;
   memberCode: string;
   memberNameAm: string;
   memberNameEn: string;
-  paymentType:
-    | 'monthly'
-    | 'founding'
-    | 'tent'
-    | 'chair'
-    | 'special'
-    | 'penalty_settlement';
+  paymentType: SinglePaymentType | 'combined';
+  items?: PaymentLineItem[];
   targetMonths?: string[];
   specialContributionId?: string;
   amount: number;

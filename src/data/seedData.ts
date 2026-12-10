@@ -17,7 +17,7 @@ export {
 
 const INITIAL_BILLING_CONFIG: BillingConfig = {
   monthlyFee: 200,
-  latePenaltyFee: 50,
+  latePenaltyFee: 100,
   penaltyStartMonthKey: 'EC-2019-01',
   autoPenaltyEnabled: true,
   activeBillingMonths: DEFAULT_EC_ACTIVE_MONTHS,
@@ -341,7 +341,7 @@ export const INITIAL_EDIR_STATE: EdirState = {
       fileName: 'aleta_wondo_edir_bylaws_2024.txt',
       fileSizeLabel: '148 KB',
       textPreview:
-        'አንቀጽ 1፡ ስያሜ — የአለታ ወንዶ ወጣቶች በሁሉ ቦታ መረዳጃ ዕድር።\nአንቀጽ 4፡ አባልነት — በአለታ ወንዶ ውስጥም ሆነ በመላው ኢትዮጵያና ውጭ ሀገር የሚኖሩ ወጣቶች በእኩልነት አባል መሆን ይችላሉ።\nአንቀጽ 9፡ ወርሃዊ መዋጮ 200 ብር ሲሆን፣ ጊዜው ካለፈ 50 ብር አውቶማቲክ ቅጣት ይታከላል።\nአንቀጽ 11፡ ከአለታ ወንዶ ውጪ የሚኖሩ አባላት ከአካላዊ ስብሰባ ቅጣት ነፃ ናቸው።',
+        'አንቀጽ 1፡ ስያሜ — የአለታ ወንዶ ወጣቶች በሁሉ ቦታ መረዳጃ ዕድር።\nአንቀጽ 4፡ አባልነት — በአለታ ወንዶ ውስጥም ሆነ በመላው ኢትዮጵያና ውጭ ሀገር የሚኖሩ ወጣቶች በእኩልነት አባል መሆን ይችላሉ።\nአንቀጽ 9፡ ወርሃዊ መዋጮ 200 ብር ሲሆን፣ ጊዜው ካለፈ 100 ብር አውቶማቲክ ቅጣት ይታከላል።\nአንቀጽ 11፡ ከአለታ ወንዶ ውጪ የሚኖሩ አባላት ከአካላዊ ስብሰባ ቅጣት ነፃ ናቸው።',
       uploadedBy: 'Yetnayet Gezahegn (PR)',
       uploadedAt: '2024-02-01',
     },

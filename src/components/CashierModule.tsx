@@ -23,7 +23,7 @@ import {
   PaymentReceipt,
   SpecialContribution,
 } from '../types';
-import { COPY, formatETB, getText } from '../i18n';
+import { COPY, formatETB, formatReceiptTypeSummary, getText } from '../i18n';
 import { computeTreasurySummary } from '../utils/billing';
 import { ContributionBulkGrid } from './ContributionBulkGrid';
 import { EditMemberModal } from './EditMemberModal';
@@ -55,26 +55,6 @@ interface CashierModuleProps {
   ) => void;
   onSendPaymentReminder?: (target: 'all_overdue' | string) => number;
 }
-
-const receiptTypeLabel = (
-  pt: PaymentReceipt['paymentType'],
-  lang: Language
-): string => {
-  switch (pt) {
-    case 'founding':
-      return getText(lang, 'መመስረቻ', 'Founding');
-    case 'tent':
-      return getText(lang, 'ድንኳን', 'Tent');
-    case 'chair':
-      return getText(lang, 'ወንበር', 'Chair');
-    case 'special':
-      return getText(lang, 'ልዩ መዋጮ', 'Special');
-    case 'penalty_settlement':
-      return getText(lang, 'ቅጣት', 'Penalty');
-    default:
-      return getText(lang, 'ወርሃዊ', 'Monthly');
-  }
-};
 
 export const CashierModule: React.FC<CashierModuleProps> = ({
   lang,
@@ -446,11 +426,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                   <p className="text-xs text-slate-600 mt-0.5 font-mono">
                     {formatETB(pendingReceipts[0].amount, lang)} ·{' '}
                     <span className="font-sans font-bold text-[#D97706]">
-                      {receiptTypeLabel(pendingReceipts[0].paymentType, lang)}
-                      {pendingReceipts[0].paymentType === 'monthly' &&
-                      pendingReceipts[0].penaltyIncluded > 0
-                        ? ` (+${formatETB(pendingReceipts[0].penaltyIncluded, lang)} ${getText(lang, 'ቅጣት', 'penalty')})`
-                        : ''}
+                      {formatReceiptTypeSummary(pendingReceipts[0], lang)}
                     </span>{' '}
                     · {pendingReceipts[0].channel} · Ref:{' '}
                     {pendingReceipts[0].referenceNumber}
@@ -510,10 +486,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                         </p>
                         <p className="text-xs text-slate-600 font-mono">
                           <span className="font-sans font-bold text-[#D97706]">
-                            {receiptTypeLabel(r.paymentType, lang)}
-                            {r.paymentType === 'monthly' && r.penaltyIncluded > 0
-                              ? ` (+${formatETB(r.penaltyIncluded, lang)} ${getText(lang, 'ቅጣት', 'penalty')})`
-                              : ''}
+                            {formatReceiptTypeSummary(r, lang)}
                           </span>{' '}
                           · {r.channel} · Ref: {r.referenceNumber}
                           {r.extractedPayerName

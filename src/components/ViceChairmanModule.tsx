@@ -21,7 +21,7 @@ import {
   Language,
   MemberRecord,
 } from '../types';
-import { COPY, formatETB, formatMonthLabel, getText } from '../i18n';
+import { COPY, formatETB, formatMonthLabel, formatReceiptTypeSummary, getText } from '../i18n';
 import { computeMemberFinancials, computeTreasurySummary } from '../utils/billing';
 import { ReportGeneratorView } from './ReportGeneratorView';
 import { ContributionBulkGrid } from './ContributionBulkGrid';
@@ -954,7 +954,10 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
                     </p>
                     <p className="text-xs text-slate-700 font-mono tabular-nums">
                       {formatETB(pendingReceipts[0].amount, lang)} ·{' '}
-                      {pendingReceipts[0].channel} · Ref:{' '}
+                      <span className="font-sans font-bold text-[#D97706]">
+                        {formatReceiptTypeSummary(pendingReceipts[0], lang)}
+                      </span>{' '}
+                      · {pendingReceipts[0].channel} · Ref:{' '}
                       {pendingReceipts[0].referenceNumber} ·{' '}
                       {pendingReceipts[0].paymentDate}
                       {pendingReceipts[0].extractedPayerName
@@ -1043,7 +1046,10 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
                           </span>
                         </p>
                         <p className="text-xs text-slate-600 font-mono">
-                          {r.channel} · Ref: {r.referenceNumber}
+                          <span className="font-sans font-bold text-[#D97706]">
+                            {formatReceiptTypeSummary(r, lang)}
+                          </span>{' '}
+                          · {r.channel} · Ref: {r.referenceNumber}
                           {r.extractedPayerName
                             ? ` · ${getText(lang, 'ከፋይ፡', 'Payer:')} ${r.extractedPayerName}`
                             : ''}{' '}

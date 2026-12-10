@@ -1,4 +1,4 @@
-import { Language, Role } from './types';
+import { Language, PaymentReceipt, Role, SinglePaymentType } from './types';
 
 export const ORG_NAME = {
   am: 'የአለታ ወንዶ ወጣቶች በሁሉ ቦታ መረዳጃ ዕድር',
@@ -211,4 +211,48 @@ export function formatMonthLabel(ym: string, lang: Language): string {
   };
   const label = monthMap[month]?.[lang] ?? month;
   return `${label} ${year}`;
+}
+
+export function formatReceiptCategoryLabel(
+  pt: SinglePaymentType | 'combined',
+  lang: Language
+): string {
+  switch (pt) {
+    case 'founding':
+      return getText(lang, 'መመስረቻ', 'Founding');
+    case 'tent':
+      return getText(lang, 'ድንኳን', 'Tent');
+    case 'chair':
+      return getText(lang, 'ወንበር', 'Chair');
+    case 'special':
+      return getText(lang, 'ልዩ መዋጮ', 'Special');
+    case 'penalty_settlement':
+      return getText(lang, 'ቅጣት', 'Penalty');
+    case 'combined':
+      return getText(lang, 'ጥምር ክፍያ', 'Combined');
+    default:
+      return getText(lang, 'ወርሃዊ', 'Monthly');
+  }
+}
+
+export function formatReceiptTypeSummary(
+  receipt: Pick<PaymentReceipt, 'paymentType' | 'items' | 'penaltyIncluded'>,
+  lang: Language
+): string {
+  if (receipt.items && receipt.items.length > 1) {
+    return receipt.items
+      .map(
+        (it) =>
+          `${formatReceiptCategoryLabel(it.paymentType, lang)} (${formatETB(it.amount, lang)})`
+      )
+      .join(' + ');
+  }
+  if (receipt.items && receipt.items.length === 1) {
+    return formatReceiptCategoryLabel(receipt.items[0].paymentType, lang);
+  }
+  const base = formatReceiptCategoryLabel(receipt.paymentType, lang);
+  if (receipt.paymentType === 'monthly' && receipt.penaltyIncluded > 0) {
+    return `${base} (+${formatETB(receipt.penaltyIncluded, lang)} ${getText(lang, 'ቅጣት', 'penalty')})`;
+  }
+  return base;
 }
