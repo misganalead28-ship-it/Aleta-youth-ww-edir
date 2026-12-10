@@ -11,7 +11,7 @@ const firebaseConfig = {
   projectId: "aleta-pt",
   storageBucket: "aleta-pt.firebasestorage.app",
   messagingSenderId: "1012057576412",
-  appId: "1:1012057576412:web:ee52debdcc81293fa0f519",
+  appId: "1:1012057576412:web:38040d3a2a1dba32a0f519",
 };
 
 const app = initializeApp(firebaseConfig);
