@@ -3,7 +3,6 @@ import {
   BellRing,
   BookOpen,
   CreditCard,
-  Globe,
   HeartHandshake,
   IdCard,
   KeyRound,
@@ -102,7 +101,6 @@ import {
   MemberSelfServicePortal,
   PortalTab,
 } from './components/MemberSelfServicePortal';
-import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { NotificationBell } from './components/NotificationBell';
 
@@ -110,7 +108,7 @@ const isItSystemAdmin = (user: MemberRecord | null): boolean =>
   Boolean(user && (user.role === 'auditor' || user.isItAdmin));
 
 export default function App() {
-  const [lang, setLang] = useState<Language>('am');
+  const lang: Language = 'am';
   const [state, setState] = useState<EdirState>(() => loadCachedState());
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [showPersonalPortal, setShowPersonalPortal] = useState(false);
@@ -2596,7 +2594,6 @@ export default function App() {
     return (
       <LoginView
         lang={lang}
-        onToggleLang={() => setLang((l) => (l === 'am' ? 'en' : 'am'))}
         members={state.members}
         onLoginSuccess={handleLoginSuccess}
         onGoogleSignIn={handleGoogleSignIn}
@@ -3036,7 +3033,6 @@ export default function App() {
             </div>
 
             <div className="hidden sm:flex items-center gap-2">
-              <PWAInstallButton lang={lang} variant="darkHeader" />
               <button
                 type="button"
                 onClick={() => {
@@ -3049,151 +3045,109 @@ export default function App() {
                 <KeyRound className="w-3.5 h-3.5 text-[#F59E0B]" />
                 <span className="hidden xl:inline">{COPY[lang].changePassword}</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setLang((l) => (l === 'am' ? 'en' : 'am'))}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-[#064E3B] bg-[#F59E0B] hover:bg-[#D97706] hover:text-white rounded-lg cursor-pointer whitespace-nowrap transition-colors"
-              >
-                <Globe className="w-3.5 h-3.5" />
-                <span>{COPY[lang].languageToggle}</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleSignOut}
-                title={COPY[lang].signOut}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-white/90 hover:text-white bg-white/10 hover:bg-red-600/80 border border-white/15 rounded-lg cursor-pointer whitespace-nowrap transition-colors"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span className="hidden xl:inline">{COPY[lang].signOut}</span>
-              </button>
             </div>
 
             {/* Mobile Hamburger Menu Button */}
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen((v) => !v)}
-              aria-label="Toggle Menu"
-              className="lg:hidden inline-flex items-center justify-center p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white border border-white/15 cursor-pointer"
-            >
-              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-            </button>
-          </div>
-        </div>
+            <div className="lg:hidden relative">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen((v) => !v)}
+                aria-label="Toggle Menu"
+                aria-expanded={mobileMenuOpen}
+                className="inline-flex items-center justify-center p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white border border-white/15 cursor-pointer"
+              >
+                {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+              </button>
 
-        {/* Responsive Mobile Brand Drawer */}
-        {mobileMenuOpen && (
-          <div className="lg:hidden bg-[#064E3B] border-t border-white/15 px-4 py-4 space-y-4">
-            {/* Mobile User Name Card */}
-            <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-white/10 border border-white/15">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="w-8 h-8 rounded-full bg-[#F59E0B] text-[#064E3B] text-sm font-bold flex items-center justify-center shrink-0">
-                  {userDisplayName.charAt(0)}
-                </span>
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-white truncate">
-                    {userDisplayName}
-                  </p>
-                  <p className="text-[11px] text-[#F59E0B] truncate">
-                    {ROLE_LABELS[currentUser.role][lang]} · {currentUser.memberCode}
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Mobile Module Buttons */}
-            <div className="grid grid-cols-2 gap-2">
-              {isCommitteeUser ? (
+              {mobileMenuOpen && (
                 <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowPersonalPortal(false);
-                      setMobileMenuOpen(false);
-                    }}
-                    className={`flex items-center justify-center gap-2 px-3 py-3 text-xs font-bold rounded-xl cursor-pointer ${
-                      !showPersonalPortal
-                        ? 'bg-[#F59E0B] text-[#064E3B]'
-                        : 'bg-white/10 text-white border border-white/15'
-                    }`}
-                  >
-                    {committeeMeta.icon}
-                    <span>{committeeMeta.label}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowPersonalPortal(true);
-                      setMobileMenuOpen(false);
-                    }}
-                    className={`flex items-center justify-center gap-2 px-3 py-3 text-xs font-bold rounded-xl cursor-pointer ${
-                      showPersonalPortal
-                        ? 'bg-[#F59E0B] text-[#064E3B]'
-                        : 'bg-white/10 text-white border border-white/15'
-                    }`}
-                  >
-                    <IdCard className="w-4 h-4" />
-                    <span>{getText(lang, 'የእኔ አባልነት', 'My Portal')}</span>
-                  </button>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => setMobileMenuOpen(false)}
+                    aria-hidden="true"
+                  />
+                  <div className="absolute right-0 top-full mt-2 w-64 sm:w-72 max-w-[calc(100vw-2rem)] rounded-2xl bg-[#064E3B] border border-white/20 shadow-2xl p-2.5 z-50 space-y-1.5">
+                    {/* Clearer, Slightly Larger Navigation Links */}
+                    <div className="space-y-1">
+                      {isCommitteeUser ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowPersonalPortal(false);
+                              setMobileMenuOpen(false);
+                            }}
+                            className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 text-sm font-bold rounded-xl text-left cursor-pointer transition-colors ${
+                              !showPersonalPortal
+                                ? 'bg-[#F59E0B] text-[#064E3B] shadow-xs'
+                                : 'text-white/95 hover:bg-white/10'
+                            }`}
+                          >
+                            {committeeMeta.icon}
+                            <span className="truncate">{committeeMeta.label}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowPersonalPortal(true);
+                              setMobileMenuOpen(false);
+                            }}
+                            className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 text-sm font-bold rounded-xl text-left cursor-pointer transition-colors ${
+                              showPersonalPortal
+                                ? 'bg-[#F59E0B] text-[#064E3B] shadow-xs'
+                                : 'text-white/95 hover:bg-white/10'
+                            }`}
+                          >
+                            <IdCard className="w-4 h-4 shrink-0" />
+                            <span className="truncate">{getText(lang, 'የእኔ አባልነት', 'My Portal')}</span>
+                          </button>
+                        </>
+                      ) : (
+                        memberHeaderModules.map((mod) => {
+                          const active = memberPortalTab === mod.id;
+                          return (
+                            <button
+                              key={mod.id}
+                              type="button"
+                              onClick={() => {
+                                setMemberPortalTab(mod.id);
+                                setMobileMenuOpen(false);
+                              }}
+                              className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 text-sm font-bold rounded-xl text-left cursor-pointer transition-colors ${
+                                active
+                                  ? 'bg-[#F59E0B] text-[#064E3B] shadow-xs'
+                                  : 'text-white/95 hover:bg-white/10'
+                              }`}
+                            >
+                              {mod.icon}
+                              <span className="truncate">{mod.label}</span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {/* Change Password Only on Small Screens Where Top Header Hides It */}
+                    <div className="sm:hidden pt-1.5 border-t border-white/15">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setForcePasswordChange(false);
+                          setShowChangePassword(true);
+                          setMobileMenuOpen(false);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-sm font-semibold text-white/95 hover:bg-white/10 rounded-xl text-left cursor-pointer"
+                      >
+                        <KeyRound className="w-4 h-4 text-[#F59E0B] shrink-0" />
+                        <span>{COPY[lang].changePassword}</span>
+                      </button>
+                    </div>
+                  </div>
                 </>
-              ) : (
-                memberHeaderModules.map((mod) => {
-                  const active = memberPortalTab === mod.id;
-                  return (
-                    <button
-                      key={mod.id}
-                      type="button"
-                      onClick={() => {
-                        setMemberPortalTab(mod.id);
-                        setMobileMenuOpen(false);
-                      }}
-                      className={`flex items-center justify-center gap-2 px-3 py-3 text-xs font-bold rounded-xl cursor-pointer ${
-                        active
-                          ? 'bg-[#F59E0B] text-[#064E3B]'
-                          : 'bg-white/10 text-white border border-white/15'
-                      }`}
-                    >
-                      {mod.icon}
-                      <span>{mod.label}</span>
-                    </button>
-                  );
-                })
               )}
             </div>
-
-            {/* Mobile Utility Actions */}
-            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/15">
-              <PWAInstallButton lang={lang} variant="darkHeader" />
-              <button
-                type="button"
-                onClick={() => {
-                  setForcePasswordChange(false);
-                  setShowChangePassword(true);
-                  setMobileMenuOpen(false);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-white/10 border border-white/15 rounded-lg cursor-pointer"
-              >
-                <KeyRound className="w-3.5 h-3.5 text-[#F59E0B]" />
-                <span>{COPY[lang].changePassword}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setLang((l) => (l === 'am' ? 'en' : 'am'))}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-[#064E3B] bg-[#F59E0B] rounded-lg cursor-pointer"
-              >
-                <Globe className="w-3.5 h-3.5" />
-                <span>{COPY[lang].languageToggle}</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-red-600/80 rounded-lg cursor-pointer ml-auto"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>{COPY[lang].signOut}</span>
-              </button>
-            </div>
           </div>
-        )}
+        </div>
       </header>
 
       {/* Main Single-Owner Workspace */}
@@ -3237,10 +3191,20 @@ export default function App() {
             </div>
             <p className="text-xs text-slate-600 mt-0.5">{activeBannerSubtitle}</p>
           </div>
-          <div className="flex items-center gap-2 text-xs font-mono text-slate-600 shrink-0">
-            <span className="font-bold text-[#064E3B]">{userDisplayName}</span>
-            <span aria-hidden="true">·</span>
-            <span>{currentUser.memberCode}</span>
+          <div className="flex items-center justify-between sm:justify-end gap-2.5 text-xs font-mono text-slate-600 shrink-0">
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-[#064E3B]">{userDisplayName}</span>
+              <span aria-hidden="true">·</span>
+              <span>{currentUser.memberCode}</span>
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 font-sans text-xs font-bold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg cursor-pointer transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>{COPY[lang].signOut}</span>
+            </button>
           </div>
         </section>
 

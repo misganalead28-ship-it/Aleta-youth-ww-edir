@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowRight, Globe, Lock, ShieldCheck, User } from 'lucide-react';
+import { ArrowRight, Lock, ShieldCheck, User } from 'lucide-react';
 import {
   GoogleAuthProvider,
   getAdditionalUserInfo,
@@ -10,7 +10,6 @@ import { auth } from '../firebase';
 import { Language, MemberRecord } from '../types';
 import { COPY, ORG_NAME, getText } from '../i18n';
 import { DEFAULT_TEMP_PASSWORD, verifyPassword } from '../utils/password';
-import { PWAInstallButton } from './PWAInstallButton';
 import { OfflineIndicator } from './OfflineIndicator';
 
 export interface GoogleAuthPayload {
@@ -21,7 +20,6 @@ export interface GoogleAuthPayload {
 
 interface LoginViewProps {
   lang: Language;
-  onToggleLang: () => void;
   members: MemberRecord[];
   onLoginSuccess: (member: MemberRecord, usedDefaultTemp?: boolean) => void;
   onGoogleSignIn: (payload: GoogleAuthPayload) => {
@@ -37,7 +35,6 @@ function normalizeName(value: string): string {
 
 export const LoginView: React.FC<LoginViewProps> = ({
   lang,
-  onToggleLang,
   members,
   onLoginSuccess,
   onGoogleSignIn,
@@ -303,17 +300,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 {ORG_NAME.en}
               </span>
             </div>
-          </div>
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <PWAInstallButton lang={lang} variant="darkHeader" />
-            <button
-              type="button"
-              onClick={onToggleLang}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold text-[#064E3B] bg-[#F59E0B] hover:bg-[#D97706] hover:text-white rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
-            >
-              <Globe className="w-4 h-4" />
-              <span>{COPY[lang].languageToggle}</span>
-            </button>
           </div>
         </div>
       </header>

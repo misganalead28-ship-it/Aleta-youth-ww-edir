@@ -906,16 +906,16 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       {!hideTabNav && (
         <nav
           aria-label={getText(lang, 'የእኔ አባልነት ሞጁሎች', 'My Membership Modules')}
-          className="bg-white border border-slate-200 rounded-xl p-2 grid grid-cols-1 lg:grid-cols-2 gap-2 no-print"
+          className="bg-[#064E3B] border border-[#064E3B] rounded-xl p-2.5 grid grid-cols-1 lg:grid-cols-2 gap-2.5 shadow-sm no-print"
         >
           {portalGroups.map((group, idx) => (
             <div
               key={group.groupKey}
               className={`flex flex-col gap-1.5 ${
-                idx === 0 ? 'lg:border-r lg:border-slate-200 lg:pr-2' : ''
+                idx === 0 ? 'lg:border-r lg:border-white/15 lg:pr-2.5' : ''
               }`}
             >
-              <span className="px-1.5 text-[10px] font-bold text-slate-400 tracking-wide">
+              <span className="px-1.5 text-[10px] font-bold text-[#F59E0B] tracking-wide">
                 {group.label}
               </span>
               <div className="grid grid-cols-2 gap-1.5">
@@ -928,11 +928,11 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                       onClick={() => setTab(item.id)}
                       className={`inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                         active
-                          ? 'bg-[#064E3B] text-white'
-                          : 'bg-slate-50 text-[#064E3B] hover:bg-[#064E3B]/10'
+                          ? 'bg-[#F59E0B] text-[#064E3B] shadow-xs'
+                          : 'bg-[#047857]/60 text-white hover:bg-[#047857] border border-white/15'
                       }`}
                     >
-                      <span className={active ? 'text-[#F59E0B]' : 'text-[#047857]'}>
+                      <span className={active ? 'text-[#064E3B]' : 'text-[#F59E0B]'}>
                         {item.icon}
                       </span>
                       <span className="truncate">{item.label}</span>
