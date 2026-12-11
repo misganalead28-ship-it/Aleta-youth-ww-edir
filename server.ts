@@ -4,6 +4,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import zlib from 'zlib';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -81,7 +82,10 @@ function normalizeExtractedDate(val: unknown): string | undefined {
 
   const parsed = new Date(trimmed);
   if (!Number.isNaN(parsed.getTime())) {
-    return parsed.toISOString().slice(0, 10);
+    const y = parsed.getFullYear();
+    const m = String(parsed.getMonth() + 1).padStart(2, '0');
+    const d = String(parsed.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
   }
   return undefined;
 }
@@ -100,6 +104,160 @@ function normalizeExtractedAmount(val: unknown): number | undefined {
     }
   }
   return undefined;
+}
+
+function extractTextFromPdfBuffer(buffer: Buffer): string {
+  const chunks: string[] = [];
+  try {
+    const rawLatin = buffer.toString('latin1');
+    chunks.push(rawLatin.replace(/[^\x20-\x7E\r\n]+/g, ' '));
+
+    const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+    let match: RegExpExecArray | null;
+    while ((match = streamRegex.exec(rawLatin)) !== null) {
+      const streamBytes = Buffer.from(match[1], 'latin1');
+      let inflated: Buffer | null = null;
+      try {
+        inflated = zlib.inflateSync(streamBytes);
+      } catch {
+        try {
+          inflated = zlib.inflateRawSync(streamBytes);
+        } catch {
+          inflated = null;
+        }
+      }
+      if (inflated) {
+        const str = inflated.toString('latin1');
+        // Extract text inside PDF string literals (...) as well as readable runs
+        const literalMatches = str.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g);
+        if (literalMatches && literalMatches.length > 0) {
+          chunks.push(
+            literalMatches
+              .map((m) =>
+                m
+                  .slice(1, -1)
+                  .replace(/\\([()\\])/g, '$1')
+                  .replace(/[^\x20-\x7E]/g, ' ')
+              )
+              .join(' ')
+          );
+        }
+        chunks.push(str.replace(/[^\x20-\x7E\r\n]+/g, ' '));
+      }
+      if (chunks.join('\n').length > 32000) break;
+    }
+  } catch {
+    // Ignore PDF stream decode issues
+  }
+  return chunks.join('\n').replace(/[ \t]+/g, ' ').trim();
+}
+
+interface ParsedReceiptFallback {
+  transactionId?: string;
+  referenceNumber?: string;
+  amount?: number;
+  payerName?: string;
+  payeeName?: string;
+  payeeAccountNumber?: string;
+  paymentDate?: string;
+  bankChannel?: 'CBE' | 'Coop';
+}
+
+function parseReceiptFallbackFromText(
+  text: string,
+  qrHint?: string
+): ParsedReceiptFallback {
+  const combined = [qrHint || '', text || ''].filter(Boolean).join('\n');
+  const out: ParsedReceiptFallback = {};
+  if (!combined.trim()) return out;
+
+  if (
+    /commercial\s+bank\s+of\s+ethiopia|cbe\s+birr|apps\.cbe\.com\.et/i.test(combined)
+  ) {
+    out.bankChannel = 'CBE';
+  } else if (/cooperative\s+bank\s+of\s+oromia|coopay/i.test(combined)) {
+    out.bankChannel = 'Coop';
+  }
+
+  // 1. Check QR URL params first if present
+  if (qrHint && /^https?:\/\//i.test(qrHint.trim())) {
+    try {
+      const url = new URL(qrHint.trim());
+      for (const k of ['id', 'trx', 'txid', 'tx', 'ref', 'reference', 'ft', 'receipt']) {
+        const val = url.searchParams.get(k);
+        if (val && val.trim().length >= 5) {
+          const ft = val.match(/\b(FT[A-Z0-9]{6,22})/i);
+          out.transactionId = ft ? ft[1].toUpperCase() : val.trim();
+          out.referenceNumber = out.transactionId;
+          break;
+        }
+      }
+      const amtParam =
+        url.searchParams.get('amount') ||
+        url.searchParams.get('amt') ||
+        url.searchParams.get('total');
+      if (amtParam) out.amount = normalizeExtractedAmount(amtParam);
+      const dateParam = url.searchParams.get('date') || url.searchParams.get('paymentDate');
+      if (dateParam) out.paymentDate = normalizeExtractedDate(dateParam);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+
+  // 2. FT / Reference patterns
+  if (!out.transactionId) {
+    const ftMatch = combined.match(/\b(FT[A-Z0-9]{6,22})\b/i);
+    if (ftMatch) {
+      out.transactionId = ftMatch[1].toUpperCase();
+      out.referenceNumber = out.transactionId;
+    } else {
+      const refMatch = combined.match(
+        /(?:Transaction\s*ID|Trx\s*ID|Reference\s*No\.?|Ref\s*No\.?|Receipt\s*No\.?|Payment\s*Ref(?:erence)?)\s*[:=#-]?\s*([A-Z0-9-]{6,26})/i
+      );
+      if (refMatch) {
+        out.transactionId = refMatch[1].trim();
+        out.referenceNumber = out.transactionId;
+      }
+    }
+  }
+
+  // 3. Amount
+  if (!out.amount) {
+    const amtMatch = combined.match(
+      /(?:Transferred\s*Amount|Total\s*Amount|Debited\s*Amount|Amount|ETB|Birr)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
+    );
+    if (amtMatch) {
+      out.amount = normalizeExtractedAmount(amtMatch[1]);
+    }
+  }
+
+  // 4. Date
+  if (!out.paymentDate) {
+    const dateMatch = combined.match(
+      /(?:Payment\s*Date|Transaction\s*Date|Date\s*&\s*Time|Date)\s*[:#-]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{1,2}[-\s][A-Za-z]{3,9}[-\s,]\s*\d{4})/i
+    );
+    if (dateMatch) {
+      out.paymentDate = normalizeExtractedDate(dateMatch[1]);
+    }
+  }
+
+  // 5. Payer / Payee / Account
+  const payerMatch = combined.match(
+    /(?:Payer|Sender|From\s*Account\s*Name|Debited\s*Customer|Paid\s*By)\s*[:#-]\s*([A-Za-z][A-Za-z\s.'-]{2,60})/i
+  );
+  if (payerMatch) out.payerName = payerMatch[1].trim();
+
+  const payeeMatch = combined.match(
+    /(?:Payee|Receiver|Beneficiary|Credited\s*Customer|To\s*Account\s*Name|Paid\s*To)\s*[:#-]\s*([A-Za-z][A-Za-z\s.'-]{2,60})/i
+  );
+  if (payeeMatch) out.payeeName = payeeMatch[1].trim();
+
+  const acctMatch = combined.match(
+    /(?:Receiver\s*Account|Beneficiary\s*Account|Account\s*No\.?|Acc(?:ount)?)\s*[:#-]\s*(10\d{10,14}|\*{2,}[0-9]{4})/i
+  );
+  if (acctMatch) out.payeeAccountNumber = acctMatch[1].trim();
+
+  return out;
 }
 
 function isTransientGeminiError(err: unknown): boolean {
@@ -175,8 +333,18 @@ async function startServer() {
         return;
       }
 
+      const pdfExtractedText =
+        normalizedMime === 'application/pdf'
+          ? extractTextFromPdfBuffer(Buffer.from(cleanBase64, 'base64'))
+          : '';
+      const fallback = parseReceiptFallbackFromText(pdfExtractedText, rawQrHint);
+
       const ai = getGeminiClient();
       if (!ai) {
+        if (fallback.transactionId || fallback.amount) {
+          res.json(fallback);
+          return;
+        }
         res.status(503).json({
           error:
             'Automatic receipt extraction service is unavailable because GEMINI_API_KEY is not configured.',
@@ -196,7 +364,10 @@ async function startServer() {
         '7. paymentDate: ISO date YYYY-MM-DD normalized from whatever date format is printed on the receipt, else empty string.',
         '8. bankChannel: "CBE" if Commercial Bank of Ethiopia / CBE Birr, "Coop" if Cooperative Bank of Oromia / Coopay, else empty string.',
         rawQrHint ? `Hint decoded from QR code on the receipt: ${rawQrHint}` : '',
-        'Return strictly valid JSON matching the schema.',
+        pdfExtractedText
+          ? `Text extracted from PDF stream:\n${pdfExtractedText.slice(0, 3500)}`
+          : '',
+        'Return strictly valid JSON object (not an array) matching the schema.',
       ]
         .filter(Boolean)
         .join('\n');
@@ -276,6 +447,10 @@ async function startServer() {
         } catch (err) {
           lastError = err;
           if (!isTransientGeminiError(err) || i === attempts.length - 1) {
+            if (fallback.transactionId || fallback.amount) {
+              res.json(fallback);
+              return;
+            }
             throw err;
           }
           await new Promise((r) => setTimeout(r, 300 * (i + 1)));
@@ -289,8 +464,20 @@ async function startServer() {
         .trim();
       let parsed: Record<string, unknown> = {};
       try {
-        parsed = JSON.parse(rawText) as Record<string, unknown>;
+        const rawJson = JSON.parse(rawText) as unknown;
+        if (Array.isArray(rawJson)) {
+          parsed =
+            rawJson[0] && typeof rawJson[0] === 'object'
+              ? (rawJson[0] as Record<string, unknown>)
+              : {};
+        } else if (rawJson && typeof rawJson === 'object') {
+          parsed = rawJson as Record<string, unknown>;
+        }
       } catch {
+        if (fallback.transactionId || fallback.amount) {
+          res.json(fallback);
+          return;
+        }
         if (lastError) throw lastError;
         res.status(502).json({
           error: 'Could not parse structured receipt details from the extraction service.',
@@ -298,19 +485,21 @@ async function startServer() {
         return;
       }
 
-      const amount = normalizeExtractedAmount(parsed.amount);
+      const amount = normalizeExtractedAmount(parsed.amount) ?? fallback.amount;
       const rawTxId = cleanExtractedId(parsed.transactionId);
       const rawRefNo = cleanExtractedId(parsed.referenceNumber);
-      const transactionId = rawTxId || rawRefNo;
-      const referenceNumber = rawRefNo || rawTxId;
-      const payerName = cleanExtractedId(parsed.payerName);
-      const payeeName = cleanExtractedId(parsed.payeeName);
-      const payeeAccountNumber = cleanExtractedId(parsed.payeeAccountNumber);
-      const paymentDate = normalizeExtractedDate(parsed.paymentDate);
+      const transactionId = rawTxId || rawRefNo || fallback.transactionId;
+      const referenceNumber = rawRefNo || rawTxId || fallback.referenceNumber;
+      const payerName = cleanExtractedId(parsed.payerName) || fallback.payerName;
+      const payeeName = cleanExtractedId(parsed.payeeName) || fallback.payeeName;
+      const payeeAccountNumber =
+        cleanExtractedId(parsed.payeeAccountNumber) || fallback.payeeAccountNumber;
+      const paymentDate =
+        normalizeExtractedDate(parsed.paymentDate) || fallback.paymentDate;
       const bankChannel =
         parsed.bankChannel === 'CBE' || parsed.bankChannel === 'Coop'
           ? parsed.bankChannel
-          : undefined;
+          : fallback.bankChannel;
 
       res.json({
         amount,

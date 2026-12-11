@@ -3,7 +3,6 @@ import {
   AlertCircle,
   AlertOctagon,
   AlertTriangle,
-  ArrowLeft,
   Bell,
   BookOpen,
   Calendar,
@@ -66,7 +65,6 @@ import { uploadFileToStorage } from '../services/edirStore';
 import { DigitalIdCard, QrAttendanceScanner } from './DigitalIdAndScanner';
 
 export type PortalTab = 'status_id' | 'pay_receipt' | 'family_requests' | 'records_alerts';
-type PayStep = 'lov' | 'attach';
 
 interface MemberSelfServicePortalProps {
   lang: Language;
@@ -191,6 +189,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     text: string;
   } | null>(null);
   const [showManualReceiptFields, setShowManualReceiptFields] = useState(false);
+  const [autoAllocatedByReceipt, setAutoAllocatedByReceipt] = useState(false);
   const [payError, setPayError] = useState('');
   const [payFeedback, setPayFeedback] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -233,8 +232,6 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
   const [famRel, setFamRel] = useState<FamilyMember['relationship']>('spouse');
   const [famAge, setFamAge] = useState(25);
 
-  // --- Payment step flow (LOV -> Receipt Attachment) ---
-  const [payStep, setPayStep] = useState<PayStep>('lov');
   const [showFamilyList, setShowFamilyList] = useState(false);
   const [showRequestsList, setShowRequestsList] = useState(false);
   const [showMessagesList, setShowMessagesList] = useState(false);
@@ -424,6 +421,161 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       })
     : null;
 
+  const autoAllocateReceiptAmount = (targetAmount: number) => {
+    const cleanTarget = Math.round(targetAmount * 100) / 100;
+    if (!Number.isFinite(cleanTarget) || cleanTarget <= 0) return;
+
+    if (
+      orderedSelectedTypes.length > 0 &&
+      Math.abs(computedPayAmount - cleanTarget) <= 0.5
+    ) {
+      return;
+    }
+
+    const unpaidMonths = payableMonthItems.filter((it) => it.remaining > 0);
+
+    // 1. Exact match against consecutive unpaid monthly dues (from first unpaid month)
+    if (unpaidMonths.length > 0) {
+      let rolling = 0;
+      for (let i = 0; i < unpaidMonths.length; i++) {
+        rolling = Math.round((rolling + unpaidMonths[i].remaining) * 100) / 100;
+        if (Math.abs(rolling - cleanTarget) <= 0.5) {
+          setSelectedPayTypes(['monthly']);
+          setFromMonthKey(unpaidMonths[0].monthKey);
+          setToMonthKey(unpaidMonths[i].monthKey);
+          setItemCustomAmounts({});
+          setAutoAllocatedByReceipt(true);
+          return;
+        }
+      }
+    }
+
+    // 2. Exact match against a single unpaid non-monthly category
+    for (const pt of ['penalty_settlement', 'founding', 'tent', 'chair'] as SinglePaymentType[]) {
+      const bal = getOutstandingBalanceForType(pt);
+      if (bal > 0 && Math.abs(bal - cleanTarget) <= 0.5) {
+        setSelectedPayTypes([pt]);
+        setItemCustomAmounts({});
+        setAutoAllocatedByReceipt(true);
+        return;
+      }
+    }
+
+    // 3. Exact match against an unpaid special levy
+    const matchingSpecial = fin.unpaidSpecialContributions.find(
+      (sc) => Math.abs(sc.amount - cleanTarget) <= 0.5
+    );
+    if (matchingSpecial) {
+      setSelectedPayTypes(['special']);
+      setSelectedSpecialId(matchingSpecial.id);
+      setItemCustomAmounts({});
+      setAutoAllocatedByReceipt(true);
+      return;
+    }
+
+    // 4. Greedy multi-category / advance allocation across unpaid balances so total matches receipt
+    let budget = cleanTarget;
+    const nextTypes: SinglePaymentType[] = [];
+    const nextCustom: Partial<Record<SinglePaymentType, string>> = {};
+    let nextFrom = firstUnpaidMonthKey;
+    let nextTo = firstUnpaidMonthKey;
+    let monthlyAllocated = 0;
+
+    const pastDueMonths = unpaidMonths.filter((m) => !m.isFuture);
+    if (pastDueMonths.length > 0 && budget > 0.5) {
+      const taken: typeof pastDueMonths = [];
+      for (const m of pastDueMonths) {
+        if (budget >= m.remaining - 0.01) {
+          taken.push(m);
+          monthlyAllocated = Math.round((monthlyAllocated + m.remaining) * 100) / 100;
+          budget = Math.round((budget - m.remaining) * 100) / 100;
+        } else {
+          break;
+        }
+      }
+      if (taken.length > 0) {
+        nextTypes.push('monthly');
+        nextFrom = taken[0].monthKey;
+        nextTo = taken[taken.length - 1].monthKey;
+      }
+    }
+
+    for (const pt of ['penalty_settlement', 'founding', 'tent', 'chair'] as SinglePaymentType[]) {
+      const bal = getOutstandingBalanceForType(pt);
+      if (bal > 0 && budget >= 0.5) {
+        const alloc = Math.min(bal, budget);
+        nextTypes.push(pt);
+        if (Math.abs(alloc - bal) > 0.01) {
+          nextCustom[pt] = String(Math.round(alloc * 100) / 100);
+        }
+        budget = Math.round((budget - alloc) * 100) / 100;
+      }
+    }
+
+    const activeSpecial = selectedSpecial || fin.unpaidSpecialContributions[0];
+    if (activeSpecial && activeSpecial.amount > 0 && budget >= 0.5) {
+      const alloc = Math.min(activeSpecial.amount, budget);
+      nextTypes.push('special');
+      setSelectedSpecialId(activeSpecial.id);
+      if (Math.abs(alloc - activeSpecial.amount) > 0.01) {
+        nextCustom.special = String(Math.round(alloc * 100) / 100);
+      }
+      budget = Math.round((budget - alloc) * 100) / 100;
+    }
+
+    if (budget >= 0.5) {
+      if (!nextTypes.includes('monthly')) {
+        nextTypes.unshift('monthly');
+      }
+      const startIndex = nextFrom
+        ? Math.max(0, unpaidMonths.findIndex((m) => m.monthKey === nextFrom))
+        : 0;
+      let cursorIdx = unpaidMonths.findIndex((m) => m.monthKey === nextTo);
+      if (cursorIdx < 0) cursorIdx = startIndex;
+      let extraMonthsSum = monthlyAllocated;
+      let tempBudget = budget;
+      for (let i = cursorIdx + (monthlyAllocated > 0 ? 1 : 0); i < unpaidMonths.length && tempBudget >= 0.5; i++) {
+        const m = unpaidMonths[i];
+        nextTo = m.monthKey;
+        if (tempBudget >= m.remaining - 0.01) {
+          extraMonthsSum = Math.round((extraMonthsSum + m.remaining) * 100) / 100;
+          tempBudget = Math.round((tempBudget - m.remaining) * 100) / 100;
+        } else {
+          extraMonthsSum = Math.round((extraMonthsSum + tempBudget) * 100) / 100;
+          tempBudget = 0;
+          break;
+        }
+      }
+      if (tempBudget >= 0.5) {
+        extraMonthsSum = Math.round((extraMonthsSum + tempBudget) * 100) / 100;
+      }
+      const totalMonthlyNeeded = Math.round((monthlyAllocated + budget) * 100) / 100;
+      if (Math.abs(extraMonthsSum - totalMonthlyNeeded) > 0.5 || tempBudget > 0.01) {
+        nextCustom.monthly = String(totalMonthlyNeeded);
+      } else {
+        // Verify range sum matches cleanly; otherwise store exact custom monthly total
+        const rangeMonths = unpaidMonths.filter(
+          (m) =>
+            (!nextFrom || compareEcMonthKeys(m.monthKey, nextFrom) >= 0) &&
+            (!nextTo || compareEcMonthKeys(m.monthKey, nextTo) <= 0)
+        );
+        const rangeSum =
+          Math.round(rangeMonths.reduce((s, m) => s + m.remaining, 0) * 100) / 100;
+        if (Math.abs(rangeSum - totalMonthlyNeeded) > 0.5) {
+          nextCustom.monthly = String(totalMonthlyNeeded);
+        }
+      }
+    }
+
+    if (nextTypes.length > 0) {
+      setSelectedPayTypes(nextTypes);
+      if (nextFrom) setFromMonthKey(nextFrom);
+      if (nextTo) setToMonthKey(nextTo);
+      setItemCustomAmounts(nextCustom);
+      setAutoAllocatedByReceipt(true);
+    }
+  };
+
   const handleReceiptFileChange = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
@@ -434,6 +586,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     setPayFeedback('');
     setExtractionStatus(null);
     setShowManualReceiptFields(false);
+    setAutoAllocatedByReceipt(false);
     setUploadingReceipt(true);
     setReceiptFileName(file.name);
     setReceiptDataUrl('');
@@ -495,16 +648,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
         const detectedRef = extracted.referenceNumber || extracted.transactionId;
         if (extracted.amount && extracted.amount > 0) {
           setExtractedAmount(extracted.amount);
-          if (
-            orderedSelectedTypes.length === 1 &&
-            getEffectiveAmountForType(orderedSelectedTypes[0]) <= 0
-          ) {
-            const onlyPt = orderedSelectedTypes[0];
-            setItemCustomAmounts((prev) => ({
-              ...prev,
-              [onlyPt]: String(extracted.amount),
-            }));
-          }
+          autoAllocateReceiptAmount(extracted.amount);
           foundParts.push(
             `${getText(lang, 'መጠን', 'Amount')}: ${formatETB(extracted.amount, lang)}`
           );
@@ -571,13 +715,13 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
           text: hasValidTx
             ? getText(
                 lang,
-                `ከደረሰኙ ሁሉም መረጃዎች በራስ-ሰር ተሞልተዋል (${foundParts.join(' · ')})።`,
-                `Receipt auto-filled from attachment (${foundParts.join(' · ')}).`
+                `ከደረሰኙ FT እና መረጃዎች በራስ-ሰር ተሞልተዋል (${foundParts.join(' · ')})።`,
+                `Auto-filled FT & checklist from receipt (${foundParts.join(' · ')}).`
               )
             : getText(
                 lang,
-                'ደረሰኙ ተነቧል፤ ነገር ግን ትራንዛክሽን ID ስላልተገኘ ከታች ያስገቡ።',
-                'Receipt scanned, but Transaction ID was not detected — please enter it below.'
+                'ደረሰኙ ተነቧል፤ ነገር ግን FT / ትራንዛክሽን ID ስላልተገኘ ከታች ያስገቡ።',
+                'Receipt scanned, but FT / Transaction ID was not detected — please enter it below.'
               ),
         });
       } else {
@@ -764,8 +908,8 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     setExtractedPaymentDate(undefined);
     setExtractionStatus(null);
     setShowManualReceiptFields(false);
+    setAutoAllocatedByReceipt(false);
     setItemCustomAmounts({});
-    setPayStep('lov');
     setPayFeedback(
       getText(
         lang,
@@ -1480,22 +1624,269 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
             </div>
           )}
 
-          {/* STEP 1: COMPACT MULTI-SELECT PAYMENT LOV + DIRECT PAY BUTTON */}
-          {payStep === 'lov' && (
-            <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-bold text-[#064E3B]">
-                  {getText(
-                    lang,
-                    'የክፍያ አይነቶች (ከአንድ በላይ መምረጥ ይችላሉ)',
-                    'Payment Types (Select one or more)'
-                  )}
+          {/* UNIFIED ATTACHMENT-FIRST PAYMENT & AUTO-FILLED CHECKLIST FORM */}
+          <form
+            onSubmit={submitPayment}
+            className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-5"
+          >
+            {/* 1. Receipt Upload Dropzone (Auto-reads FT, Amount, Date, Payer, Payee & fills checklist) */}
+            <div>
+              <input
+                ref={receiptInputRef}
+                type="file"
+                accept="image/*,.pdf"
+                onChange={handleReceiptFileChange}
+                className="sr-only"
+              />
+              <button
+                type="button"
+                onClick={() => receiptInputRef.current?.click()}
+                className={`w-full inline-flex items-center justify-center gap-2 px-4 py-4 text-xs sm:text-sm font-bold rounded-xl border-2 cursor-pointer transition-colors ${
+                  receiptDataUrl
+                    ? 'bg-[#047857]/10 border-[#047857] text-[#064E3B]'
+                    : 'bg-slate-50 hover:bg-slate-100 border-dashed border-[#D97706] text-[#064E3B]'
+                }`}
+              >
+                {uploadingReceipt || extractingReceipt ? (
+                  <Loader2 className="w-4 h-4 text-[#D97706] animate-spin shrink-0" />
+                ) : receiptDataUrl ? (
+                  <FileCheck2 className="w-4 h-4 text-[#047857] shrink-0" />
+                ) : (
+                  <Upload className="w-4 h-4 text-[#047857] shrink-0" />
+                )}
+                <span className="truncate">
+                  {uploadingReceipt
+                    ? getText(lang, 'ደረሰኝ በመጫን ላይ...', 'Uploading receipt...')
+                    : extractingReceipt
+                    ? getText(
+                        lang,
+                        'ከደረሰኙ ላይ FT እና መረጃዎችን በራስ-ሰር በማንበብ ላይ...',
+                        'Auto-reading FT & receipt details...'
+                      )
+                    : receiptFileName && receiptDataUrl
+                    ? `${receiptFileName} (${getText(lang, 'ተያይዟል — ለመቀየር ይጫኑ', 'Attached — click to replace')})`
+                    : getText(
+                        lang,
+                        'ደረሰኝ አታች ያድርጉ (Image / PDF) — FT እና የክፍያ ዝርዝሩን በራስ-ሰር ይሞላል *',
+                        'Attach Receipt (Image / PDF) — Auto-inserts FT & fills checklist *'
+                      )}
+                </span>
+              </button>
+              {extractionStatus && (
+                <p
+                  className={`mt-2 text-xs font-medium ${
+                    extractionStatus.type === 'success'
+                      ? 'text-[#047857]'
+                      : 'text-amber-700'
+                  }`}
+                >
+                  {extractionStatus.text}
                 </p>
+              )}
+            </div>
+
+            {/* 2. Auto-Filled Receipt Summary Bar + Optional Manual Edit Toggle */}
+            {receiptDataUrl && !uploadingReceipt && !extractingReceipt && (
+              <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#064E3B] inline-flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-[#047857] shrink-0" />
+                    {getText(
+                      lang,
+                      'በራስ-ሰር የተሞሉ የደረሰኝ መረጃዎች',
+                      'Auto-Filled Receipt Details'
+                    )}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {extractedAmount &&
+                      extractedAmount > 0 &&
+                      Math.abs(extractedAmount - computedPayAmount) > 0.5 && (
+                        <button
+                          type="button"
+                          onClick={() => autoAllocateReceiptAmount(extractedAmount)}
+                          className="px-2.5 py-1 bg-[#D97706] hover:bg-[#b45309] text-white text-[11px] font-bold rounded-lg cursor-pointer"
+                        >
+                          {getText(
+                            lang,
+                            `ዝርዝሩን ከ ${formatETB(extractedAmount, 'am')} ጋር አስተካክል`,
+                            `Auto-fill checklist for ${formatETB(extractedAmount, 'en')}`
+                          )}
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      onClick={() => setShowManualReceiptFields((v) => !v)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-slate-50 border border-slate-300 text-[#064E3B] text-[11px] font-bold rounded-lg cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      <span>
+                        {showManualReceiptFields
+                          ? getText(lang, 'አስተካክል ዝጋ', 'Hide Edit')
+                          : getText(lang, 'መረጃ አስተካክል', 'Edit Details')}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px]">
+                  <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                    <span className="block text-slate-500">
+                      {getText(lang, 'ባንክ', 'Bank')}
+                    </span>
+                    <span className="font-bold text-[#064E3B]">{channel}</span>
+                  </div>
+                  <div className="bg-white/90 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+                    <span className="block text-slate-500">
+                      {getText(lang, 'ትራንዛክሽን (FT / ID)', 'FT / Transaction ID')}
+                    </span>
+                    <span className="font-mono font-bold text-[#064E3B] break-all">
+                      {txIdInput.trim() || getText(lang, 'አልተነበበም', 'Missing')}
+                    </span>
+                  </div>
+                  <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                    <span className="block text-slate-500">
+                      {getText(lang, 'ቀን', 'Date')}
+                    </span>
+                    <span className="font-mono font-bold text-slate-900">
+                      {payDate}
+                    </span>
+                  </div>
+                  <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                    <span className="block text-slate-500">
+                      {getText(lang, 'የከፋይ ስም', 'Payer')}
+                    </span>
+                    <span className="font-semibold text-slate-900 truncate block">
+                      {payerNameInput.trim() || getText(lang, 'አልተነበበም', 'Not detected')}
+                    </span>
+                  </div>
+                  <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                    <span className="block text-slate-500">
+                      {getText(lang, 'የተከፋይ ስም', 'Payee')}
+                    </span>
+                    <span className="font-semibold text-slate-900 truncate block">
+                      {payeeNameInput.trim() ||
+                        extractedPayeeAccount ||
+                        getText(lang, 'አልተነበበም', 'Not detected')}
+                    </span>
+                  </div>
+                  <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                    <span className="block text-slate-500">
+                      {getText(lang, 'የደረሰኝ መጠን', 'Receipt Amount')}
+                    </span>
+                    <span className="font-mono font-bold text-[#047857]">
+                      {extractedAmount
+                        ? formatETB(extractedAmount, lang)
+                        : formatETB(computedPayAmount, lang)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {showManualReceiptFields && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-1">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    {getText(lang, 'ባንክ', 'Bank')}
+                  </label>
+                  <select
+                    value={channel}
+                    onChange={(e) =>
+                      setChannel(e.target.value as PaymentReceipt['channel'])
+                    }
+                    className="w-full px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-[#064E3B]"
+                  >
+                    <option value="CBE">CBE</option>
+                    <option value="Coop">Coop</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    {getText(lang, 'ትራንዛክሽን ID / FT *', 'Transaction ID / FT *')}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={txIdInput}
+                    onChange={(e) => {
+                      setTxIdInput(e.target.value);
+                      setPayError('');
+                    }}
+                    placeholder="FT..."
+                    className={`w-full px-3 py-2 text-xs font-mono font-bold border rounded-lg bg-white ${
+                      liveDuplicate.isDuplicate
+                        ? 'border-red-500 text-red-700'
+                        : 'border-slate-300 text-slate-900'
+                    }`}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    {getText(lang, 'የክፍያ ቀን', 'Date')}
+                  </label>
+                  <input
+                    type="date"
+                    value={payDate}
+                    onChange={(e) => setPayDate(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    {getText(lang, 'የከፋይ ስም', 'Payer Name')}
+                  </label>
+                  <input
+                    type="text"
+                    value={payerNameInput}
+                    onChange={(e) => setPayerNameInput(e.target.value)}
+                    placeholder={currentUser.fullNameEn}
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    {getText(lang, 'የተከፋይ ስም', 'Payee Name')}
+                  </label>
+                  <input
+                    type="text"
+                    value={payeeNameInput}
+                    onChange={(e) => setPayeeNameInput(e.target.value)}
+                    placeholder={cbeAccountName}
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* 3. Payment Types Checklist (Auto-filled from Receipt Amount, editable anytime) */}
+            <div className="space-y-2.5 pt-1 border-t border-slate-100">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-bold text-[#064E3B]">
+                    {getText(
+                      lang,
+                      'የክፍያ አይነቶች ዝርዝር (Checklist)',
+                      'Payment Types Checklist'
+                    )}
+                  </p>
+                  {autoAllocatedByReceipt && receiptDataUrl && (
+                    <span className="px-2 py-0.5 bg-emerald-100 text-[#047857] text-[10px] font-bold rounded-md">
+                      {getText(lang, 'ከደረሰኙ በራስ-ሰር ተሞልቷል', 'Auto-filled from receipt')}
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-center gap-3">
                   {dueCategoriesCount > 1 && (
                     <button
                       type="button"
-                      onClick={selectAllDueTypes}
+                      onClick={() => {
+                        setAutoAllocatedByReceipt(false);
+                        selectAllDueTypes();
+                      }}
                       className="text-xs font-bold text-[#047857] hover:underline cursor-pointer"
                     >
                       {getText(lang, 'ያልተከፈሉትን ሁሉ ምረጥ', 'Select All Due')}
@@ -1507,6 +1898,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                       onClick={() => {
                         setSelectedPayTypes([]);
                         setItemCustomAmounts({});
+                        setAutoAllocatedByReceipt(false);
                         setPayError('');
                       }}
                       className="text-xs font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
@@ -1553,7 +1945,10 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                           <input
                             type="checkbox"
                             checked={isSelected}
-                            onChange={() => togglePayType(pt)}
+                            onChange={() => {
+                              setAutoAllocatedByReceipt(false);
+                              togglePayType(pt);
+                            }}
                             className="w-4 h-4 accent-[#064E3B] rounded cursor-pointer shrink-0"
                           />
                           <span className="text-xs sm:text-sm font-bold text-[#064E3B] truncate">
@@ -1578,6 +1973,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                               value={currentInputVal}
                               onChange={(e) => {
                                 const val = e.target.value;
+                                setAutoAllocatedByReceipt(false);
                                 setItemCustomAmounts((prev) => ({
                                   ...prev,
                                   [pt]: val,
@@ -1605,6 +2001,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                             value={validFromMonth}
                             onChange={(e) => {
                               const nextFrom = e.target.value;
+                              setAutoAllocatedByReceipt(false);
                               setFromMonthKey(nextFrom);
                               if (!toMonthKey || compareEcMonthKeys(toMonthKey, nextFrom) < 0) {
                                 setToMonthKey(nextFrom);
@@ -1632,6 +2029,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                             aria-label={getText(lang, 'እስከ ወር', 'To Month')}
                             value={validToMonth}
                             onChange={(e) => {
+                              setAutoAllocatedByReceipt(false);
                               setToMonthKey(e.target.value);
                               setItemCustomAmounts((prev) => {
                                 const copy = { ...prev };
@@ -1659,6 +2057,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                           <select
                             value={selectedSpecialId}
                             onChange={(e) => {
+                              setAutoAllocatedByReceipt(false);
                               setSelectedSpecialId(e.target.value);
                               setItemCustomAmounts((prev) => {
                                 const copy = { ...prev };
@@ -1685,469 +2084,178 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                   );
                 })}
               </div>
+            </div>
 
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-                <div className="flex items-baseline gap-2">
-                  <span className="text-xs font-semibold text-slate-600">
+            {/* 4. Automatic 5-Point Verification Checklist */}
+            {receiptConsistency && (
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">
+                <p className="font-bold text-[#064E3B]">
+                  {getText(
+                    lang,
+                    'የደረሰኝ ራስ-ሰር ማረጋገጫ (5 ነጥቦች)',
+                    'Automatic 5-Point Receipt Check'
+                  )}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px]">
+                  <div className="flex items-center gap-1.5">
+                    {receiptConsistency.hasPayerName ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {getText(lang, 'ከፋይ:', 'Payer:')}{' '}
+                      <strong>
+                        {payerNameInput.trim() ||
+                          extractedName ||
+                          getText(lang, 'አልተነበበም', 'Not detected')}
+                      </strong>
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {receiptConsistency.payeeMatchesEdir === false ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                    ) : receiptConsistency.hasPayeeName ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {getText(lang, 'ተከፋይ:', 'Payee:')}{' '}
+                      <strong>
+                        {payeeNameInput.trim() ||
+                          extractedPayeeName ||
+                          extractedPayeeAccount ||
+                          getText(lang, 'አልተነበበም', 'Not detected')}
+                      </strong>
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {liveDuplicate.isDuplicate ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                    ) : receiptConsistency.hasTransactionId ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    )}
+                    <span className="truncate font-mono">
+                      FT / ID:{' '}
+                      <strong>
+                        {txIdInput.trim() ||
+                          extractedTxId ||
+                          getText(lang, 'ያስፈልጋል', 'Required')}
+                      </strong>
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {receiptConsistency.hasPaymentDate ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    )}
+                    <span className="font-mono">
+                      {getText(lang, 'ቀን:', 'Date:')}{' '}
+                      <strong>{extractedPaymentDate || payDate}</strong>
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 sm:col-span-2">
+                    {receiptConsistency.amountMatchesSelected === false ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    ) : receiptConsistency.amountMatchesSelected === true ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    )}
+                    <span className="font-mono">
+                      {getText(lang, 'መጠን:', 'Amount:')}{' '}
+                      <strong>
+                        {extractedAmount
+                          ? `${formatETB(extractedAmount, lang)} (${
+                              receiptConsistency.amountMatchesSelected
+                                ? getText(lang, 'ከተመረጠው ጋር ይስማማል', 'Matches checklist')
+                                : getText(
+                                    lang,
+                                    `ከተመረጠው (${formatETB(computedPayAmount, lang)}) ይለያል`,
+                                    `Differs from ${formatETB(computedPayAmount, lang)}`
+                                  )
+                            })`
+                          : formatETB(computedPayAmount, lang)}
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+                {receiptConsistency.payeeMatchesEdir === false && (
+                  <p className="text-[11px] font-semibold text-red-700">
                     {getText(
                       lang,
-                      `የተመረጡ (${orderedSelectedTypes.length}) · ጠቅላላ:`,
-                      `Selected (${orderedSelectedTypes.length}) · Total:`
+                      'ማሳሰቢያ፡ በደረሰኙ ላይ የተነበበው የተከፋይ ስም/ሂሳብ ከዕድሩ ስም ወይም የባንክ ሂሳብ ጋር አይመሳሰልም፤ እባክዎ ትክክለኛ ደረሰኝ መሆኑን ያረጋግጡ።',
+                      'Warning: The extracted Payee name/account does not match the Edir account. Please verify this is the right receipt.'
                     )}
-                  </span>
-                  <span className="text-lg font-mono font-bold tabular-nums text-[#064E3B]">
-                    {formatETB(computedPayAmount, lang)}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPayError('');
-                    setPayFeedback('');
-                    if (!validateSelectionForAttach()) return;
-                    setPayStep('attach');
-                  }}
-                  className="inline-flex items-center justify-center gap-2 px-6 py-2.5 bg-[#064E3B] hover:bg-[#047857] text-white text-sm font-bold rounded-lg cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <span>
-                    {computedPayAmount > 0
-                      ? getText(
-                          lang,
-                          `ክፈል (${formatETB(computedPayAmount, 'am')})`,
-                          `Pay (${formatETB(computedPayAmount, 'en')})`
-                        )
-                      : getText(lang, 'ክፈል / Pay', 'Pay')}
-                  </span>
-                </button>
-              </div>
-            </section>
-          )}
-
-          {/* STEP 2: RECEIPT ATTACHMENT SCREEN */}
-          {payStep === 'attach' && (
-            <form
-              onSubmit={submitPayment}
-              className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
-            >
-              <div className="flex items-start sm:items-center justify-between gap-3 pb-3 border-b border-slate-100 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5 font-bold text-[#064E3B]">
-                  <span>
-                    {selectedLineItems
-                      .map(
-                        (it) =>
-                          `${formatReceiptCategoryLabel(it.paymentType, lang)} (${formatETB(it.amount, lang)})`
-                      )
-                      .join(' + ')}
-                  </span>
-                  <span aria-hidden="true" className="text-slate-400">·</span>
-                  <span className="font-mono text-sm text-[#047857] tabular-nums">
-                    {formatETB(computedPayAmount, lang)}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPayError('');
-                    setPayStep('lov');
-                  }}
-                  className="inline-flex items-center gap-1 text-xs font-bold text-slate-600 hover:text-[#064E3B] cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>{getText(lang, 'ተመለስ', 'Back')}</span>
-                </button>
-              </div>
-
-              <div>
-                <input
-                  ref={receiptInputRef}
-                  type="file"
-                  accept="image/*,.pdf"
-                  onChange={handleReceiptFileChange}
-                  className="sr-only"
-                />
-                <button
-                  type="button"
-                  onClick={() => receiptInputRef.current?.click()}
-                  className={`w-full inline-flex items-center justify-center gap-2 px-4 py-4 text-xs sm:text-sm font-bold rounded-xl border-2 cursor-pointer transition-colors ${
-                    receiptDataUrl
-                      ? 'bg-[#047857]/10 border-[#047857] text-[#064E3B]'
-                      : 'bg-slate-50 hover:bg-slate-100 border-dashed border-[#D97706] text-[#064E3B]'
-                  }`}
-                >
-                  {uploadingReceipt || extractingReceipt ? (
-                    <Loader2 className="w-4 h-4 text-[#D97706] animate-spin shrink-0" />
-                  ) : receiptDataUrl ? (
-                    <FileCheck2 className="w-4 h-4 text-[#047857] shrink-0" />
-                  ) : (
-                    <Upload className="w-4 h-4 text-[#047857] shrink-0" />
-                  )}
-                  <span className="truncate">
-                    {uploadingReceipt
-                      ? getText(lang, 'ደረሰኝ በመጫን ላይ...', 'Uploading receipt...')
-                      : extractingReceipt
-                      ? getText(lang, 'ከደረሰኙ ላይ መረጃ በራስ-ሰር በማንበብ ላይ...', 'Auto-reading receipt details...')
-                      : receiptFileName && receiptDataUrl
-                      ? `${receiptFileName} (${getText(lang, 'ተያይዟል', 'Attached')})`
-                      : getText(
-                          lang,
-                          'ደረሰኝ አታች ያድርጉ (Image / PDF) — መረጃው በራስ-ሰር ይሞላል *',
-                          'Attach Receipt (Image / PDF) — Auto-fills details *'
-                        )}
-                  </span>
-                </button>
-                {extractionStatus && (
-                  <p
-                    className={`mt-2 text-xs font-medium ${
-                      extractionStatus.type === 'success'
-                        ? 'text-[#047857]'
-                        : 'text-amber-700'
-                    }`}
-                  >
-                    {extractionStatus.text}
                   </p>
                 )}
               </div>
+            )}
 
-              {/* Auto-Filled Receipt Summary Bar + Optional Manual Edit Toggle */}
-              {receiptDataUrl && !uploadingReceipt && !extractingReceipt && (
-                <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-3.5 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-[#064E3B] inline-flex items-center gap-1.5">
-                      <CheckCircle2 className="w-4 h-4 text-[#047857] shrink-0" />
-                      {getText(
+            {liveDuplicate.isDuplicate && (
+              <div className="p-3 bg-red-50 border border-red-300 rounded-lg text-xs text-red-800 font-bold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+                <span>
+                  {liveDuplicate.reason === 'file_hash'
+                    ? getText(
                         lang,
-                        'በራስ-ሰር የተሞሉ የደረሰኝ መረጃዎች',
-                        'Auto-Filled Receipt Details'
-                      )}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      {extractedAmount &&
-                        extractedAmount > 0 &&
-                        orderedSelectedTypes.length === 1 &&
-                        Math.abs(extractedAmount - computedPayAmount) > 0.5 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const onlyPt = orderedSelectedTypes[0];
-                              setItemCustomAmounts((prev) => ({
-                                ...prev,
-                                [onlyPt]: String(extractedAmount),
-                              }));
-                            }}
-                            className="px-2.5 py-1 bg-[#D97706] hover:bg-[#b45309] text-white text-[11px] font-bold rounded-lg cursor-pointer"
-                          >
-                            {getText(
-                              lang,
-                              `መጠኑን ወደ ${formatETB(extractedAmount, 'am')} አስተካክል`,
-                              `Use ${formatETB(extractedAmount, 'en')}`
-                            )}
-                          </button>
-                        )}
-                      <button
-                        type="button"
-                        onClick={() => setShowManualReceiptFields((v) => !v)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-slate-50 border border-slate-300 text-[#064E3B] text-[11px] font-bold rounded-lg cursor-pointer"
-                      >
-                        <Pencil className="w-3 h-3" />
-                        <span>
-                          {showManualReceiptFields
-                            ? getText(lang, 'አስተካክል ዝጋ', 'Hide Edit')
-                            : getText(lang, 'መረጃ አስተካክል', 'Edit Details')}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px]">
-                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                      <span className="block text-slate-500">
-                        {getText(lang, 'ባንክ', 'Bank')}
-                      </span>
-                      <span className="font-bold text-[#064E3B]">{channel}</span>
-                    </div>
-                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                      <span className="block text-slate-500">
-                        {getText(lang, 'ትራንዛክሽን ID', 'Transaction ID')}
-                      </span>
-                      <span className="font-mono font-bold text-slate-900 break-all">
-                        {txIdInput.trim() || getText(lang, 'አልተነበበም', 'Missing')}
-                      </span>
-                    </div>
-                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                      <span className="block text-slate-500">
-                        {getText(lang, 'ቀን', 'Date')}
-                      </span>
-                      <span className="font-mono font-bold text-slate-900">
-                        {payDate}
-                      </span>
-                    </div>
-                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                      <span className="block text-slate-500">
-                        {getText(lang, 'የከፋይ ስም', 'Payer')}
-                      </span>
-                      <span className="font-semibold text-slate-900 truncate block">
-                        {payerNameInput.trim() || getText(lang, 'አልተነበበም', 'Not detected')}
-                      </span>
-                    </div>
-                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                      <span className="block text-slate-500">
-                        {getText(lang, 'የተከፋይ ስም', 'Payee')}
-                      </span>
-                      <span className="font-semibold text-slate-900 truncate block">
-                        {payeeNameInput.trim() ||
-                          extractedPayeeAccount ||
-                          getText(lang, 'አልተነበበም', 'Not detected')}
-                      </span>
-                    </div>
-                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                      <span className="block text-slate-500">
-                        {getText(lang, 'የደረሰኝ መጠን', 'Receipt Amount')}
-                      </span>
-                      <span className="font-mono font-bold text-[#047857]">
-                        {extractedAmount
-                          ? formatETB(extractedAmount, lang)
-                          : formatETB(computedPayAmount, lang)}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {showManualReceiptFields && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-1">
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                      {getText(lang, 'ባንክ', 'Bank')}
-                    </label>
-                    <select
-                      value={channel}
-                      onChange={(e) =>
-                        setChannel(e.target.value as PaymentReceipt['channel'])
-                      }
-                      className="w-full px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-[#064E3B]"
-                    >
-                      <option value="CBE">CBE</option>
-                      <option value="Coop">Coop</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                      {getText(lang, 'ትራንዛክሽን ID / ሪፈረንስ *', 'Transaction ID / Reference *')}
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={txIdInput}
-                      onChange={(e) => {
-                        setTxIdInput(e.target.value);
-                        setPayError('');
-                      }}
-                      placeholder="FT..."
-                      className={`w-full px-3 py-2 text-xs font-mono font-bold border rounded-lg bg-white ${
-                        liveDuplicate.isDuplicate
-                          ? 'border-red-500 text-red-700'
-                          : 'border-slate-300 text-slate-900'
-                      }`}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                      {getText(lang, 'የክፍያ ቀን', 'Date')}
-                    </label>
-                    <input
-                      type="date"
-                      value={payDate}
-                      onChange={(e) => setPayDate(e.target.value)}
-                      className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                      {getText(lang, 'የከፋይ ስም', 'Payer Name')}
-                    </label>
-                    <input
-                      type="text"
-                      value={payerNameInput}
-                      onChange={(e) => setPayerNameInput(e.target.value)}
-                      placeholder={currentUser.fullNameEn}
-                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                      {getText(lang, 'የተከፋይ ስም', 'Payee Name')}
-                    </label>
-                    <input
-                      type="text"
-                      value={payeeNameInput}
-                      onChange={(e) => setPayeeNameInput(e.target.value)}
-                      placeholder={cbeAccountName}
-                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
-                    />
-                  </div>
-                </div>
-              )}
-
-              {receiptConsistency && (
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">
-                  <p className="font-bold text-[#064E3B]">
-                    {getText(
-                      lang,
-                      'የደረሰኝ ራስ-ሰር ማረጋገጫ (5 ነጥቦች)',
-                      'Automatic 5-Point Receipt Check'
-                    )}
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px]">
-                    <div className="flex items-center gap-1.5">
-                      {receiptConsistency.hasPayerName ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-                      ) : (
-                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                      )}
-                      <span className="truncate">
-                        {getText(lang, 'ከፋይ:', 'Payer:')}{' '}
-                        <strong>
-                          {payerNameInput.trim() ||
-                            extractedName ||
-                            getText(lang, 'አልተነበበም', 'Not detected')}
-                        </strong>
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      {receiptConsistency.payeeMatchesEdir === false ? (
-                        <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
-                      ) : receiptConsistency.hasPayeeName ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-                      ) : (
-                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                      )}
-                      <span className="truncate">
-                        {getText(lang, 'ተከፋይ:', 'Payee:')}{' '}
-                        <strong>
-                          {payeeNameInput.trim() ||
-                            extractedPayeeName ||
-                            extractedPayeeAccount ||
-                            getText(lang, 'አልተነበበም', 'Not detected')}
-                        </strong>
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      {liveDuplicate.isDuplicate ? (
-                        <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
-                      ) : receiptConsistency.hasTransactionId ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-                      ) : (
-                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                      )}
-                      <span className="truncate font-mono">
-                        ID/Ref:{' '}
-                        <strong>
-                          {txIdInput.trim() ||
-                            extractedTxId ||
-                            getText(lang, 'ያስፈልጋል', 'Required')}
-                        </strong>
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      {receiptConsistency.hasPaymentDate ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-                      ) : (
-                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                      )}
-                      <span className="font-mono">
-                        {getText(lang, 'ቀን:', 'Date:')}{' '}
-                        <strong>{extractedPaymentDate || payDate}</strong>
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 sm:col-span-2">
-                      {receiptConsistency.amountMatchesSelected === false ? (
-                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                      ) : receiptConsistency.amountMatchesSelected === true ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-                      ) : (
-                        <AlertCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      )}
-                      <span className="font-mono">
-                        {getText(lang, 'መጠን:', 'Amount:')}{' '}
-                        <strong>
-                          {extractedAmount
-                            ? `${formatETB(extractedAmount, lang)} (${
-                                receiptConsistency.amountMatchesSelected
-                                  ? getText(lang, 'ከተመረጠው ጋር ይስማማል', 'Matches total')
-                                  : getText(
-                                      lang,
-                                      `ከተመረጠው (${formatETB(computedPayAmount, lang)}) ይለያል`,
-                                      `Differs from ${formatETB(computedPayAmount, lang)}`
-                                    )
-                              })`
-                            : formatETB(computedPayAmount, lang)}
-                        </strong>
-                      </span>
-                    </div>
-                  </div>
-                  {receiptConsistency.payeeMatchesEdir === false && (
-                    <p className="text-[11px] font-semibold text-red-700">
-                      {getText(
+                        'ተመሳሳይ የደረሰኝ ፋይል ቀደም ብሎ ገብቷል።',
+                        'Duplicate receipt file detected.'
+                      )
+                    : liveDuplicate.reason === 'receipt_fingerprint'
+                    ? getText(
                         lang,
-                        'ማሳሰቢያ፡ በደረሰኙ ላይ የተነበበው የተከፋይ ስም/ሂሳብ ከዕድሩ ስም ወይም የባንክ ሂሳብ ጋር አይመሳሰልም፤ እባክዎ ትክክለኛ ደረሰኝ መሆኑን ያረጋግጡ።',
-                        'Warning: The extracted Payee name/account does not match the Edir account. Please verify this is the right receipt.'
+                        'ተመሳሳይ የደረሰኝ መረጃ (ከፋይ፣ ተከፋይ፣ ቀን እና መጠን) ቀደም ብሎ ተመዝግቧል።',
+                        'Duplicate receipt detected (matching payer, payee, date, and amount).'
+                      )
+                    : getText(
+                        lang,
+                        `ይህ ትራንዛክሽን ID (${liveDuplicate.matchedValue || txIdInput.trim()}) ቀደም ብሎ ተመዝግቧል።`,
+                        `Duplicate Transaction ID (${liveDuplicate.matchedValue || txIdInput.trim()}) detected.`
                       )}
-                    </p>
-                  )}
-                </div>
-              )}
-
-              {liveDuplicate.isDuplicate && (
-                <div className="p-3 bg-red-50 border border-red-300 rounded-lg text-xs text-red-800 font-bold flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
-                  <span>
-                    {liveDuplicate.reason === 'file_hash'
-                      ? getText(
-                          lang,
-                          'ተመሳሳይ የደረሰኝ ፋይል ቀደም ብሎ ገብቷል።',
-                          'Duplicate receipt file detected.'
-                        )
-                      : liveDuplicate.reason === 'receipt_fingerprint'
-                      ? getText(
-                          lang,
-                          'ተመሳሳይ የደረሰኝ መረጃ (ከፋይ፣ ተከፋይ፣ ቀን እና መጠን) ቀደም ብሎ ተመዝግቧል።',
-                          'Duplicate receipt detected (matching payer, payee, date, and amount).'
-                        )
-                      : getText(
-                          lang,
-                          `ይህ ትራንዛክሽን ID (${liveDuplicate.matchedValue || txIdInput.trim()}) ቀደም ብሎ ተመዝግቧል።`,
-                          `Duplicate Transaction ID (${liveDuplicate.matchedValue || txIdInput.trim()}) detected.`
-                        )}
-                  </span>
-                </div>
-              )}
-
-              <div className="flex justify-end pt-2 border-t border-slate-100">
-                <button
-                  type="submit"
-                  disabled={
-                    computedPayAmount <= 0 ||
-                    uploadingReceipt ||
-                    extractingReceipt ||
-                    liveDuplicate.isDuplicate
-                  }
-                  className="inline-flex items-center justify-center gap-2 px-6 py-2.5 bg-[#064E3B] hover:bg-[#047857] text-white text-sm font-bold rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  <Send className="w-4 h-4 text-[#F59E0B]" />
-                  <span>{getText(lang, 'ደረሰኝ ላክ', 'Submit Receipt')}</span>
-                </button>
+                </span>
               </div>
-            </form>
-          )}
+            )}
+
+            {/* 5. Total & Submit Footer */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-slate-100">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <span className="text-xs font-semibold text-slate-600">
+                  {getText(
+                    lang,
+                    `የተመረጡ (${orderedSelectedTypes.length}) · ጠቅላላ:`,
+                    `Selected (${orderedSelectedTypes.length}) · Total:`
+                  )}
+                </span>
+                <span className="text-lg font-mono font-bold tabular-nums text-[#064E3B]">
+                  {formatETB(computedPayAmount, lang)}
+                </span>
+              </div>
+
+              <button
+                type="submit"
+                disabled={
+                  computedPayAmount <= 0 ||
+                  !receiptDataUrl ||
+                  uploadingReceipt ||
+                  extractingReceipt ||
+                  liveDuplicate.isDuplicate
+                }
+                className="inline-flex items-center justify-center gap-2 px-6 py-2.5 bg-[#064E3B] hover:bg-[#047857] text-white text-sm font-bold rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Send className="w-4 h-4 text-[#F59E0B]" />
+                <span>{getText(lang, 'ደረሰኝ ላክ', 'Submit Receipt')}</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

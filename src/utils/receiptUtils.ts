@@ -352,7 +352,7 @@ function extractTransactionIdFromQrText(qrText: string): string | undefined {
       for (const k of paramKeys) {
         const val = url.searchParams.get(k);
         if (val && val.trim().length >= 5) {
-          const ftMatch = val.match(/\b(FT[A-Z0-9]{8,14})/i);
+          const ftMatch = val.match(/\b(FT[A-Z0-9]{6,22})/i);
           if (ftMatch) return ftMatch[1].toUpperCase();
           return val.trim();
         }
@@ -363,7 +363,7 @@ function extractTransactionIdFromQrText(qrText: string): string | undefined {
   }
 
   // 2. Ethiopian bank FT / TT / COOP / Reference patterns inside QR payload
-  const ftMatch = clean.match(/\b(FT[A-Z0-9]{8,16})\b/i);
+  const ftMatch = clean.match(/\b(FT[A-Z0-9]{6,22})\b/i);
   if (ftMatch) return ftMatch[1].toUpperCase();
 
   const labeledMatch = clean.match(
@@ -375,6 +375,37 @@ function extractTransactionIdFromQrText(qrText: string): string | undefined {
     return clean.toUpperCase();
   }
 
+  return undefined;
+}
+
+function scanQrMultiRegion(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number
+): string | undefined {
+  const regions: [number, number, number, number][] = [
+    [0, 0, width, height], // Full image
+    [0, Math.floor(height * 0.45), width, Math.ceil(height * 0.55)], // Bottom half
+    [Math.floor(width * 0.1), Math.floor(height * 0.2), Math.ceil(width * 0.8), Math.ceil(height * 0.6)], // Center
+    [Math.floor(width * 0.45), Math.floor(height * 0.45), Math.ceil(width * 0.55), Math.ceil(height * 0.55)], // Bottom-right
+    [Math.floor(width * 0.45), 0, Math.ceil(width * 0.55), Math.ceil(height * 0.5)], // Top-right
+    [0, Math.floor(height * 0.5), Math.ceil(width * 0.55), Math.ceil(height * 0.5)], // Bottom-left
+  ];
+
+  for (const [x, y, w, h] of regions) {
+    if (w < 32 || h < 32) continue;
+    try {
+      const imgData = ctx.getImageData(x, y, w, h);
+      const decoded = jsQR(imgData.data, w, h, {
+        inversionAttempts: 'attemptBoth',
+      });
+      if (decoded?.data && decoded.data.trim()) {
+        return decoded.data.trim();
+      }
+    } catch {
+      // Continue trying remaining regions
+    }
+  }
   return undefined;
 }
 
@@ -447,9 +478,9 @@ function extractFallbackDetailsFromPdfBytes(buffer: ArrayBuffer): FallbackReceip
       details.bankChannel = 'Coop';
     }
 
-    const ftMatch = text.match(/\b(FT[A-Z0-9]{8,14})\b/);
+    const ftMatch = text.match(/\b(FT[A-Z0-9]{6,22})\b/i);
     if (ftMatch) {
-      details.transactionId = ftMatch[1];
+      details.transactionId = ftMatch[1].toUpperCase();
     } else {
       const refMatch = text.match(
         /(?:Transaction\s*ID|Reference\s*No\.?|Ref\s*No\.?|Receipt\s*No\.?)\s*[:#-]?\s*([A-Z0-9-]{6,24})/i
@@ -542,17 +573,10 @@ async function prepareReceiptPayload(file: File): Promise<{
 
       if (ctx) {
         ctx.drawImage(img, 0, 0, width, height);
-        try {
-          const imgData = ctx.getImageData(0, 0, width, height);
-          const decoded = jsQR(imgData.data, width, height, {
-            inversionAttempts: 'attemptBoth',
-          });
-          if (decoded?.data) {
-            qrHint = decoded.data.trim();
-            qrDetails = extractFallbackDetailsFromQrText(qrHint);
-          }
-        } catch {
-          // QR decode unavailable or blocked; continue with OCR
+        const decodedText = scanQrMultiRegion(ctx, width, height);
+        if (decodedText) {
+          qrHint = decodedText;
+          qrDetails = extractFallbackDetailsFromQrText(qrHint);
         }
 
         // Keep original high-clarity pixels if file is reasonably sized; only compress oversized camera photos
