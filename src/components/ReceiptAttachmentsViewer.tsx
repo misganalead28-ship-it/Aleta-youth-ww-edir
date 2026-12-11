@@ -26,58 +26,8 @@ export const ReceiptAttachmentsViewer: React.FC<ReceiptAttachmentsViewerProps> =
   const [previewItem, setPreviewItem] = useState<ReceiptAttachmentItem | null>(null);
   const attachments = getReceiptAttachments(receipt);
 
-  const derivedReceiptTotal =
-    typeof receipt.receiptTotalAmount === 'number' && receipt.receiptTotalAmount > 0
-      ? receipt.receiptTotalAmount
-      : attachments.reduce((s, a) => s + (a.receiptTotalAmount || 0), 0);
-
-  const derivedCommission =
-    typeof receipt.bankCommissionAmount === 'number' && receipt.bankCommissionAmount >= 0
-      ? receipt.bankCommissionAmount
-      : derivedReceiptTotal > receipt.amount
-      ? Math.round((derivedReceiptTotal - receipt.amount) * 100) / 100
-      : attachments.reduce((s, a) => s + (a.bankCommission || 0), 0);
-
   return (
     <div className="space-y-3">
-      {/* Payment & Bank Commission Breakdown Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs">
-        <div>
-          <span className="text-[11px] text-slate-500 block">
-            {getText(
-              lang,
-              'ወደ ዕድር የሚገባ ክፍያ (ያለ ኮሚሽን)',
-              'Credited Edir Payment (Excl. Commission)'
-            )}
-          </span>
-          <span className="font-mono font-bold text-sm text-[#064E3B] tabular-nums">
-            {formatETB(receipt.amount, lang)}
-          </span>
-        </div>
-        <div>
-          <span className="text-[11px] text-slate-500 block">
-            {getText(
-              lang,
-              'በደረሰኝ ላይ ያለ ጠቅላላ (ኮሚሽን ጨምሮ)',
-              'Receipt Total Paid (Incl. Commission)'
-            )}
-          </span>
-          <span className="font-mono font-bold text-sm text-slate-900 tabular-nums">
-            {derivedReceiptTotal > 0
-              ? formatETB(derivedReceiptTotal, lang)
-              : formatETB(receipt.amount + derivedCommission, lang)}
-          </span>
-        </div>
-        <div>
-          <span className="text-[11px] text-slate-500 block">
-            {getText(lang, 'የባንክ ኮሚሽን ልዩነት', 'Bank Commission Difference')}
-          </span>
-          <span className="font-mono font-bold text-sm text-[#D97706] tabular-nums">
-            {formatETB(derivedCommission, lang)}
-          </span>
-        </div>
-      </div>
-
       {/* Attached Receipts Header */}
       <div className="flex items-center justify-between text-xs">
         <span className="inline-flex items-center gap-1.5 font-bold text-[#064E3B]">
@@ -126,6 +76,11 @@ export const ReceiptAttachmentsViewer: React.FC<ReceiptAttachmentsViewerProps> =
                       </span>
                       <span>FT/Ref: {att.referenceNumber || att.extractedTransactionId || '-'}</span>
                       <span>{att.paymentDate || att.extractedPaymentDate || '-'}</span>
+                      {typeof att.receiptTotalAmount === 'number' && att.receiptTotalAmount > 0 && (
+                        <span className="font-semibold text-[#064E3B]">
+                          {formatETB(att.receiptTotalAmount, lang)}
+                        </span>
+                      )}
                     </p>
                   </div>
                   {att.dataUrl && (
@@ -147,28 +102,6 @@ export const ReceiptAttachmentsViewer: React.FC<ReceiptAttachmentsViewerProps> =
                         <Download className="w-3 h-3" />
                       </a>
                     </div>
-                  )}
-                </div>
-
-                {/* Extracted numbers & names per attachment */}
-                <div className="flex flex-wrap gap-1.5 text-[11px] font-mono">
-                  {typeof att.receiptTotalAmount === 'number' && att.receiptTotalAmount > 0 && (
-                    <span className="px-2 py-0.5 bg-slate-100 text-slate-800 rounded">
-                      {getText(lang, 'ደረሰኝ፡ ', 'Receipt: ')}
-                      {formatETB(att.receiptTotalAmount, lang)}
-                    </span>
-                  )}
-                  {typeof att.transferredAmount === 'number' && att.transferredAmount > 0 && (
-                    <span className="px-2 py-0.5 bg-emerald-50 text-[#064E3B] rounded">
-                      {getText(lang, 'የተላለፈ፡ ', 'Net: ')}
-                      {formatETB(att.transferredAmount, lang)}
-                    </span>
-                  )}
-                  {typeof att.bankCommission === 'number' && att.bankCommission > 0 && (
-                    <span className="px-2 py-0.5 bg-amber-50 text-[#D97706] rounded">
-                      {getText(lang, 'ኮሚሽን፡ ', 'Fee: ')}
-                      {formatETB(att.bankCommission, lang)}
-                    </span>
                   )}
                 </div>
 

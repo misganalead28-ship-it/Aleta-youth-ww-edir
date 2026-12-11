@@ -235,32 +235,26 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
       {/* 1. VERIFY MEMBER PAYMENT RECEIPTS */}
       {tab === 'verify_receipts' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 no-print">
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs text-slate-500">
-                {getText(lang, 'ማረጋገጫ የሚጠብቁ ደረሰኞች', 'Pending Receipt Verifications')}
-              </p>
-              <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#D97706]">
-                {pendingReceipts.length}
-              </p>
+          {receiptsSubView === 'pending_queue' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 no-print">
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs text-slate-500">
+                  {getText(lang, 'ማረጋገጫ የሚጠብቁ ደረሰኞች', 'Pending Receipt Verifications')}
+                </p>
+                <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#D97706]">
+                  {pendingReceipts.length}
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs text-slate-500">
+                  {getText(lang, 'ጠቅላላ የባንክ ባላንስ (በመዝገብ የተሰበሰበ ጨምሮ)', 'Total Bank Balance (Incl. Ledger)')}
+                </p>
+                <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#064E3B]">
+                  {formatETB(treasury.systemCalculatedCashBalance, lang)}
+                </p>
+              </div>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs text-slate-500">
-                {getText(lang, 'የተረጋገጡ እና ስቴትመንት የገቡ ክፍያዎች', 'Total Statement Verified Inflow')}
-              </p>
-              <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#047857]">
-                {formatETB(treasury.totalVerifiedInflow, lang)}
-              </p>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs text-slate-500">
-                {getText(lang, 'ጠቅላላ የባንክ ባላንስ (በመዝገብ የተሰበሰበ ጨምሮ)', 'Total Bank Balance (Incl. Ledger)')}
-              </p>
-              <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#064E3B]">
-                {formatETB(treasury.systemCalculatedCashBalance, lang)}
-              </p>
-            </div>
-          </div>
+          )}
 
           {/* Sub-view switcher: Pending Queue vs Authorized Statement */}
           <div className="inline-flex bg-white border border-slate-200 rounded-xl p-1 gap-1 no-print">
@@ -549,13 +543,6 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                                 <span className="font-mono text-[#064E3B]">
                                   {formatETB(r.amount, lang)}
                                 </span>
-                                {typeof r.bankCommissionAmount === 'number' &&
-                                  r.bankCommissionAmount > 0 && (
-                                    <span className="ml-2 text-[11px] font-mono text-[#D97706]">
-                                      (+{formatETB(r.bankCommissionAmount, lang)}{' '}
-                                      {getText(lang, 'ኮሚሽን', 'fee')})
-                                    </span>
-                                  )}
                               </p>
                               <p className="text-xs text-slate-600 font-mono">
                                 <span className="font-sans font-bold text-[#D97706]">

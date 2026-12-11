@@ -24,8 +24,6 @@ interface FinancialStatementViewProps {
 interface StatementRow {
   receipt: PaymentReceipt;
   authorizedDate: string;
-  receiptTotal: number;
-  bankCommission: number;
   creditedAmount: number;
   runningBalance: number;
   attachmentCount: number;
@@ -35,7 +33,7 @@ interface StatementRow {
 export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
   lang,
   state,
-  titleAm = 'የተፈቀዱ ክፍያዎች ስቴትመንት (Authorized Payment Statement)',
+  titleAm = 'የተፈቀዱ ክፍያዎች ስቴትመንት (Authorized Statement)',
   titleEn = 'Authorized Payment Statement',
 }) => {
   const [search, setSearch] = useState('');
@@ -45,7 +43,6 @@ export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
 
   const statementRows = useMemo<StatementRow[]>(() => {
     const verified = state.paymentReceipts.filter((r) => r.status === 'verified');
-    // Sort chronologically ascending to compute exact running balance
     const sortedAsc = [...verified].sort((a, b) => {
       const da = a.authorizedAtVc || a.reviewedAt || a.submittedAt || a.paymentDate || '';
       const db = b.authorizedAtVc || b.reviewedAt || b.submittedAt || b.paymentDate || '';
@@ -68,23 +65,11 @@ export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
             ).join(', ') || r.referenceNumber
           : r.referenceNumber;
 
-      const receiptTotal =
-        typeof r.receiptTotalAmount === 'number' && r.receiptTotalAmount > 0
-          ? r.receiptTotalAmount
-          : atts.reduce((s, a) => s + (a.receiptTotalAmount || 0), 0) || r.amount;
-
-      const bankCommission =
-        typeof r.bankCommissionAmount === 'number' && r.bankCommissionAmount >= 0
-          ? r.bankCommissionAmount
-          : Math.max(0, Math.round((receiptTotal - r.amount) * 100) / 100);
-
       running = Math.round((running + r.amount) * 100) / 100;
 
       return {
         receipt: r,
         authorizedDate: r.authorizedAtVc || r.reviewedAt || r.submittedAt || r.paymentDate,
-        receiptTotal,
-        bankCommission,
         creditedAmount: r.amount,
         runningBalance: running,
         attachmentCount,
@@ -92,7 +77,6 @@ export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
       };
     });
 
-    // Display newest authorized entries first at the top of the statement
     return computed.reverse();
   }, [state.paymentReceipts]);
 
@@ -115,17 +99,6 @@ export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
     });
   }, [statementRows, search, dateFrom, dateTo]);
 
-  const totals = useMemo(() => {
-    return filteredRows.reduce(
-      (acc, r) => ({
-        credited: Math.round((acc.credited + r.creditedAmount) * 100) / 100,
-        commission: Math.round((acc.commission + r.bankCommission) * 100) / 100,
-        receiptGross: Math.round((acc.receiptGross + r.receiptTotal) * 100) / 100,
-      }),
-      { credited: 0, commission: 0, receiptGross: 0 }
-    );
-  }, [filteredRows]);
-
   const handleExportCsv = () => {
     downloadCsvUtf8(
       'aleta_wondo_edir_authorized_statement',
@@ -138,10 +111,8 @@ export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
         getText(lang, 'ባንክ', 'Bank'),
         getText(lang, 'FT / Ref ቁጥሮች', 'FT / Reference Nos'),
         getText(lang, 'ደረሰኞች ብዛት', 'Receipts'),
-        getText(lang, 'የደረሰኝ ጠቅላላ (ብር)', 'Receipt Total (ETB)'),
-        getText(lang, 'የባንክ ኮሚሽን (ብር)', 'Bank Commission (ETB)'),
-        getText(lang, 'ወደ ዕድር የገባ (ብር)', 'Credited Edir Amount (ETB)'),
-        getText(lang, 'ጠቅላላ ስቴትመንት ሚዛን', 'Running Balance'),
+        getText(lang, 'የተከፈለ መጠን (ብር)', 'Amount (ETB)'),
+        getText(lang, 'ጠቅላላ ሚዛን', 'Running Balance'),
         getText(lang, 'ያጸደቀው', 'Authorized By'),
       ],
       filteredRows.map((row) => [
@@ -153,8 +124,6 @@ export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
         row.receipt.channel,
         row.allRefs,
         row.attachmentCount,
-        row.receiptTotal,
-        row.bankCommission,
         row.creditedAmount,
         row.runningBalance,
         row.receipt.authorizedByVc || row.receipt.reviewedBy || '-',
@@ -164,45 +133,6 @@ export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* KPI Totals Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div className="bg-emerald-50/70 border border-[#047857]/25 rounded-xl p-4">
-          <p className="text-xs text-slate-600">
-            {getText(
-              lang,
-              'በስቴትመንት የገባ የተጣራ ክፍያ (ያለ ኮሚሽን)',
-              'Total Credited Edir Statement Inflow'
-            )}
-          </p>
-          <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-[#064E3B]">
-            {formatETB(totals.credited, lang)}
-          </p>
-        </div>
-        <div className="bg-amber-50/60 border border-[#D97706]/25 rounded-xl p-4">
-          <p className="text-xs text-slate-600">
-            {getText(lang, 'ጠቅላላ የባንክ ኮሚሽን (ተቀናሽ ያልሆነ)', 'Total Bank Commission Paid')}
-          </p>
-          <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-[#D97706]">
-            {formatETB(totals.commission, lang)}
-          </p>
-        </div>
-        <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <p className="text-xs text-slate-600">
-            {getText(
-              lang,
-              'በደረሰኞች የተከፈለ ጠቅላላ (ኮሚሽን ጨምሮ)',
-              'Gross Bank Receipt Volume'
-            )}
-          </p>
-          <p className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900">
-            {formatETB(totals.receiptGross, lang)}{' '}
-            <span className="text-xs font-normal text-slate-500">
-              ({filteredRows.length})
-            </span>
-          </p>
-        </div>
-      </div>
-
       {/* Controls */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 no-print">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -291,13 +221,7 @@ export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
                   {getText(lang, 'ባንክ እና FT / Ref', 'Bank & FT / Refs')}
                 </th>
                 <th className="py-2.5 px-3 whitespace-nowrap text-right">
-                  {getText(lang, 'የደረሰኝ ጠቅላላ', 'Receipt Total')}
-                </th>
-                <th className="py-2.5 px-3 whitespace-nowrap text-right">
-                  {getText(lang, 'የባንክ ኮሚሽን', 'Bank Fee')}
-                </th>
-                <th className="py-2.5 px-3 whitespace-nowrap text-right">
-                  {getText(lang, 'የዕድር ክፍያ (የተመዘገበ)', 'Credited Edir')}
+                  {getText(lang, 'የተከፈለ (ብር)', 'Amount (ETB)')}
                 </th>
                 <th className="py-2.5 px-3 whitespace-nowrap text-right">
                   {getText(lang, 'ሚዛን', 'Balance')}
@@ -313,7 +237,7 @@ export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
             <tbody className="divide-y divide-slate-100">
               {filteredRows.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-8 text-center text-slate-500">
+                  <td colSpan={8} className="py-8 text-center text-slate-500">
                     {getText(
                       lang,
                       'እስካሁን አውቶራይዝ ተደርጎ ስቴትመንት ላይ የተቀመጠ ክፍያ የለም።',
@@ -357,12 +281,6 @@ export const FinancialStatementView: React.FC<FinancialStatementViewProps> = ({
                       <div className="text-slate-500 truncate max-w-[180px]" title={row.allRefs}>
                         {row.allRefs}
                       </div>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-700">
-                      {formatETB(row.receiptTotal, lang)}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#D97706]">
-                      {formatETB(row.bankCommission, lang)}
                     </td>
                     <td className="py-2.5 px-3 font-mono tabular-nums text-right font-bold text-[#047857]">
                       {formatETB(row.creditedAmount, lang)}

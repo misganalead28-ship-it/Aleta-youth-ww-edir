@@ -871,32 +871,30 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
       {/* 3. VERIFY & AUTHORIZE MEMBER PAYMENT RECEIPTS */}
       {tab === 'verify_member_receipts' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 no-print">
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs text-slate-500">
-                {getText(
-                  lang,
-                  'ማረጋገጫ እና ፈቃድ የሚጠብቁ የአባላት ደረሰኞች',
-                  'Pending Member Receipts Awaiting Authorization'
-                )}
-              </p>
-              <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#D97706]">
-                {pendingReceipts.length}
-              </p>
+          {receiptsSubView === 'pending_queue' && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 no-print">
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs text-slate-500">
+                  {getText(
+                    lang,
+                    'ማረጋገጫ እና ፈቃድ የሚጠብቁ የአባላት ደረሰኞች',
+                    'Pending Member Receipts Awaiting Authorization'
+                  )}
+                </p>
+                <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#D97706]">
+                  {pendingReceipts.length}
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs text-slate-500">
+                  {getText(lang, 'የተፈቀዱ ክፍያዎች (ስቴትመንት)', 'Authorized Statement Entries')}
+                </p>
+                <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#064E3B]">
+                  {verifiedReceiptsCount}
+                </p>
+              </div>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs text-slate-500">
-                {getText(
-                  lang,
-                  'ጠቅላላ የተረጋገጠ እና ስቴትመንት ላይ የገባ ገቢ',
-                  'Total Authorized & Statement Inflow'
-                )}
-              </p>
-              <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#064E3B]">
-                {formatETB(treasury.totalVerifiedInflow, lang)}
-              </p>
-            </div>
-          </div>
+          )}
 
           {/* Sub-view switcher: Pending Queue vs Authorized Statement */}
           <div className="inline-flex bg-white border border-slate-200 rounded-xl p-1 gap-1 no-print">
@@ -1093,13 +1091,6 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
                                 <span className="font-mono text-[#064E3B] tabular-nums">
                                   {formatETB(r.amount, lang)}
                                 </span>
-                                {typeof r.bankCommissionAmount === 'number' &&
-                                  r.bankCommissionAmount > 0 && (
-                                    <span className="ml-2 text-[11px] font-mono text-[#D97706]">
-                                      (+{formatETB(r.bankCommissionAmount, lang)}{' '}
-                                      {getText(lang, 'ኮሚሽን', 'fee')})
-                                    </span>
-                                  )}
                               </p>
                               <p className="text-xs text-slate-600 font-mono">
                                 <span className="font-sans font-bold text-[#D97706]">
