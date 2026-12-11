@@ -50,6 +50,69 @@ function cleanExtractedId(val: unknown): string | undefined {
   return trimmed;
 }
 
+function normalizeExtractedDate(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed) return undefined;
+
+  // Already YYYY-MM-DD or ISO timestamp starting with YYYY-MM-DD
+  const isoMatch = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (isoMatch) {
+    const [, y, m, d] = isoMatch;
+    const mm = m.padStart(2, '0');
+    const dd = d.padStart(2, '0');
+    if (Number(mm) >= 1 && Number(mm) <= 12 && Number(dd) >= 1 && Number(dd) <= 31) {
+      return `${y}-${mm}-${dd}`;
+    }
+  }
+
+  // DD/MM/YYYY or DD-MM-YYYY common on Ethiopian bank receipts
+  const dmyMatch = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (dmyMatch) {
+    const [, first, second, y] = dmyMatch;
+    const n1 = Number(first);
+    const n2 = Number(second);
+    const day = n1 > 12 ? n1 : n2 > 12 ? n2 : n1;
+    const month = n1 > 12 ? n2 : n2 > 12 ? n1 : n2;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${y}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  const parsed = new Date(trimmed);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString().slice(0, 10);
+  }
+  return undefined;
+}
+
+function normalizeExtractedAmount(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    return Math.round(val * 100) / 100;
+  }
+  if (typeof val === 'string') {
+    const cleaned = val.replace(/,/g, '').match(/(\d+(?:\.\d+)?)/);
+    if (cleaned) {
+      const n = Number(cleaned[1]);
+      if (Number.isFinite(n) && n > 0) {
+        return Math.round(n * 100) / 100;
+      }
+    }
+  }
+  return undefined;
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('503') ||
+    msg.includes('429') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand') ||
+    msg.includes('RESOURCE_EXHAUSTED')
+  );
+}
+
 const MAX_BASE64_LENGTH = 14 * 1024 * 1024; // ~10.5 MB binary file
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -138,63 +201,88 @@ async function startServer() {
         .filter(Boolean)
         .join('\n');
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: normalizedMime,
-                data: cleanBase64,
-              },
-            },
-            { text: prompt },
-          ],
-        },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              transactionId: {
-                type: Type.STRING,
-                description: 'Transaction ID, FT number, or Trx No printed on the receipt.',
-              },
-              referenceNumber: {
-                type: Type.STRING,
-                description: 'Reference Number, Ref No, RRN, or Receipt No printed on the receipt.',
-              },
-              amount: {
-                type: Type.NUMBER,
-                description: 'Numeric ETB amount paid on the receipt, or 0 if not readable.',
-              },
-              payerName: {
-                type: Type.STRING,
-                description: 'Payer or sender name printed on the receipt.',
-              },
-              payeeName: {
-                type: Type.STRING,
-                description: 'Payee, receiver, or beneficiary name printed on the receipt.',
-              },
-              payeeAccountNumber: {
-                type: Type.STRING,
-                description: 'Destination receiver account number printed on the receipt.',
-              },
-              paymentDate: {
-                type: Type.STRING,
-                description: 'Payment date formatted as YYYY-MM-DD if visible, else empty string.',
-              },
-              bankChannel: {
-                type: Type.STRING,
-                description: 'Detected bank channel: CBE, Coop, or empty string.',
-              },
-            },
+      const extractionSchema = {
+        type: Type.OBJECT,
+        properties: {
+          transactionId: {
+            type: Type.STRING,
+            description: 'Transaction ID, FT number, or Trx No printed on the receipt.',
+          },
+          referenceNumber: {
+            type: Type.STRING,
+            description: 'Reference Number, Ref No, RRN, or Receipt No printed on the receipt.',
+          },
+          amount: {
+            type: Type.NUMBER,
+            description: 'Numeric ETB amount paid on the receipt, or 0 if not readable.',
+          },
+          payerName: {
+            type: Type.STRING,
+            description: 'Payer or sender name printed on the receipt.',
+          },
+          payeeName: {
+            type: Type.STRING,
+            description: 'Payee, receiver, or beneficiary name printed on the receipt.',
+          },
+          payeeAccountNumber: {
+            type: Type.STRING,
+            description: 'Destination receiver account number printed on the receipt.',
+          },
+          paymentDate: {
+            type: Type.STRING,
+            description: 'Payment date formatted as YYYY-MM-DD if visible, else empty string.',
+          },
+          bankChannel: {
+            type: Type.STRING,
+            description: 'Detected bank channel: CBE, Coop, or empty string.',
           },
         },
-      });
+      };
 
-      const rawText = (response.text ?? '{}')
+      const attempts: { model: string; thinkingLevel: ThinkingLevel }[] = [
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+      ];
+
+      let responseText: string | undefined;
+      let lastError: unknown;
+      for (let i = 0; i < attempts.length; i++) {
+        const attempt = attempts[i];
+        try {
+          const response = await ai.models.generateContent({
+            model: attempt.model,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: normalizedMime,
+                    data: cleanBase64,
+                  },
+                },
+                { text: prompt },
+              ],
+            },
+            config: {
+              thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+              responseMimeType: 'application/json',
+              responseSchema: extractionSchema,
+            },
+          });
+          responseText = response.text;
+          break;
+        } catch (err) {
+          lastError = err;
+          if (!isTransientGeminiError(err) || i === attempts.length - 1) {
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+        }
+      }
+
+      const rawText = (responseText ?? '{}')
         .trim()
         .replace(/^```(?:json)?\s*/i, '')
         .replace(/```\s*$/i, '')
@@ -203,16 +291,14 @@ async function startServer() {
       try {
         parsed = JSON.parse(rawText) as Record<string, unknown>;
       } catch {
+        if (lastError) throw lastError;
         res.status(502).json({
           error: 'Could not parse structured receipt details from the extraction service.',
         });
         return;
       }
 
-      const amount =
-        typeof parsed.amount === 'number' && Number.isFinite(parsed.amount) && parsed.amount > 0
-          ? Math.round(parsed.amount * 100) / 100
-          : undefined;
+      const amount = normalizeExtractedAmount(parsed.amount);
       const rawTxId = cleanExtractedId(parsed.transactionId);
       const rawRefNo = cleanExtractedId(parsed.referenceNumber);
       const transactionId = rawTxId || rawRefNo;
@@ -220,10 +306,7 @@ async function startServer() {
       const payerName = cleanExtractedId(parsed.payerName);
       const payeeName = cleanExtractedId(parsed.payeeName);
       const payeeAccountNumber = cleanExtractedId(parsed.payeeAccountNumber);
-      const paymentDate =
-        typeof parsed.paymentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.paymentDate.trim())
-          ? parsed.paymentDate.trim()
-          : undefined;
+      const paymentDate = normalizeExtractedDate(parsed.paymentDate);
       const bankChannel =
         parsed.bankChannel === 'CBE' || parsed.bankChannel === 'Coop'
           ? parsed.bankChannel

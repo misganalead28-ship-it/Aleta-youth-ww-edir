@@ -54,7 +54,32 @@ export function normalizeReceiptName(value: string): string {
 }
 
 export function normalizeReceiptDate(value: string): string {
-  return value.trim().slice(0, 10);
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+
+  const isoMatch = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (isoMatch) {
+    const [, y, m, d] = isoMatch;
+    const mm = m.padStart(2, '0');
+    const dd = d.padStart(2, '0');
+    if (Number(mm) >= 1 && Number(mm) <= 12 && Number(dd) >= 1 && Number(dd) <= 31) {
+      return `${y}-${mm}-${dd}`;
+    }
+  }
+
+  const dmyMatch = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (dmyMatch) {
+    const [, first, second, y] = dmyMatch;
+    const n1 = Number(first);
+    const n2 = Number(second);
+    const day = n1 > 12 ? n1 : n2 > 12 ? n2 : n1;
+    const month = n1 > 12 ? n2 : n2 > 12 ? n1 : n2;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${y}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  return trimmed.slice(0, 10);
 }
 
 export async function computeFileSha256(file: File): Promise<string> {
@@ -298,6 +323,23 @@ function inferReceiptMimeType(file: File, headerMime?: string): string {
   return raw || 'application/octet-stream';
 }
 
+interface FallbackReceiptDetails {
+  transactionId?: string;
+  amount?: number;
+  paymentDate?: string;
+  payerName?: string;
+  payeeName?: string;
+  payeeAccountNumber?: string;
+  bankChannel?: 'CBE' | 'Coop';
+}
+
+function parseAmountCandidate(raw: string): number | undefined {
+  const cleaned = raw.replace(/,/g, '').match(/(\d+(?:\.\d{1,2})?)/);
+  if (!cleaned) return undefined;
+  const n = Number(cleaned[1]);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : undefined;
+}
+
 function extractTransactionIdFromQrText(qrText: string): string | undefined {
   const clean = qrText.trim();
   if (!clean) return undefined;
@@ -336,28 +378,121 @@ function extractTransactionIdFromQrText(qrText: string): string | undefined {
   return undefined;
 }
 
-function extractFallbackRefFromPdfBytes(buffer: ArrayBuffer): string | undefined {
+function extractFallbackDetailsFromQrText(qrText?: string): FallbackReceiptDetails {
+  if (!qrText) return {};
+  const clean = qrText.trim();
+  if (!clean) return {};
+
+  const details: FallbackReceiptDetails = {
+    transactionId: extractTransactionIdFromQrText(clean),
+    bankChannel: /cbe/i.test(clean)
+      ? 'CBE'
+      : /coop/i.test(clean)
+      ? 'Coop'
+      : undefined,
+  };
+
+  try {
+    if (/^https?:\/\//i.test(clean)) {
+      const url = new URL(clean);
+      const amtRaw =
+        url.searchParams.get('amount') ||
+        url.searchParams.get('amt') ||
+        url.searchParams.get('total');
+      if (amtRaw) {
+        details.amount = parseAmountCandidate(amtRaw);
+      }
+      const dateRaw =
+        url.searchParams.get('date') || url.searchParams.get('paymentDate');
+      if (dateRaw) {
+        const norm = normalizeReceiptDate(dateRaw);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(norm)) details.paymentDate = norm;
+      }
+      const payerRaw = url.searchParams.get('payer') || url.searchParams.get('from');
+      if (payerRaw && payerRaw.trim().length >= 2) details.payerName = payerRaw.trim();
+      const payeeRaw = url.searchParams.get('payee') || url.searchParams.get('to');
+      if (payeeRaw && payeeRaw.trim().length >= 2) details.payeeName = payeeRaw.trim();
+    } else if (clean.startsWith('{') && clean.endsWith('}')) {
+      const obj = JSON.parse(clean) as Record<string, unknown>;
+      if (typeof obj.amount === 'number' || typeof obj.amount === 'string') {
+        details.amount = parseAmountCandidate(String(obj.amount));
+      }
+      if (typeof obj.date === 'string') {
+        const norm = normalizeReceiptDate(obj.date);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(norm)) details.paymentDate = norm;
+      }
+      if (typeof obj.payer === 'string' && obj.payer.trim().length >= 2) {
+        details.payerName = obj.payer.trim();
+      }
+      if (typeof obj.payee === 'string' && obj.payee.trim().length >= 2) {
+        details.payeeName = obj.payee.trim();
+      }
+    }
+  } catch {
+    // Ignore optional structured QR parsing errors
+  }
+
+  return details;
+}
+
+function extractFallbackDetailsFromPdfBytes(buffer: ArrayBuffer): FallbackReceiptDetails {
+  const details: FallbackReceiptDetails = {};
   try {
     const decoder = new TextDecoder('latin1');
     const text = decoder.decode(buffer.slice(0, 512 * 1024));
+
+    if (/commercial\s+bank\s+of\s+ethiopia|cbe\s+birr|apps\.cbe\.com\.et/i.test(text)) {
+      details.bankChannel = 'CBE';
+    } else if (/cooperative\s+bank\s+of\s+oromia|coopay/i.test(text)) {
+      details.bankChannel = 'Coop';
+    }
+
     const ftMatch = text.match(/\b(FT[A-Z0-9]{8,14})\b/);
-    if (ftMatch) return ftMatch[1];
-    const refMatch = text.match(
-      /(?:Transaction\s*ID|Reference\s*No\.?|Ref\s*No\.?|Receipt\s*No\.?)\s*[:#-]?\s*([A-Z0-9-]{6,24})/i
+    if (ftMatch) {
+      details.transactionId = ftMatch[1];
+    } else {
+      const refMatch = text.match(
+        /(?:Transaction\s*ID|Reference\s*No\.?|Ref\s*No\.?|Receipt\s*No\.?)\s*[:#-]?\s*([A-Z0-9-]{6,24})/i
+      );
+      if (refMatch) details.transactionId = refMatch[1];
+    }
+
+    const amtMatch = text.match(
+      /(?:Transferred\s*Amount|Total\s*Amount|Amount|ETB|Birr)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
     );
-    if (refMatch) return refMatch[1];
+    if (amtMatch) {
+      details.amount = parseAmountCandidate(amtMatch[1]);
+    }
+
+    const dateMatch = text.match(
+      /(?:Payment\s*Date|Transaction\s*Date|Date)\s*[:#-]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})/i
+    );
+    if (dateMatch) {
+      const norm = normalizeReceiptDate(dateMatch[1]);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(norm)) details.paymentDate = norm;
+    }
+
+    const payerMatch = text.match(
+      /(?:Payer|Sender|From\s*Account\s*Name|Debited\s*Customer)\s*[:#-]\s*([A-Za-z][A-Za-z\s.'-]{2,60})/i
+    );
+    if (payerMatch) details.payerName = payerMatch[1].trim();
+
+    const payeeMatch = text.match(
+      /(?:Payee|Receiver|Beneficiary|Credited\s*Customer)\s*[:#-]\s*([A-Za-z][A-Za-z\s.'-]{2,60})/i
+    );
+    if (payeeMatch) details.payeeName = payeeMatch[1].trim();
   } catch {
     // Ignore fallback failure
   }
-  return undefined;
+  return details;
 }
 
 async function prepareReceiptPayload(file: File): Promise<{
   mimeType: string;
   base64Data: string;
   qrHint?: string;
-  qrTransactionId?: string;
-  pdfFallbackRef?: string;
+  qrDetails?: FallbackReceiptDetails;
+  pdfDetails?: FallbackReceiptDetails;
 }> {
   const rawDataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
@@ -377,17 +512,17 @@ async function prepareReceiptPayload(file: File): Promise<{
 
   if (detectedMime === 'application/pdf') {
     const buffer = await file.arrayBuffer().catch(() => null);
-    const pdfFallbackRef = buffer ? extractFallbackRefFromPdfBytes(buffer) : undefined;
+    const pdfDetails = buffer ? extractFallbackDetailsFromPdfBytes(buffer) : undefined;
     return {
       mimeType: detectedMime,
       base64Data: rawBase64,
-      pdfFallbackRef,
+      pdfDetails,
     };
   }
 
   if (detectedMime.startsWith('image/')) {
     let qrHint: string | undefined;
-    let qrTransactionId: string | undefined;
+    let qrDetails: FallbackReceiptDetails | undefined;
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
         const image = new Image();
@@ -414,7 +549,7 @@ async function prepareReceiptPayload(file: File): Promise<{
           });
           if (decoded?.data) {
             qrHint = decoded.data.trim();
-            qrTransactionId = extractTransactionIdFromQrText(qrHint);
+            qrDetails = extractFallbackDetailsFromQrText(qrHint);
           }
         } catch {
           // QR decode unavailable or blocked; continue with OCR
@@ -436,7 +571,7 @@ async function prepareReceiptPayload(file: File): Promise<{
               mimeType: 'image/jpeg',
               base64Data: compressed.slice(cIdx + 1),
               qrHint,
-              qrTransactionId,
+              qrDetails,
             };
           }
         }
@@ -449,7 +584,7 @@ async function prepareReceiptPayload(file: File): Promise<{
       mimeType: detectedMime,
       base64Data: rawBase64,
       qrHint,
-      qrTransactionId,
+      qrDetails,
     };
   }
 
@@ -459,17 +594,44 @@ async function prepareReceiptPayload(file: File): Promise<{
   };
 }
 
+function buildFallbackResult(
+  qrDetails?: FallbackReceiptDetails,
+  pdfDetails?: FallbackReceiptDetails
+): ReceiptExtractionResult | null {
+  const tx = qrDetails?.transactionId || pdfDetails?.transactionId;
+  const amount = qrDetails?.amount || pdfDetails?.amount;
+  const paymentDate = qrDetails?.paymentDate || pdfDetails?.paymentDate;
+  const payerName = qrDetails?.payerName || pdfDetails?.payerName;
+  const payeeName = qrDetails?.payeeName || pdfDetails?.payeeName;
+  const bankChannel = qrDetails?.bankChannel || pdfDetails?.bankChannel;
+
+  if (!tx && !amount && !paymentDate && !payerName && !payeeName) {
+    return null;
+  }
+
+  return {
+    ok: true,
+    amount,
+    transactionId: tx,
+    referenceNumber: tx,
+    payerName,
+    payeeName,
+    paymentDate,
+    bankChannel,
+  };
+}
+
 export async function extractReceiptFields(
   file: File
 ): Promise<ReceiptExtractionResult> {
-  let qrTransactionId: string | undefined;
-  let pdfFallbackRef: string | undefined;
+  let qrDetails: FallbackReceiptDetails | undefined;
+  let pdfDetails: FallbackReceiptDetails | undefined;
   let qrHint: string | undefined;
 
   try {
     const payload = await prepareReceiptPayload(file);
-    qrTransactionId = payload.qrTransactionId;
-    pdfFallbackRef = payload.pdfFallbackRef;
+    qrDetails = payload.qrDetails;
+    pdfDetails = payload.pdfDetails;
     qrHint = payload.qrHint;
 
     const res = await fetch('/api/extract-receipt', {
@@ -485,20 +647,8 @@ export async function extractReceiptFields(
 
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {
-      const fallbackId = qrTransactionId || pdfFallbackRef;
-      if (fallbackId) {
-        return {
-          ok: true,
-          transactionId: fallbackId,
-          referenceNumber: fallbackId,
-          bankChannel:
-            qrHint && /cbe/i.test(qrHint)
-              ? 'CBE'
-              : qrHint && /coop/i.test(qrHint)
-              ? 'Coop'
-              : undefined,
-        };
-      }
+      const fallback = buildFallbackResult(qrDetails, pdfDetails);
+      if (fallback) return fallback;
       return {
         ok: false,
         error:
@@ -516,45 +666,52 @@ export async function extractReceiptFields(
       typeof data.referenceNumber === 'string' && data.referenceNumber.trim()
         ? data.referenceNumber.trim()
         : undefined;
-    const resolvedTxId = serverTx || serverRef || qrTransactionId || pdfFallbackRef;
-    const resolvedRefNo = serverRef || serverTx || qrTransactionId || pdfFallbackRef;
+    const fallbackTx = qrDetails?.transactionId || pdfDetails?.transactionId;
+    const resolvedTxId = serverTx || serverRef || fallbackTx;
+    const resolvedRefNo = serverRef || serverTx || fallbackTx;
 
-    const qrChannel =
-      qrHint && /cbe/i.test(qrHint)
-        ? 'CBE'
-        : qrHint && /coop/i.test(qrHint)
-        ? 'Coop'
-        : undefined;
+    const resolvedAmount =
+      typeof data.amount === 'number' && data.amount > 0
+        ? data.amount
+        : qrDetails?.amount || pdfDetails?.amount;
+
+    const resolvedDateRaw =
+      typeof data.paymentDate === 'string' && data.paymentDate.trim()
+        ? normalizeReceiptDate(data.paymentDate)
+        : qrDetails?.paymentDate || pdfDetails?.paymentDate;
+
+    const resolvedPayer =
+      typeof data.payerName === 'string' && data.payerName.trim()
+        ? data.payerName.trim()
+        : qrDetails?.payerName || pdfDetails?.payerName;
+
+    const resolvedPayee =
+      typeof data.payeeName === 'string' && data.payeeName.trim()
+        ? data.payeeName.trim()
+        : qrDetails?.payeeName || pdfDetails?.payeeName;
+
+    const resolvedChannel =
+      data.bankChannel === 'CBE' || data.bankChannel === 'Coop'
+        ? data.bankChannel
+        : qrDetails?.bankChannel || pdfDetails?.bankChannel;
 
     return {
       ok: true,
-      amount: typeof data.amount === 'number' ? data.amount : undefined,
+      amount: resolvedAmount,
       transactionId: resolvedTxId,
       referenceNumber: resolvedRefNo,
-      payerName:
-        typeof data.payerName === 'string' ? data.payerName : undefined,
-      payeeName:
-        typeof data.payeeName === 'string' ? data.payeeName : undefined,
+      payerName: resolvedPayer,
+      payeeName: resolvedPayee,
       payeeAccountNumber:
         typeof data.payeeAccountNumber === 'string'
           ? data.payeeAccountNumber
           : undefined,
-      paymentDate:
-        typeof data.paymentDate === 'string' ? data.paymentDate : undefined,
-      bankChannel:
-        data.bankChannel === 'CBE' || data.bankChannel === 'Coop'
-          ? data.bankChannel
-          : qrChannel,
+      paymentDate: resolvedDateRaw,
+      bankChannel: resolvedChannel,
     };
   } catch (err) {
-    const fallbackId = qrTransactionId || pdfFallbackRef;
-    if (fallbackId) {
-      return {
-        ok: true,
-        transactionId: fallbackId,
-        referenceNumber: fallbackId,
-      };
-    }
+    const fallback = buildFallbackResult(qrDetails, pdfDetails);
+    if (fallback) return fallback;
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Network error extracting receipt.',

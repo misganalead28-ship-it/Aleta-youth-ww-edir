@@ -19,6 +19,7 @@ import {
   HeartHandshake,
   IdCard,
   Loader2,
+  Pencil,
   Plus,
   Send,
   Star,
@@ -189,6 +190,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     type: 'success' | 'info';
     text: string;
   } | null>(null);
+  const [showManualReceiptFields, setShowManualReceiptFields] = useState(false);
   const [payError, setPayError] = useState('');
   const [payFeedback, setPayFeedback] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -431,10 +433,14 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     setPayError('');
     setPayFeedback('');
     setExtractionStatus(null);
+    setShowManualReceiptFields(false);
     setUploadingReceipt(true);
     setReceiptFileName(file.name);
     setReceiptDataUrl('');
     setReceiptFileHash('');
+    setTxIdInput('');
+    setPayerNameInput('');
+    setPayeeNameInput('');
     setExtractedAmount(undefined);
     setExtractedTxId(undefined);
     setExtractedRefNo(undefined);
@@ -442,7 +448,6 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     setExtractedPayeeName(undefined);
     setExtractedPayeeAccount(undefined);
     setExtractedPaymentDate(undefined);
-    setPayeeNameInput('');
 
     try {
       const fileHash = await computeFileSha256(file);
@@ -532,6 +537,9 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
           foundParts.push(`${getText(lang, 'ቀን', 'Date')}: ${extracted.paymentDate}`);
         }
 
+        const hasValidTx = Boolean(detectedTx && detectedTx.trim().length >= 3);
+        setShowManualReceiptFields(!hasValidTx);
+
         const autoDup = findDuplicateReceipt(state.paymentReceipts, {
           fileHash,
           transactionId: detectedTx,
@@ -559,32 +567,33 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
         }
 
         setExtractionStatus({
-          type: 'success',
-          text:
-            foundParts.length > 0
-              ? getText(
-                  lang,
-                  `ከደረሰኙ በራስ-ሰር የተነበቡ መረጃዎች — ${foundParts.join(' · ')}።`,
-                  `Auto-extracted from receipt — ${foundParts.join(' · ')}.`
-                )
-              : getText(
-                  lang,
-                  'ደረሰኙ ተነቧል፤ እባክዎ የትራንዛክሽን ID፣ የከፋይ/ተከፋይ ስም፣ ቀን እና መጠን ከታች ያረጋግጡ።',
-                  'Receipt scanned. Please verify Transaction ID, Payer/Payee, Date, and Amount below.'
-                ),
+          type: hasValidTx ? 'success' : 'info',
+          text: hasValidTx
+            ? getText(
+                lang,
+                `ከደረሰኙ ሁሉም መረጃዎች በራስ-ሰር ተሞልተዋል (${foundParts.join(' · ')})።`,
+                `Receipt auto-filled from attachment (${foundParts.join(' · ')}).`
+              )
+            : getText(
+                lang,
+                'ደረሰኙ ተነቧል፤ ነገር ግን ትራንዛክሽን ID ስላልተገኘ ከታች ያስገቡ።',
+                'Receipt scanned, but Transaction ID was not detected — please enter it below.'
+              ),
         });
       } else {
+        setShowManualReceiptFields(true);
         setExtractionStatus({
           type: 'info',
           text: getText(
             lang,
-            'ከደረሰኙ ላይ መረጃዎችን በራስ-ሰር ማንበብ አልተቻለም። እባክዎ ትራንዛክሽን ID፣ ስም እና መጠኑን ከታች በእጅ ያስገቡ።',
-            'Automatic receipt reading was unavailable for this file. Please enter Transaction ID, Name, and Amount below.'
+            'ከደረሰኙ ላይ መረጃዎችን በራስ-ሰር ማንበብ አልተቻለም። እባክዎ ትራንዛክሽን ID፣ ስም እና ቀን ከታች ያስገቡ።',
+            'Automatic receipt reading was unavailable for this file. Please enter Transaction ID and details below.'
           ),
         });
       }
     } catch {
       setReceiptFileName('');
+      setShowManualReceiptFields(false);
       setPayError(
         getText(
           lang,
@@ -650,6 +659,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     }
     const cleanTxId = txIdInput.trim();
     if (cleanTxId.length < 3) {
+      setShowManualReceiptFields(true);
       setPayError(
         getText(
           lang,
@@ -753,6 +763,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     setExtractedPayeeAccount(undefined);
     setExtractedPaymentDate(undefined);
     setExtractionStatus(null);
+    setShowManualReceiptFields(false);
     setItemCustomAmounts({});
     setPayStep('lov');
     setPayFeedback(
@@ -1775,97 +1786,212 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                     {uploadingReceipt
                       ? getText(lang, 'ደረሰኝ በመጫን ላይ...', 'Uploading receipt...')
                       : extractingReceipt
-                      ? getText(lang, 'መረጃ በማንበብ ላይ...', 'Reading receipt...')
+                      ? getText(lang, 'ከደረሰኙ ላይ መረጃ በራስ-ሰር በማንበብ ላይ...', 'Auto-reading receipt details...')
                       : receiptFileName && receiptDataUrl
                       ? `${receiptFileName} (${getText(lang, 'ተያይዟል', 'Attached')})`
                       : getText(
                           lang,
-                          'ደረሰኝ አታች ያድርጉ (Image / PDF) *',
-                          'Attach Receipt (Image / PDF) *'
+                          'ደረሰኝ አታች ያድርጉ (Image / PDF) — መረጃው በራስ-ሰር ይሞላል *',
+                          'Attach Receipt (Image / PDF) — Auto-fills details *'
                         )}
                   </span>
                 </button>
                 {extractionStatus && (
-                  <p className="mt-2 text-xs text-slate-600">{extractionStatus.text}</p>
+                  <p
+                    className={`mt-2 text-xs font-medium ${
+                      extractionStatus.type === 'success'
+                        ? 'text-[#047857]'
+                        : 'text-amber-700'
+                    }`}
+                  >
+                    {extractionStatus.text}
+                  </p>
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'ባንክ', 'Bank')}
-                  </label>
-                  <select
-                    value={channel}
-                    onChange={(e) =>
-                      setChannel(e.target.value as PaymentReceipt['channel'])
-                    }
-                    className="w-full px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-[#064E3B]"
-                  >
-                    <option value="CBE">CBE</option>
-                    <option value="Coop">Coop</option>
-                  </select>
-                </div>
+              {/* Auto-Filled Receipt Summary Bar + Optional Manual Edit Toggle */}
+              {receiptDataUrl && !uploadingReceipt && !extractingReceipt && (
+                <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#064E3B] inline-flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-[#047857] shrink-0" />
+                      {getText(
+                        lang,
+                        'በራስ-ሰር የተሞሉ የደረሰኝ መረጃዎች',
+                        'Auto-Filled Receipt Details'
+                      )}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {extractedAmount &&
+                        extractedAmount > 0 &&
+                        orderedSelectedTypes.length === 1 &&
+                        Math.abs(extractedAmount - computedPayAmount) > 0.5 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const onlyPt = orderedSelectedTypes[0];
+                              setItemCustomAmounts((prev) => ({
+                                ...prev,
+                                [onlyPt]: String(extractedAmount),
+                              }));
+                            }}
+                            className="px-2.5 py-1 bg-[#D97706] hover:bg-[#b45309] text-white text-[11px] font-bold rounded-lg cursor-pointer"
+                          >
+                            {getText(
+                              lang,
+                              `መጠኑን ወደ ${formatETB(extractedAmount, 'am')} አስተካክል`,
+                              `Use ${formatETB(extractedAmount, 'en')}`
+                            )}
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        onClick={() => setShowManualReceiptFields((v) => !v)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-slate-50 border border-slate-300 text-[#064E3B] text-[11px] font-bold rounded-lg cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        <span>
+                          {showManualReceiptFields
+                            ? getText(lang, 'አስተካክል ዝጋ', 'Hide Edit')
+                            : getText(lang, 'መረጃ አስተካክል', 'Edit Details')}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
 
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'ትራንዛክሽን ID / ሪፈረንስ *', 'Transaction ID / Reference *')}
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={txIdInput}
-                    onChange={(e) => {
-                      setTxIdInput(e.target.value);
-                      setPayError('');
-                    }}
-                    placeholder="FT..."
-                    className={`w-full px-3 py-2 text-xs font-mono font-bold border rounded-lg bg-white ${
-                      liveDuplicate.isDuplicate
-                        ? 'border-red-500 text-red-700'
-                        : 'border-slate-300 text-slate-900'
-                    }`}
-                  />
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px]">
+                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                      <span className="block text-slate-500">
+                        {getText(lang, 'ባንክ', 'Bank')}
+                      </span>
+                      <span className="font-bold text-[#064E3B]">{channel}</span>
+                    </div>
+                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                      <span className="block text-slate-500">
+                        {getText(lang, 'ትራንዛክሽን ID', 'Transaction ID')}
+                      </span>
+                      <span className="font-mono font-bold text-slate-900 break-all">
+                        {txIdInput.trim() || getText(lang, 'አልተነበበም', 'Missing')}
+                      </span>
+                    </div>
+                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                      <span className="block text-slate-500">
+                        {getText(lang, 'ቀን', 'Date')}
+                      </span>
+                      <span className="font-mono font-bold text-slate-900">
+                        {payDate}
+                      </span>
+                    </div>
+                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                      <span className="block text-slate-500">
+                        {getText(lang, 'የከፋይ ስም', 'Payer')}
+                      </span>
+                      <span className="font-semibold text-slate-900 truncate block">
+                        {payerNameInput.trim() || getText(lang, 'አልተነበበም', 'Not detected')}
+                      </span>
+                    </div>
+                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                      <span className="block text-slate-500">
+                        {getText(lang, 'የተከፋይ ስም', 'Payee')}
+                      </span>
+                      <span className="font-semibold text-slate-900 truncate block">
+                        {payeeNameInput.trim() ||
+                          extractedPayeeAccount ||
+                          getText(lang, 'አልተነበበም', 'Not detected')}
+                      </span>
+                    </div>
+                    <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
+                      <span className="block text-slate-500">
+                        {getText(lang, 'የደረሰኝ መጠን', 'Receipt Amount')}
+                      </span>
+                      <span className="font-mono font-bold text-[#047857]">
+                        {extractedAmount
+                          ? formatETB(extractedAmount, lang)
+                          : formatETB(computedPayAmount, lang)}
+                      </span>
+                    </div>
+                  </div>
                 </div>
+              )}
 
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'የክፍያ ቀን', 'Date')}
-                  </label>
-                  <input
-                    type="date"
-                    value={payDate}
-                    onChange={(e) => setPayDate(e.target.value)}
-                    className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white"
-                  />
-                </div>
+              {showManualReceiptFields && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-1">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {getText(lang, 'ባንክ', 'Bank')}
+                    </label>
+                    <select
+                      value={channel}
+                      onChange={(e) =>
+                        setChannel(e.target.value as PaymentReceipt['channel'])
+                      }
+                      className="w-full px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-[#064E3B]"
+                    >
+                      <option value="CBE">CBE</option>
+                      <option value="Coop">Coop</option>
+                    </select>
+                  </div>
 
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'የከፋይ ስም', 'Payer Name')}
-                  </label>
-                  <input
-                    type="text"
-                    value={payerNameInput}
-                    onChange={(e) => setPayerNameInput(e.target.value)}
-                    placeholder={currentUser.fullNameEn}
-                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
-                  />
-                </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {getText(lang, 'ትራንዛክሽን ID / ሪፈረንስ *', 'Transaction ID / Reference *')}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={txIdInput}
+                      onChange={(e) => {
+                        setTxIdInput(e.target.value);
+                        setPayError('');
+                      }}
+                      placeholder="FT..."
+                      className={`w-full px-3 py-2 text-xs font-mono font-bold border rounded-lg bg-white ${
+                        liveDuplicate.isDuplicate
+                          ? 'border-red-500 text-red-700'
+                          : 'border-slate-300 text-slate-900'
+                      }`}
+                    />
+                  </div>
 
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'የተከፋይ ስም', 'Payee Name')}
-                  </label>
-                  <input
-                    type="text"
-                    value={payeeNameInput}
-                    onChange={(e) => setPayeeNameInput(e.target.value)}
-                    placeholder={cbeAccountName}
-                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
-                  />
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {getText(lang, 'የክፍያ ቀን', 'Date')}
+                    </label>
+                    <input
+                      type="date"
+                      value={payDate}
+                      onChange={(e) => setPayDate(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {getText(lang, 'የከፋይ ስም', 'Payer Name')}
+                    </label>
+                    <input
+                      type="text"
+                      value={payerNameInput}
+                      onChange={(e) => setPayerNameInput(e.target.value)}
+                      placeholder={currentUser.fullNameEn}
+                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {getText(lang, 'የተከፋይ ስም', 'Payee Name')}
+                    </label>
+                    <input
+                      type="text"
+                      value={payeeNameInput}
+                      onChange={(e) => setPayeeNameInput(e.target.value)}
+                      placeholder={cbeAccountName}
+                      className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
 
               {receiptConsistency && (
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">
