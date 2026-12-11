@@ -25,6 +25,7 @@ interface NotificationBellProps {
   lang: Language;
   currentUser: MemberRecord;
   state: EdirState;
+  syntheticReadIds?: Set<string>;
   onMarkRead: (notifId: string, isSynthetic: boolean) => void;
   onMarkAllRead: (items: FeedNotificationItem[]) => void;
   onNavigateAction?: (actionTab?: EdirNotification['actionTab']) => void;
@@ -36,6 +37,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   lang,
   currentUser,
   state,
+  syntheticReadIds,
   onMarkRead,
   onMarkAllRead,
   onNavigateAction,
@@ -45,8 +47,14 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   const [pushPerm, setPushPerm] = useState(() => getNotificationPermission());
 
   const feed = useMemo(
-    () => buildPersonalizedNotificationFeed(currentUser, state, lang),
-    [currentUser, state, lang]
+    () =>
+      buildPersonalizedNotificationFeed(
+        currentUser,
+        state,
+        lang,
+        syntheticReadIds
+      ),
+    [currentUser, state, lang, syntheticReadIds]
   );
 
   const unreadCount = feed.filter((f) => !f.read).length;

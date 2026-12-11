@@ -21,6 +21,8 @@ export interface GoogleAuthPayload {
 interface LoginViewProps {
   lang: Language;
   members: MemberRecord[];
+  isSyncingInitial?: boolean;
+  firestoreError?: string | null;
   onLoginSuccess: (member: MemberRecord, usedDefaultTemp?: boolean) => void;
   onGoogleSignIn: (payload: GoogleAuthPayload) => {
     ok: boolean;
@@ -36,6 +38,8 @@ function normalizeName(value: string): string {
 export const LoginView: React.FC<LoginViewProps> = ({
   lang,
   members,
+  isSyncingInitial = false,
+  firestoreError = null,
   onLoginSuccess,
   onGoogleSignIn,
 }) => {
@@ -124,7 +128,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           getText(
             lang,
             'በFirebase Console (Authentication → Sign-in method) ውስጥ Google Sign-In መንቃቱን ያረጋግጡ።',
-            'Please enable Google Sign-In in Firebase Console (Authentication → Sign-in method) for project aleta-pt.'
+            'Please enable Google Sign-In in Firebase Console (Authentication → Sign-in method) for project performance-tracker-fcd90.'
           )
         );
       } else if (code === 'auth/unauthorized-domain') {
@@ -336,6 +340,29 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <p className="text-xs text-slate-600 mt-1 mb-5">
               {COPY[lang].loginSubtitle}
             </p>
+
+            {isSyncingInitial && (
+              <div className="mb-4 p-3 text-xs text-[#064E3B] bg-emerald-50 border border-emerald-200 rounded-xl flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-[#047857] animate-pulse shrink-0" />
+                <span>
+                  {getText(
+                    lang,
+                    'የቀጥታ መረጃ ከFirestore በመጫን ላይ...',
+                    'Connecting to live Firestore database...'
+                  )}
+                </span>
+              </div>
+            )}
+
+            {firestoreError && (
+              <div className="mb-4 p-3 text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded-xl">
+                {getText(
+                  lang,
+                  `የFirestore ግንኙነት ስህተት: ${firestoreError}`,
+                  `Firestore connection error: ${firestoreError}`
+                )}
+              </div>
+            )}
 
             <form onSubmit={handleFormSubmit} className="space-y-4">
               <div className="relative">

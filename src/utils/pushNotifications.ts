@@ -8,7 +8,6 @@ import { formatETB, formatMonthLabel, getText } from '../i18n';
 import { computeMemberFinancials } from './billing';
 import { formatEthiopianDate } from './ethiopianCalendar';
 
-const LOCAL_READ_KEY_PREFIX = 'aleta_wondo_read_notifs_v1_';
 
 export interface FeedNotificationItem {
   id: string;
@@ -83,45 +82,6 @@ export async function showBrowserPushNotification(
   }
 }
 
-export function getLocalReadNotifIds(memberId: string): Set<string> {
-  try {
-    const raw = localStorage.getItem(`${LOCAL_READ_KEY_PREFIX}${memberId}`);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
-  } catch {
-    return new Set();
-  }
-}
-
-export function markLocalNotifRead(memberId: string, notifId: string): void {
-  try {
-    const cur = getLocalReadNotifIds(memberId);
-    cur.add(notifId);
-    localStorage.setItem(
-      `${LOCAL_READ_KEY_PREFIX}${memberId}`,
-      JSON.stringify(Array.from(cur))
-    );
-  } catch {
-    // Ignore storage error
-  }
-}
-
-export function markAllLocalNotifsRead(
-  memberId: string,
-  notifIds: string[]
-): void {
-  try {
-    const cur = getLocalReadNotifIds(memberId);
-    notifIds.forEach((id) => cur.add(id));
-    localStorage.setItem(
-      `${LOCAL_READ_KEY_PREFIX}${memberId}`,
-      JSON.stringify(Array.from(cur))
-    );
-  } catch {
-    // Ignore storage error
-  }
-}
 
 export function isNotificationForUser(
   notif: EdirNotification,
@@ -139,9 +99,9 @@ export function isNotificationForUser(
 export function buildPersonalizedNotificationFeed(
   member: MemberRecord,
   state: EdirState,
-  lang: Language
+  lang: Language,
+  syntheticReadIds: Set<string> = new Set()
 ): FeedNotificationItem[] {
-  const localReadIds = getLocalReadNotifIds(member.id);
   const fin = computeMemberFinancials(member, state);
   const syntheticAlerts: FeedNotificationItem[] = [];
 
@@ -165,7 +125,7 @@ export function buildPersonalizedNotificationFeed(
         bodyEn: `Today is ${formatEthiopianDate(fin.ethToday, 'en')}. ${fin.penalizedMonths.length} unpaid month(s) from Meskerem 2019+ (${monthNamesEn}) accrued ${fin.penaltyPerMonth} ETB/mo penalty. Settling in full clears the penalty to 0 ETB.`,
         createdAt: fin.ethToday.monthKey,
         createdBy: getText(lang, 'ራስ-ሰር የኢትዮጵያ ቀን ስሌት', 'Auto EC Penalty Engine'),
-        read: localReadIds.has(
+        read: syntheticReadIds.has(
           `auto-penalty-${member.id}-${fin.ethToday.monthKey}-${fin.penalizedMonths.length}`
         ),
         actionTab: 'pay_receipt',
@@ -193,7 +153,7 @@ export function buildPersonalizedNotificationFeed(
           : `Your remaining contribution balance is ${formatETB(fin.totalDue, 'en')}. Partial or full payment receipts can be uploaded anytime.`,
         createdAt: fin.ethToday.monthKey,
         createdBy: getText(lang, 'የዕድር ክፍያ ማስታወሻ', 'Edir Payment Reminder'),
-        read: localReadIds.has(id),
+        read: syntheticReadIds.has(id),
         actionTab: 'pay_receipt',
       });
     }
@@ -212,9 +172,7 @@ export function buildPersonalizedNotificationFeed(
       bodyEn: n.bodyEn,
       createdAt: n.createdAt,
       createdBy: n.createdBy,
-      read:
-        (n.readByMemberIds || []).includes(member.id) ||
-        localReadIds.has(n.id),
+      read: (n.readByMemberIds || []).includes(member.id),
       actionTab: n.actionTab,
     }));
 

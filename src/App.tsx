@@ -19,7 +19,16 @@ import {
   X,
 } from 'lucide-react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { auth } from './firebase';
+import {
+  addDoc,
+  arrayUnion,
+  collection,
+  deleteField,
+  doc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import { auth, db } from './firebase';
 import {
   Announcement,
   AssetMovementLog,
@@ -54,21 +63,25 @@ import {
 import { COPY, ORG_NAME, ROLE_LABELS, formatETB, formatMonthLabel, getText } from './i18n';
 import {
   COMMITTEE_MEMBER_IDS,
-  broadcastLiveAlert,
+  EMPTY_EDIR_STATE,
+  OperationType,
+  addCollectionDoc,
   clearCollectionsAndSyncState,
+  commitBatchOps,
   createAuditEntry,
-  loadCachedState,
+  logFirestoreError,
+  markNotificationReadInFirestore,
   persistBillingConfig,
-  persistCollectionDoc,
   persistDeleteMember,
   persistPermanentDeleteMember,
   persistRestoreMember,
-  readLocalDeletedTracking,
-  saveCachedState,
   seedFirestoreIfEmpty,
+  setCollectionDoc,
+  stripUndefinedDeep,
   subscribeToEdirFirestore,
   syncFullStateToFirestore,
   testFirebaseConnection,
+  updateCollectionDoc,
 } from './services/edirStore';
 import {
   allocateMonthlyPayments,
@@ -83,8 +96,6 @@ import { DEFAULT_TEMP_PASSWORD, hashPassword } from './utils/password';
 import {
   FeedNotificationItem,
   isNotificationForUser,
-  markAllLocalNotifsRead,
-  markLocalNotifRead,
   showBrowserPushNotification,
 } from './utils/pushNotifications';
 import { findDuplicateReceipt } from './utils/receiptUtils';
@@ -107,13 +118,28 @@ import { NotificationBell } from './components/NotificationBell';
 const isItSystemAdmin = (user: MemberRecord | null): boolean =>
   Boolean(user && (user.role === 'auditor' || user.isItAdmin));
 
+function getNextMemberCode(members: MemberRecord[]): string {
+  const maxNum = members.reduce((max, m) => {
+    const match = m.memberCode?.match(/EAW-(\d+)/i);
+    const n = match ? parseInt(match[1], 10) : 0;
+    return Math.max(max, n);
+  }, 0);
+  return `EAW-${String(maxNum + 1).padStart(3, '0')}`;
+}
+
 export default function App() {
   const lang: Language = 'am';
-  const [state, setState] = useState<EdirState>(() => loadCachedState());
+  const [state, setState] = useState<EdirState>(EMPTY_EDIR_STATE);
+  const [firestoreReady, setFirestoreReady] = useState(false);
+  const [firestoreError, setFirestoreError] = useState<string | null>(null);
+  const [authEmail, setAuthEmail] = useState<string | null>(null);
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [showPersonalPortal, setShowPersonalPortal] = useState(false);
   const [memberPortalTab, setMemberPortalTab] = useState<PortalTab>('status_id');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [syntheticReadIds, setSyntheticReadIds] = useState<Set<string>>(
+    () => new Set()
+  );
 
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [forcePasswordChange, setForcePasswordChange] = useState(false);
@@ -130,76 +156,52 @@ export default function App() {
 
   useEffect(() => {
     let disposed = false;
-    let unsubscribeFirestore = () => {};
+
+    const unsubscribeFirestore = subscribeToEdirFirestore(
+      (patch, hydratedCollection) => {
+        if (disposed) return;
+        setState((prev) => ({ ...prev, ...patch }));
+        if (hydratedCollection === 'members') {
+          setFirestoreReady(true);
+        }
+      },
+      (connected, note) => {
+        if (disposed) return;
+        setFirebaseStatus({ connected, note });
+        if (!connected && note) {
+          setFirestoreError(note);
+        } else if (connected) {
+          setFirestoreError(null);
+        }
+      }
+    );
 
     seedFirestoreIfEmpty()
       .then((res) => {
-        if (!disposed) {
-          setFirebaseStatus({ connected: res.connected, note: res.error });
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
         if (disposed) return;
-        unsubscribeFirestore = subscribeToEdirFirestore(
-          (patch) => {
-            setState((prev) => {
-              const merged = { ...prev, ...patch };
-              const tracking = readLocalDeletedTracking();
-              const blockedIds = new Set<string>([
-                ...tracking.deletedIds,
-                ...tracking.permDeletedIds,
-                ...(merged.deletedMembers || []).map((d) => d.id),
-              ]);
-              const cleanDeletedMembers = (merged.deletedMembers || []).filter(
-                (d) => !tracking.permDeletedIds.has(d.id)
-              );
-              const next: EdirState = {
-                ...merged,
-                members: merged.members.filter((m) => !blockedIds.has(m.id)),
-                deletedMembers: cleanDeletedMembers,
-              };
-              saveCachedState(next);
-              return next;
-            });
-          },
-          (connected, note) => {
-            setFirebaseStatus({ connected, note });
-          }
-        );
+        setFirebaseStatus({ connected: res.connected, note: res.error });
+        if (!res.connected && res.error) {
+          setFirestoreError(res.error);
+        }
+        setFirestoreReady(true);
+      })
+      .catch(() => {
+        if (!disposed) setFirestoreReady(true);
       });
 
     testFirebaseConnection()
       .then((res) => {
-        if (!disposed) {
-          setFirebaseStatus((prev) => ({
-            connected: res.connected || prev.connected,
-            note: res.error,
-          }));
-        }
+        if (disposed) return;
+        setFirebaseStatus((prev) => ({
+          connected: res.connected || prev.connected,
+          note: res.error || prev.note,
+        }));
       })
       .catch(() => {});
 
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
-      if (fbUser?.email) {
-        const emailLower = fbUser.email.toLowerCase();
-        setState((prev) => {
-          const matched = prev.members.find(
-            (m) =>
-              m.email.toLowerCase() === emailLower ||
-              (m.googleEmail && m.googleEmail.toLowerCase() === emailLower)
-          );
-          if (
-            matched &&
-            matched.accessStatus === 'active' &&
-            matched.approvalStatus === 'approved' &&
-            !matched.locked
-          ) {
-            setCurrentUserId((cur) => cur || matched.id);
-          }
-          return prev;
-        });
-      }
+      if (disposed) return;
+      setAuthEmail(fbUser?.email?.toLowerCase() || null);
     });
 
     return () => {
@@ -209,41 +211,52 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!authEmail || currentUserId || state.members.length === 0) return;
+    const matched = state.members.find(
+      (m) =>
+        m.email.toLowerCase() === authEmail ||
+        (m.googleEmail && m.googleEmail.toLowerCase() === authEmail)
+    );
+    if (
+      matched &&
+      matched.accessStatus === 'active' &&
+      matched.approvalStatus === 'approved' &&
+      !matched.locked
+    ) {
+      setCurrentUserId(matched.id);
+    }
+  }, [authEmail, state.members, currentUserId]);
+
   const currentUser = useMemo(
     () => state.members.find((m) => m.id === currentUserId) || null,
     [state.members, currentUserId]
   );
 
-  const commitState = (
-    updater: (prev: EdirState) => EdirState,
-    audit?: { action: string; module: string; details: string }
+  const reportSyncError = (msg: string) => {
+    setFirebaseStatus({ connected: false, note: msg });
+    setFirestoreError(msg);
+  };
+
+  const logAuditEvent = (
+    audit: { action: string; module: string; details: string },
+    actorOverride?: MemberRecord
   ) => {
-    setState((prev) => {
-      const updated = updater(prev);
-      let finalState = updated;
-      if (audit && currentUser) {
-        const entry = createAuditEntry(
-          currentUser.fullNameEn,
-          currentUser.role,
-          audit.action,
-          audit.module,
-          audit.details,
-          currentUser.memberCode
-        );
-        finalState = {
-          ...updated,
-          auditLogs: [entry, ...updated.auditLogs],
-        };
-        persistCollectionDoc('auditLogs', entry);
-      }
-      saveCachedState(finalState);
-      return finalState;
-    });
+    const actor = actorOverride || currentUser;
+    if (!actor) return;
+    const entry = createAuditEntry(
+      actor.fullNameEn,
+      actor.role,
+      audit.action,
+      audit.module,
+      audit.details,
+      actor.memberCode
+    );
+    void addCollectionDoc('auditLogs', entry, reportSyncError);
   };
 
   const dispatchInAppAndPushNotification = (notif: EdirNotification) => {
-    persistCollectionDoc('notifications', notif);
-    broadcastLiveAlert('notification', notif as unknown as Record<string, unknown>);
+    void addCollectionDoc('notifications', notif, reportSyncError);
     if (currentUser && isNotificationForUser(notif, currentUser)) {
       setLiveToast(notif);
       showBrowserPushNotification(
@@ -339,37 +352,45 @@ export default function App() {
           ? true
           : existing.googleAdminPermission,
       };
-      persistCollectionDoc('members', upgraded);
-      const entry = createAuditEntry(
-        upgraded.fullNameEn,
-        upgraded.role,
-        upgraded.isItAdmin ? 'GOOGLE_IT_ADMIN_SIGNIN' : 'GOOGLE_SIGNIN',
-        'Authentication',
-        `Signed in via Google (${payload.email}).`,
-        upgraded.memberCode
+      void updateCollectionDoc(
+        'members',
+        existing.id,
+        {
+          googleEmail: upgraded.googleEmail,
+          ...(upgraded.photoUrl ? { photoUrl: upgraded.photoUrl } : {}),
+          role: upgraded.role,
+          accessStatus: upgraded.accessStatus,
+          approvalStatus: upgraded.approvalStatus,
+          ...(upgraded.locked !== undefined ? { locked: upgraded.locked } : {}),
+          ...(upgraded.isItAdmin !== undefined
+            ? { isItAdmin: upgraded.isItAdmin }
+            : {}),
+          ...(upgraded.googleAdminPermission !== undefined
+            ? { googleAdminPermission: upgraded.googleAdminPermission }
+            : {}),
+        },
+        reportSyncError
       );
-      persistCollectionDoc('auditLogs', entry);
-      setState((prev) => {
-        const next: EdirState = {
-          ...prev,
-          members: prev.members.map((m) =>
-            m.id === upgraded.id ? upgraded : m
-          ),
-          auditLogs: [entry, ...prev.auditLogs],
-        };
-        saveCachedState(next);
-        return next;
-      });
+      logAuditEvent(
+        {
+          action: upgraded.isItAdmin
+            ? 'GOOGLE_IT_ADMIN_SIGNIN'
+            : 'GOOGLE_SIGNIN',
+          module: 'Authentication',
+          details: `Signed in via Google (${payload.email}).`,
+        },
+        upgraded
+      );
       setCurrentUserId(upgraded.id);
       setShowPersonalPortal(false);
       return { ok: true };
     }
 
     if (isOwnerAdmin) {
-      const code = `EAW-${String(state.members.length + 1).padStart(3, '0')}`;
-      const id = `mem-gadmin-${Date.now()}`;
+      const code = getNextMemberCode(state.members);
+      const adminRef = doc(collection(db, 'members'));
       const newAdmin: MemberRecord = {
-        id,
+        id: adminRef.id,
         memberCode: code,
         fullNameAm: 'ምስጋና ተስፋዬ',
         fullNameEn: payload.displayName || 'Misgana Tesfaye',
@@ -390,36 +411,26 @@ export default function App() {
         registeredBy: 'IT System Admin Provisioning',
         approvedBy: 'System Admin',
         photoUrl: payload.photoURL,
-        qrToken: `EAW-ID:${code}:${id}`,
+        qrToken: `EAW-ID:${code}:${adminRef.id}`,
       };
-      const entry = createAuditEntry(
-        newAdmin.fullNameEn,
-        newAdmin.role,
-        'GOOGLE_IT_ADMIN_SIGNIN',
-        'Authentication',
-        `Provisioned and signed in Misgana Tesfaye (${payload.email}) as Auditor & IT System Admin.`,
-        newAdmin.memberCode
+      void setCollectionDoc('members', newAdmin, reportSyncError);
+      logAuditEvent(
+        {
+          action: 'GOOGLE_IT_ADMIN_SIGNIN',
+          module: 'Authentication',
+          details: `Provisioned and signed in Misgana Tesfaye (${payload.email}) as Auditor & IT System Admin.`,
+        },
+        newAdmin
       );
-      persistCollectionDoc('members', newAdmin);
-      persistCollectionDoc('auditLogs', entry);
-      setState((prev) => {
-        const next = {
-          ...prev,
-          members: [...prev.members, newAdmin],
-          auditLogs: [entry, ...prev.auditLogs],
-        };
-        saveCachedState(next);
-        return next;
-      });
       setCurrentUserId(newAdmin.id);
       setShowPersonalPortal(false);
       return { ok: true };
     }
 
-    const code = `EAW-${String(state.members.length + 1).padStart(3, '0')}`;
-    const id = `mem-greq-${Date.now()}`;
+    const code = getNextMemberCode(state.members);
+    const pendingRef = doc(collection(db, 'members'));
     const pendingUser: MemberRecord = {
-      id,
+      id: pendingRef.id,
       memberCode: code,
       fullNameAm: payload.displayName,
       fullNameEn: payload.displayName,
@@ -438,16 +449,11 @@ export default function App() {
       familyMembers: [],
       registeredBy: 'Google Sign-In Request',
       photoUrl: payload.photoURL,
-      qrToken: `EAW-ID:${code}:${id}`,
+      qrToken: `EAW-ID:${code}:${pendingRef.id}`,
       mustChangePassword: true,
       defaultTempPassword: DEFAULT_TEMP_PASSWORD,
     };
-    persistCollectionDoc('members', pendingUser);
-    setState((prev) => {
-      const next = { ...prev, members: [...prev.members, pendingUser] };
-      saveCachedState(next);
-      return next;
-    });
+    void setCollectionDoc('members', pendingUser, reportSyncError);
     return {
       ok: false,
       messageAm: `የGoogle መለያዎ (${payload.email}) በመጠባበቅ ላይ ተመዝግቧል። ዋና ሰብሳቢው ሲያጸድቁ እና የሲስተም አስተዳዳሪው (ምስጋና ተስፋዬ) ፈቃድ ሲሰጥዎ መግባት ይችላሉ።`,
@@ -459,7 +465,7 @@ export default function App() {
     try {
       await signOut(auth);
     } catch {
-      // Ignore if session was local quick-switch
+      // Ignore if session was member-credential login
     }
     setCurrentUserId(null);
     setForcePasswordChange(false);
@@ -470,34 +476,26 @@ export default function App() {
   };
 
   // ============================================================================
-  // HANDLERS (Persisted to Firestore + RTDB + Immutable Audit Log)
+  // HANDLERS (Real-time Firestore CRUD + Immutable Audit Log)
   // ============================================================================
   const handleUpdatePassword = (newPasswordHash: string) => {
     if (!currentUser) return;
     const nowStamp = new Date().toISOString().replace('T', ' ').slice(0, 16);
-    commitState(
-      (prev) => {
-        const members = prev.members.map((m) =>
-          m.id === currentUser.id
-            ? {
-                ...m,
-                passwordHash: newPasswordHash,
-                mustChangePassword: false,
-                defaultTempPassword: undefined,
-                lastPasswordResetAt: nowStamp,
-              }
-            : m
-        );
-        const updated = members.find((m) => m.id === currentUser.id);
-        if (updated) persistCollectionDoc('members', updated);
-        return { ...prev, members };
-      },
-      {
-        action: 'USER_PASSWORD_CHANGED',
-        module: 'Authentication',
-        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) set a new personal password in-app at ${nowStamp}.`,
-      }
-    );
+    void updateDoc(doc(db, 'members', currentUser.id), {
+      passwordHash: newPasswordHash,
+      mustChangePassword: false,
+      defaultTempPassword: deleteField(),
+      lastPasswordResetAt: nowStamp,
+    }).catch((err) => {
+      reportSyncError(
+        logFirestoreError(err, OperationType.UPDATE, `members/${currentUser.id}`)
+      );
+    });
+    logAuditEvent({
+      action: 'USER_PASSWORD_CHANGED',
+      module: 'Authentication',
+      details: `${currentUser.fullNameEn} (${currentUser.memberCode}) set a new personal password in-app at ${nowStamp}.`,
+    });
     setForcePasswordChange(false);
     setShowChangePassword(false);
   };
@@ -525,24 +523,17 @@ export default function App() {
           };
     }
 
-    const newRec: PaymentReceipt = {
+    const newRecPayload: Omit<PaymentReceipt, 'id'> = {
       ...payload,
-      id: `rec-${Date.now()}`,
       status: 'pending',
       submittedAt: new Date().toISOString().slice(0, 10),
     };
-    persistCollectionDoc('paymentReceipts', newRec);
-    commitState(
-      (prev) => ({
-        ...prev,
-        paymentReceipts: [newRec, ...prev.paymentReceipts],
-      }),
-      {
-        action: 'RECEIPT_SUBMITTED',
-        module: 'Finance',
-        details: `${payload.memberCode} submitted ${payload.amount} ETB via ${payload.channel} (${payload.referenceNumber}).`,
-      }
-    );
+    void addCollectionDoc('paymentReceipts', newRecPayload, reportSyncError);
+    logAuditEvent({
+      action: 'RECEIPT_SUBMITTED',
+      module: 'Finance',
+      details: `${payload.memberCode} submitted ${payload.amount} ETB via ${payload.channel} (${payload.referenceNumber}).`,
+    });
     return { ok: true };
   };
 
@@ -550,9 +541,8 @@ export default function App() {
     payload: Omit<EmergencyAlert, 'id' | 'status' | 'createdAt'>
   ) => {
     const nowStamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-    const newAlert: EmergencyAlert = {
+    const newAlertPayload: Omit<EmergencyAlert, 'id'> = {
       ...payload,
-      id: `emg-${Date.now()}`,
       status: 'active',
       createdAt: nowStamp,
     };
@@ -570,83 +560,60 @@ export default function App() {
       readByMemberIds: [],
       actionTab: 'records_alerts',
     };
-    persistCollectionDoc('emergencies', newAlert);
-    broadcastLiveAlert('emergency', newAlert as unknown as Record<string, unknown>);
+    void addCollectionDoc('emergencies', newAlertPayload, reportSyncError);
     dispatchInAppAndPushNotification(notif);
-    commitState(
-      (prev) => ({
-        ...prev,
-        emergencies: [newAlert, ...prev.emergencies],
-        notifications: [notif, ...(prev.notifications || [])],
-      }),
-      {
-        action: 'EMERGENCY_ALERT_SENT',
-        module: 'Emergency Notification',
-        details: `${payload.memberNameEn} (${payload.memberCode}) reported ${payload.emergencyType}: ${payload.relationAffected}.`,
-      }
-    );
+    logAuditEvent({
+      action: 'EMERGENCY_ALERT_SENT',
+      module: 'Emergency Notification',
+      details: `${payload.memberNameEn} (${payload.memberCode}) reported ${payload.emergencyType}: ${payload.relationAffected}.`,
+    });
   };
 
   const handleSubmitRequest = (
     payload: Omit<EdirRequest, 'id' | 'status' | 'createdAt'>
   ) => {
-    const newReq: EdirRequest = {
+    const newReqPayload: Omit<EdirRequest, 'id'> = {
       ...payload,
-      id: `req-${Date.now()}`,
       status: 'submitted',
       createdAt: new Date().toISOString().slice(0, 10),
     };
-    persistCollectionDoc('requests', newReq);
-    commitState(
-      (prev) => ({
-        ...prev,
-        requests: [newReq, ...prev.requests],
-      }),
-      {
-        action: 'REQUEST_SUBMITTED',
-        module: 'Operations & Property',
-        details: `${payload.memberNameEn} submitted ${payload.requestType} request: ${payload.subjectEn}.`,
-      }
-    );
+    void addCollectionDoc('requests', newReqPayload, reportSyncError);
+    logAuditEvent({
+      action: 'REQUEST_SUBMITTED',
+      module: 'Operations & Property',
+      details: `${payload.memberNameEn} submitted ${payload.requestType} request: ${payload.subjectEn}.`,
+    });
   };
 
   const handleUpdateFamily = (
     memberId: string,
     familyMembers: FamilyMember[]
   ) => {
-    commitState(
-      (prev) => {
-        const members = prev.members.map((m) =>
-          m.id === memberId ? { ...m, familyMembers } : m
-        );
-        const updated = members.find((m) => m.id === memberId);
-        if (updated) persistCollectionDoc('members', updated);
-        return { ...prev, members };
-      },
-      {
-        action: 'FAMILY_REGISTRY_UPDATED',
-        module: 'Members & Family',
-        details: `Updated family registry (${familyMembers.length} dependents) for ${memberId}.`,
-      }
+    void updateCollectionDoc(
+      'members',
+      memberId,
+      { familyMembers },
+      reportSyncError
     );
+    logAuditEvent({
+      action: 'FAMILY_REGISTRY_UPDATED',
+      module: 'Members & Family',
+      details: `Updated family registry (${familyMembers.length} dependents) for ${memberId}.`,
+    });
   };
 
   const handleUpdatePhoto = (memberId: string, photoUrl: string) => {
-    commitState(
-      (prev) => {
-        const members = prev.members.map((m) =>
-          m.id === memberId ? { ...m, photoUrl } : m
-        );
-        const updated = members.find((m) => m.id === memberId);
-        if (updated) persistCollectionDoc('members', updated);
-        return { ...prev, members };
-      },
-      {
-        action: 'MEMBER_PHOTO_UPDATED',
-        module: 'Digital ID',
-        details: `Updated Digital ID photo for ${memberId}.`,
-      }
+    void updateCollectionDoc(
+      'members',
+      memberId,
+      { photoUrl },
+      reportSyncError
     );
+    logAuditEvent({
+      action: 'MEMBER_PHOTO_UPDATED',
+      module: 'Digital ID',
+      details: `Updated Digital ID photo for ${memberId}.`,
+    });
   };
 
   const handleScanAttendance = (scannedValue: string) => {
@@ -711,21 +678,12 @@ export default function App() {
       checkedInAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
       checkedInBy: currentUser?.fullNameEn || 'QR Scanner',
     };
-    persistCollectionDoc('attendance', record);
-    commitState(
-      (prev) => ({
-        ...prev,
-        attendance: [
-          record,
-          ...prev.attendance.filter((a) => a.id !== attId),
-        ],
-      }),
-      {
-        action: 'QR_ATTENDANCE_CHECKIN',
-        module: 'Meetings',
-        details: `QR check-in recorded for ${targetMember.fullNameEn} (${targetMember.memberCode}).`,
-      }
-    );
+    void setCollectionDoc('attendance', record, reportSyncError);
+    logAuditEvent({
+      action: 'QR_ATTENDANCE_CHECKIN',
+      module: 'Meetings',
+      details: `QR check-in recorded for ${targetMember.fullNameEn} (${targetMember.memberCode}).`,
+    });
 
     return {
       ok: true,
@@ -738,9 +696,8 @@ export default function App() {
     d: Omit<CommitteeDirective, 'id' | 'issuedAt' | 'status'>
   ) => {
     const today = new Date().toISOString().slice(0, 10);
-    const newDir: CommitteeDirective = {
+    const newDirPayload: Omit<CommitteeDirective, 'id'> = {
       ...d,
-      id: `dir-${Date.now()}`,
       issuedAt: today,
       status: 'open',
     };
@@ -758,47 +715,33 @@ export default function App() {
       actorRole: currentUser?.role,
       readByMemberIds: [],
     };
-    persistCollectionDoc('directives', newDir);
+    void addCollectionDoc('directives', newDirPayload, reportSyncError);
     dispatchInAppAndPushNotification(notif);
-    commitState(
-      (prev) => ({
-        ...prev,
-        directives: [newDir, ...prev.directives],
-        notifications: [notif, ...(prev.notifications || [])],
-      }),
-      {
-        action: 'DIRECTIVE_ISSUED',
-        module: 'Executive Console',
-        details: `Chairman issued directive: ${d.titleEn}`,
-      }
-    );
+    logAuditEvent({
+      action: 'DIRECTIVE_ISSUED',
+      module: 'Executive Console',
+      details: `Chairman issued directive: ${d.titleEn}`,
+    });
   };
 
   const handleApproveMember = (
     memberId: string,
     decision: 'approved' | 'rejected'
   ) => {
-    commitState(
-      (prev) => {
-        const members = prev.members.map((m) =>
-          m.id === memberId
-            ? {
-                ...m,
-                approvalStatus: decision,
-                approvedBy: currentUser?.fullNameEn,
-              }
-            : m
-        );
-        const updated = members.find((m) => m.id === memberId);
-        if (updated) persistCollectionDoc('members', updated);
-        return { ...prev, members };
-      },
+    void updateCollectionDoc(
+      'members',
+      memberId,
       {
-        action: decision === 'approved' ? 'MEMBER_APPROVED' : 'MEMBER_REJECTED',
-        module: 'Members & Approvals',
-        details: `Chairman ${decision} member application ${memberId}.`,
-      }
+        approvalStatus: decision,
+        approvedBy: currentUser?.fullNameEn || '',
+      },
+      reportSyncError
     );
+    logAuditEvent({
+      action: decision === 'approved' ? 'MEMBER_APPROVED' : 'MEMBER_REJECTED',
+      module: 'Members & Approvals',
+      details: `Chairman ${decision} member application ${memberId}.`,
+    });
   };
 
   const handleRegisterMember = (
@@ -814,47 +757,52 @@ export default function App() {
       | 'approvalStatus'
     >
   ): MemberRecord => {
-    const num = state.members.length + 1;
-    const code = `EAW-${String(num).padStart(3, '0')}`;
-    const id = `mem-${Date.now()}`;
+    const code = getNextMemberCode(state.members);
     const tempPwd = payload.defaultTempPassword || DEFAULT_TEMP_PASSWORD;
-    const newMem: MemberRecord = {
+    const joinedDate = new Date().toISOString().slice(0, 10);
+    const registeredBy = currentUser?.fullNameEn || 'Zenaye Tesema (Secretary)';
+
+    const basePayload: Omit<MemberRecord, 'id' | 'qrToken'> & {
+      qrToken?: string;
+    } = {
       ...payload,
-      id,
       memberCode: code,
-      joinedDate: new Date().toISOString().slice(0, 10),
-      qrToken: `EAW-ID:${code}:${id}`,
+      joinedDate,
       paidMonths: [],
-      registeredBy: currentUser?.fullNameEn || 'Zenaye Tesema (Secretary)',
+      registeredBy,
       accessStatus: 'pending',
       approvalStatus: 'pending_chairman',
       mustChangePassword: true,
       defaultTempPassword: tempPwd,
     };
 
-    hashPassword(tempPwd).then((digest) => {
-      const withHash: MemberRecord = { ...newMem, passwordHash: digest };
-      persistCollectionDoc('members', withHash);
-      setState((prev) => {
-        const next = {
-          ...prev,
-          members: prev.members.map((m) => (m.id === id ? withHash : m)),
-        };
-        saveCachedState(next);
-        return next;
-      });
+    void (async () => {
+      try {
+        const digest = await hashPassword(tempPwd);
+        const docRef = await addDoc(
+          collection(db, 'members'),
+          stripUndefinedDeep({ ...basePayload, passwordHash: digest })
+        );
+        await updateDoc(docRef, {
+          id: docRef.id,
+          qrToken: `EAW-ID:${code}:${docRef.id}`,
+        });
+      } catch (err) {
+        reportSyncError(logFirestoreError(err, OperationType.CREATE, 'members'));
+      }
+    })();
+
+    logAuditEvent({
+      action: 'MEMBER_REGISTERED',
+      module: 'Members & Registration',
+      details: `Registered ${payload.fullNameEn} (${code}, ${payload.residenceCityEn}) with silent default temp password.`,
     });
 
-    persistCollectionDoc('members', newMem);
-    commitState(
-      (prev) => ({ ...prev, members: [...prev.members, newMem] }),
-      {
-        action: 'MEMBER_REGISTERED',
-        module: 'Members & Registration',
-        details: `Registered ${newMem.fullNameEn} (${code}, ${newMem.residenceCityEn}) with silent default temp password.`,
-      }
-    );
-    return newMem;
+    return {
+      ...basePayload,
+      id: `pending-${code}`,
+      qrToken: `EAW-ID:${code}`,
+    };
   };
 
   const handleImportLegacyMembers = (
@@ -868,37 +816,54 @@ export default function App() {
       residenceCityEn: string;
     }[]
   ): MemberRecord[] => {
-    const startNum = state.members.length + 1;
+    const maxNum = state.members.reduce((max, m) => {
+      const match = m.memberCode?.match(/EAW-(\d+)/i);
+      const n = match ? parseInt(match[1], 10) : 0;
+      return Math.max(max, n);
+    }, 0);
     const today = new Date().toISOString().slice(0, 10);
+    const registeredBy = currentUser?.fullNameEn || 'Zenaye Tesema (Secretary)';
+
     const created: MemberRecord[] = rows.map((row, idx) => {
-      const code = `EAW-${String(startNum + idx).padStart(3, '0')}`;
-      const id = `mem-imp-${Date.now()}-${idx}`;
-      const m: MemberRecord = {
+      const code = `EAW-${String(maxNum + 1 + idx).padStart(3, '0')}`;
+      const memberRef = doc(collection(db, 'members'));
+      return {
         ...row,
-        id,
+        id: memberRef.id,
         memberCode: code,
         role: 'member',
         joinedDate: today,
-        qrToken: `EAW-ID:${code}:${id}`,
+        qrToken: `EAW-ID:${code}:${memberRef.id}`,
         paidMonths: [],
         familyMembers: [],
-        registeredBy: currentUser?.fullNameEn || 'Zenaye Tesema (Secretary)',
+        registeredBy,
         accessStatus: 'pending',
         approvalStatus: 'pending_chairman',
         mustChangePassword: true,
         defaultTempPassword: DEFAULT_TEMP_PASSWORD,
       };
-      persistCollectionDoc('members', m);
-      return m;
     });
-    commitState(
-      (prev) => ({ ...prev, members: [...prev.members, ...created] }),
-      {
-        action: 'LEGACY_CSV_IMPORT',
-        module: 'Members & Registration',
-        details: `Imported ${created.length} legacy members via CSV with silent temporary password.`,
+
+    void (async () => {
+      try {
+        const digest = await hashPassword(DEFAULT_TEMP_PASSWORD);
+        const ops = created.map((m) => (b: ReturnType<typeof writeBatch>) =>
+          b.set(
+            doc(db, 'members', m.id),
+            stripUndefinedDeep({ ...m, passwordHash: digest })
+          )
+        );
+        await commitBatchOps(ops);
+      } catch (err) {
+        reportSyncError(logFirestoreError(err, OperationType.WRITE, 'members'));
       }
-    );
+    })();
+
+    logAuditEvent({
+      action: 'LEGACY_CSV_IMPORT',
+      module: 'Members & Registration',
+      details: `Imported ${created.length} legacy members via CSV with silent temporary password.`,
+    });
     return created;
   };
 
@@ -910,7 +875,8 @@ export default function App() {
   ) => {
     if (!isItSystemAdmin(currentUser) || !currentUser) return;
     const target = state.members.find((m) => m.id === memberId);
-    const roleChanged = Boolean(role && target && role !== target.role);
+    if (!target) return;
+    const roleChanged = Boolean(role && role !== target.role);
     const auditAction = roleChanged
       ? 'USER_ROLE_CHANGED'
       : accessStatus === 'active'
@@ -920,40 +886,30 @@ export default function App() {
       : 'USER_ACCESS_UPDATED';
 
     const applyUpdate = (digest?: string) => {
-      commitState(
-        (prev) => {
-          const members = prev.members.map((m) => {
-            if (m.id !== memberId) return m;
-            const nextRole = role ?? m.role;
-            return {
-              ...m,
-              accessStatus,
-              role: nextRole,
-              locked: accessStatus === 'active' ? false : m.locked,
-              isItAdmin: nextRole === 'auditor' ? true : m.isItAdmin,
-              ...(digest
-                ? {
-                    passwordHash: digest,
-                    mustChangePassword: true,
-                    defaultTempPassword: tempPassword || DEFAULT_TEMP_PASSWORD,
-                  }
-                : {}),
-            };
-          });
-          const updated = members.find((m) => m.id === memberId);
-          if (updated) persistCollectionDoc('members', updated);
-          return { ...prev, members };
-        },
-        {
-          action: auditAction,
-          module: 'IT System Admin & Access',
-          details: `Admin ${currentUser.fullNameEn} (${currentUser.memberCode}) updated ${
-            target?.fullNameEn || memberId
-          } (${target?.memberCode || memberId}): access=${accessStatus}${
-            role ? `, role=${target?.role}→${role}` : ''
-          }${tempPassword ? ' (silent temp password assigned)' : ''} at ${new Date().toISOString()}.`,
-        }
-      );
+      const nextRole = role ?? target.role;
+      const patch: Record<string, unknown> = {
+        accessStatus,
+        role: nextRole,
+        locked: accessStatus === 'active' ? false : Boolean(target.locked),
+        isItAdmin: nextRole === 'auditor' ? true : Boolean(target.isItAdmin),
+        ...(digest
+          ? {
+              passwordHash: digest,
+              mustChangePassword: true,
+              defaultTempPassword: tempPassword || DEFAULT_TEMP_PASSWORD,
+            }
+          : {}),
+      };
+      void updateCollectionDoc('members', memberId, patch, reportSyncError);
+      logAuditEvent({
+        action: auditAction,
+        module: 'IT System Admin & Access',
+        details: `Admin ${currentUser.fullNameEn} (${currentUser.memberCode}) updated ${
+          target.fullNameEn
+        } (${target.memberCode}): access=${accessStatus}${
+          role ? `, role=${target.role}→${role}` : ''
+        }${tempPassword ? ' (silent temp password assigned)' : ''} at ${new Date().toISOString()}.`,
+      });
     };
 
     if (tempPassword) {
@@ -970,49 +926,40 @@ export default function App() {
   ) => {
     if (!isItSystemAdmin(currentUser) || !currentUser) return;
     const target = state.members.find((m) => m.id === memberId);
+    if (!target) return;
     const nowStamp = new Date().toISOString().replace('T', ' ').slice(0, 16);
     const effectivePwd = tempPassword || DEFAULT_TEMP_PASSWORD;
 
     const applyReset = (digest?: string) => {
-      commitState(
-        (prev) => {
-          const members = prev.members.map((m) => {
-            if (m.id !== memberId) return m;
-            return {
-              ...m,
-              locked: false,
-              accessStatus:
-                mode === 'unlock' && m.accessStatus === 'suspended'
-                  ? 'active'
-                  : m.accessStatus,
-              ...(mode === 'reset'
-                ? {
-                    passwordHash: digest || m.passwordHash,
-                    mustChangePassword: true,
-                    defaultTempPassword: effectivePwd,
-                    lastPasswordResetAt: nowStamp,
-                    lastPasswordResetBy: `${currentUser.fullNameEn} (${currentUser.memberCode})`,
-                  }
-                : {}),
-            };
-          });
-          const updated = members.find((m) => m.id === memberId);
-          if (updated) persistCollectionDoc('members', updated);
-          return { ...prev, members };
-        },
-        {
-          action:
-            mode === 'reset'
-              ? 'SILENT_TEMP_PASSWORD_ASSIGNED'
-              : 'ACCOUNT_UNLOCKED',
-          module: 'IT System Admin & Security',
-          details: `Admin ${currentUser.fullNameEn} (${currentUser.memberCode}) ${
-            mode === 'reset'
-              ? 'assigned silent temporary password & cleared lock (no email sent)'
-              : 'unlocked account'
-          } for ${target?.fullNameEn || memberId} (${target?.memberCode || memberId}) at ${nowStamp}.`,
-        }
-      );
+      const patch: Record<string, unknown> = {
+        locked: false,
+        accessStatus:
+          mode === 'unlock' && target.accessStatus === 'suspended'
+            ? 'active'
+            : target.accessStatus,
+        ...(mode === 'reset'
+          ? {
+              ...(digest ? { passwordHash: digest } : {}),
+              mustChangePassword: true,
+              defaultTempPassword: effectivePwd,
+              lastPasswordResetAt: nowStamp,
+              lastPasswordResetBy: `${currentUser.fullNameEn} (${currentUser.memberCode})`,
+            }
+          : {}),
+      };
+      void updateCollectionDoc('members', memberId, patch, reportSyncError);
+      logAuditEvent({
+        action:
+          mode === 'reset'
+            ? 'SILENT_TEMP_PASSWORD_ASSIGNED'
+            : 'ACCOUNT_UNLOCKED',
+        module: 'IT System Admin & Security',
+        details: `Admin ${currentUser.fullNameEn} (${currentUser.memberCode}) ${
+          mode === 'reset'
+            ? 'assigned silent temporary password & cleared lock (no email sent)'
+            : 'unlocked account'
+        } for ${target.fullNameEn} (${target.memberCode}) at ${nowStamp}.`,
+      });
     };
 
     if (mode === 'reset') {
@@ -1027,38 +974,24 @@ export default function App() {
     nextStatus: EdirRequest['status'],
     note?: string
   ) => {
-    commitState(
-      (prev) => {
-        const requests = prev.requests.map((r) =>
-          r.id === reqId
-            ? {
-                ...r,
-                status: nextStatus,
-                reviewedByVc:
-                  nextStatus === 'vice_chairman_reviewed'
-                    ? currentUser?.fullNameEn
-                    : r.reviewedByVc,
-                viceChairmanNote:
-                  nextStatus === 'vice_chairman_reviewed'
-                    ? note || r.viceChairmanNote
-                    : r.viceChairmanNote,
-                approvedByChairman:
-                  nextStatus === 'chairman_approved'
-                    ? currentUser?.fullNameEn
-                    : r.approvedByChairman,
-              }
-            : r
-        );
-        const updated = requests.find((r) => r.id === reqId);
-        if (updated) persistCollectionDoc('requests', updated);
-        return { ...prev, requests };
-      },
-      {
-        action: 'REQUEST_STAGE_UPDATED',
-        module: 'Operations & Property',
-        details: `Request ${reqId} moved to ${nextStatus}.`,
-      }
-    );
+    const patch: Record<string, unknown> = {
+      status: nextStatus,
+      ...(nextStatus === 'vice_chairman_reviewed'
+        ? {
+            reviewedByVc: currentUser?.fullNameEn,
+            ...(note ? { viceChairmanNote: note } : {}),
+          }
+        : {}),
+      ...(nextStatus === 'chairman_approved'
+        ? { approvedByChairman: currentUser?.fullNameEn }
+        : {}),
+    };
+    void updateCollectionDoc('requests', reqId, patch, reportSyncError);
+    logAuditEvent({
+      action: 'REQUEST_STAGE_UPDATED',
+      module: 'Operations & Property',
+      details: `Request ${reqId} moved to ${nextStatus}.`,
+    });
   };
 
   const handleAuthorizeDisbursement = (
@@ -1072,132 +1005,111 @@ export default function App() {
       return;
     }
     const actorLabel = `${currentUser.fullNameEn} (${ROLE_LABELS[currentUser.role].en})`;
-    commitState(
-      (prev) => {
-        const disbursements = prev.disbursements.map((d) =>
-          d.id === disId
-            ? {
-                ...d,
-                status: decision,
-                authorizedBy: actorLabel,
-                authorizedAt: new Date().toISOString().slice(0, 10),
-              }
-            : d
-        );
-        const updated = disbursements.find((d) => d.id === disId);
-        if (updated) persistCollectionDoc('disbursements', updated);
-        return { ...prev, disbursements };
-      },
+    void updateCollectionDoc(
+      'disbursements',
+      disId,
       {
-        action:
-          decision === 'authorized_for_cashier'
-            ? 'DISBURSEMENT_AUTHORIZED'
-            : 'DISBURSEMENT_REJECTED',
-        module: 'Finance',
-        details: `${ROLE_LABELS[currentUser.role].en} ${currentUser.fullNameEn} ${decision} disbursement ${disId}.`,
-      }
+        status: decision,
+        authorizedBy: actorLabel,
+        authorizedAt: new Date().toISOString().slice(0, 10),
+      },
+      reportSyncError
     );
+    logAuditEvent({
+      action:
+        decision === 'authorized_for_cashier'
+          ? 'DISBURSEMENT_AUTHORIZED'
+          : 'DISBURSEMENT_REJECTED',
+      module: 'Finance',
+      details: `${ROLE_LABELS[currentUser.role].en} ${currentUser.fullNameEn} ${decision} disbursement ${disId}.`,
+    });
   };
 
   const handleCreateDisbursement = (
     payload: Omit<DisbursementRequest, 'id' | 'status' | 'createdAt'>
   ) => {
     const category = payload.category || 'benefit';
-    const newDis: DisbursementRequest = {
+    const newDisPayload: Omit<DisbursementRequest, 'id'> = {
       ...payload,
       category,
       requestedBy: payload.requestedBy || currentUser?.fullNameEn,
       requestedByRole: payload.requestedByRole || currentUser?.role,
-      id: `dis-${Date.now()}`,
       status: 'pending_vice_chairman',
       createdAt: new Date().toISOString().slice(0, 10),
     };
-    persistCollectionDoc('disbursements', newDis);
-    commitState(
-      (prev) => ({ ...prev, disbursements: [newDis, ...prev.disbursements] }),
-      {
-        action: 'DISBURSEMENT_REQUESTED',
-        module: 'Finance',
-        details: `Created ${category} (${payload.benefitType}) request for ${payload.memberNameEn} (${payload.amount} ETB).`,
-      }
-    );
+    void addCollectionDoc('disbursements', newDisPayload, reportSyncError);
+    logAuditEvent({
+      action: 'DISBURSEMENT_REQUESTED',
+      module: 'Finance',
+      details: `Created ${category} (${payload.benefitType}) request for ${payload.memberNameEn} (${payload.amount} ETB).`,
+    });
   };
 
   const handleExecuteDisbursement = (disId: string, payoutRef: string) => {
-    commitState(
-      (prev) => {
-        const target = prev.disbursements.find((d) => d.id === disId);
-        if (!target || target.status === 'paid') return prev;
-        const today = new Date().toISOString().slice(0, 10);
-        const disbursements = prev.disbursements.map((d) =>
-          d.id === disId
-            ? {
-                ...d,
-                status: 'paid' as const,
-                paidBy: currentUser?.fullNameEn,
-                paidAt: today,
-                payoutRef,
-              }
-            : d
-        );
-        const updated = disbursements.find((d) => d.id === disId);
-        if (updated) persistCollectionDoc('disbursements', updated);
+    const target = state.disbursements.find((d) => d.id === disId);
+    if (!target || target.status === 'paid') return;
+    const today = new Date().toISOString().slice(0, 10);
 
-        let nextAssets = prev.assets;
-        if (target.category === 'asset_purchase') {
-          const existingAsset =
-            target.assetId && target.assetId !== 'new'
-              ? prev.assets.find((a) => a.id === target.assetId)
-              : undefined;
-          if (existingAsset) {
-            const addQty = Math.max(0, target.assetQuantity || 0);
-            const nextTotalQty = existingAsset.totalQuantity + addQty;
-            const nextAvailQty = existingAsset.availableQuantity + addQty;
-            const existingTotalValue =
-              existingAsset.totalQuantity * existingAsset.unitValue;
-            const nextUnitValue =
-              nextTotalQty > 0
-                ? (existingTotalValue + target.amount) / nextTotalQty
-                : 0;
-            const updatedAsset: EdirAsset = {
-              ...existingAsset,
-              totalQuantity: nextTotalQty,
-              availableQuantity: nextAvailQty,
-              unitValue: nextUnitValue,
-            };
-            persistCollectionDoc('assets', updatedAsset);
-            nextAssets = prev.assets.map((a) =>
-              a.id === updatedAsset.id ? updatedAsset : a
-            );
-          } else {
-            const qty = Math.max(1, target.assetQuantity || 1);
-            const newAsset: EdirAsset = {
-              id:
-                target.assetId && target.assetId !== 'new'
-                  ? target.assetId
-                  : `ast-${Date.now()}`,
-              nameAm: target.assetNameAm || target.benefitType,
-              nameEn: target.assetNameEn || target.benefitType,
-              category: target.assetCategory || 'other',
-              totalQuantity: qty,
-              availableQuantity: qty,
-              conditionSummaryAm: 'በወጪ ግዥ የተመዘገበ',
-              conditionSummaryEn: 'Recorded via paid purchase expense',
-              unitValue: target.amount / qty,
-            };
-            persistCollectionDoc('assets', newAsset);
-            nextAssets = [...prev.assets, newAsset];
-          }
-        }
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'disbursements', disId), stripUndefinedDeep({
+      status: 'paid',
+      paidBy: currentUser?.fullNameEn,
+      paidAt: today,
+      payoutRef,
+    }));
 
-        return { ...prev, disbursements, assets: nextAssets };
-      },
-      {
-        action: 'DISBURSEMENT_PAID',
-        module: 'Finance',
-        details: `Cashier executed disbursement ${disId} (Ref: ${payoutRef}).`,
+    if (target.category === 'asset_purchase') {
+      const existingAsset =
+        target.assetId && target.assetId !== 'new'
+          ? state.assets.find((a) => a.id === target.assetId)
+          : undefined;
+      if (existingAsset) {
+        const addQty = Math.max(0, target.assetQuantity || 0);
+        const nextTotalQty = existingAsset.totalQuantity + addQty;
+        const nextAvailQty = existingAsset.availableQuantity + addQty;
+        const existingTotalValue =
+          existingAsset.totalQuantity * existingAsset.unitValue;
+        const nextUnitValue =
+          nextTotalQty > 0
+            ? (existingTotalValue + target.amount) / nextTotalQty
+            : 0;
+        batch.update(doc(db, 'assets', existingAsset.id), {
+          totalQuantity: nextTotalQty,
+          availableQuantity: nextAvailQty,
+          unitValue: nextUnitValue,
+        });
+      } else {
+        const qty = Math.max(1, target.assetQuantity || 1);
+        const assetRef =
+          target.assetId && target.assetId !== 'new'
+            ? doc(db, 'assets', target.assetId)
+            : doc(collection(db, 'assets'));
+        const newAsset: EdirAsset = {
+          id: assetRef.id,
+          nameAm: target.assetNameAm || target.benefitType,
+          nameEn: target.assetNameEn || target.benefitType,
+          category: target.assetCategory || 'other',
+          totalQuantity: qty,
+          availableQuantity: qty,
+          conditionSummaryAm: 'በወጪ ግዥ የተመዘገበ',
+          conditionSummaryEn: 'Recorded via paid purchase expense',
+          unitValue: target.amount / qty,
+        };
+        batch.set(assetRef, stripUndefinedDeep(newAsset));
       }
-    );
+    }
+
+    void batch.commit().catch((err) => {
+      reportSyncError(
+        logFirestoreError(err, OperationType.WRITE, `disbursements/${disId}`)
+      );
+    });
+
+    logAuditEvent({
+      action: 'DISBURSEMENT_PAID',
+      module: 'Finance',
+      details: `Cashier executed disbursement ${disId} (Ref: ${payoutRef}).`,
+    });
   };
 
   const handleVerifyReceipt = (
@@ -1207,217 +1119,193 @@ export default function App() {
   ) => {
     const today = new Date().toISOString().slice(0, 10);
     const isVc = currentUser?.role === 'vice_chairman';
-    const existingReceipt = state.paymentReceipts.find((r) => r.id === receiptId);
-    let receiptNotif: EdirNotification | null = null;
-    if (existingReceipt) {
-      receiptNotif = {
-        id: `notif-rec-${Date.now()}`,
-        recipientMemberId: existingReceipt.memberId,
-        category: 'receipt_status',
-        priority: decision === 'rejected' ? 'urgent' : 'normal',
-        titleAm:
-          decision === 'verified'
-            ? `የክፍያ ደረሰኝ ተረጋግጧል (${formatETB(existingReceipt.amount, 'am')})`
-            : `የክፍያ ደረሰኝ ተመልሷል (${formatETB(existingReceipt.amount, 'am')})`,
-        titleEn:
-          decision === 'verified'
-            ? `Payment Receipt Verified (${formatETB(existingReceipt.amount, 'en')})`
-            : `Payment Receipt Rejected (${formatETB(existingReceipt.amount, 'en')})`,
-        bodyAm:
-          decision === 'verified'
-            ? `በ ${existingReceipt.channel} (Ref: ${existingReceipt.referenceNumber}) የላኩት ክፍያ በመዝገብዎ ላይ ተካቷል።`
-            : `በ ${existingReceipt.channel} (Ref: ${existingReceipt.referenceNumber}) የላኩት ደረሰኝ አልጸደቀም።${note ? ` ምክንያት: ${note}` : ''}`,
-        bodyEn:
-          decision === 'verified'
-            ? `Your ${existingReceipt.channel} receipt (Ref: ${existingReceipt.referenceNumber}) has been verified and credited to your ledger.`
-            : `Your ${existingReceipt.channel} receipt (Ref: ${existingReceipt.referenceNumber}) was rejected.${note ? ` Note: ${note}` : ''}`,
-        createdAt: today,
-        createdBy: currentUser?.fullNameEn || 'Cashier',
-        actorRole: currentUser?.role,
-        readByMemberIds: [],
-        actionTab: 'pay_receipt',
-      };
-      dispatchInAppAndPushNotification(receiptNotif);
+    const target = state.paymentReceipts.find((r) => r.id === receiptId);
+    if (!target) return;
+
+    const batch = writeBatch(db);
+    batch.update(
+      doc(db, 'paymentReceipts', receiptId),
+      stripUndefinedDeep({
+        status: decision,
+        ...(note !== undefined ? { reviewerNote: note } : {}),
+        reviewedBy: currentUser?.fullNameEn,
+        reviewedAt: today,
+        ...(isVc
+          ? {
+              authorizedByVc: currentUser?.fullNameEn,
+              authorizedAtVc: today,
+            }
+          : {}),
+      })
+    );
+
+    if (decision === 'verified' && target.status !== 'verified') {
+      const effConfig = getEffectiveBillingConfig(state.billingConfig);
+      const lineItems: PaymentLineItem[] =
+        target.items && target.items.length > 0
+          ? target.items
+          : [
+              {
+                paymentType:
+                  target.paymentType === 'combined'
+                    ? 'monthly'
+                    : target.paymentType,
+                amount: Math.max(
+                  0,
+                  target.paymentType === 'monthly'
+                    ? target.amount - (target.penaltyIncluded || 0)
+                    : target.amount
+                ),
+                targetMonths: target.targetMonths,
+                specialContributionId: target.specialContributionId,
+              },
+            ];
+
+      const hasLedgerItems = lineItems.some(
+        (it) =>
+          it.paymentType === 'monthly' ||
+          it.paymentType === 'founding' ||
+          it.paymentType === 'tent' ||
+          it.paymentType === 'chair'
+      );
+
+      if (hasLedgerItems) {
+        const targetMember = state.members.find((m) => m.id === target.memberId);
+        if (targetMember) {
+          const ledger = getMemberContributionLedger(targetMember, effConfig);
+          for (const item of lineItems) {
+            const itemAmt = Math.max(0, Number(item.amount) || 0);
+            if (itemAmt <= 0) continue;
+
+            if (item.paymentType === 'founding') {
+              ledger.foundingPaid =
+                Math.round((ledger.foundingPaid + itemAmt) * 100) / 100;
+            } else if (item.paymentType === 'tent') {
+              ledger.tentPaid =
+                Math.round((ledger.tentPaid + itemAmt) * 100) / 100;
+            } else if (item.paymentType === 'chair') {
+              ledger.chairPaid =
+                Math.round((ledger.chairPaid + itemAmt) * 100) / 100;
+            } else if (item.paymentType === 'monthly') {
+              let principal = itemAmt;
+              const targetMos = (
+                item.targetMonths && item.targetMonths.length > 0
+                  ? [...item.targetMonths]
+                  : target.targetMonths && target.targetMonths.length > 0
+                  ? [...target.targetMonths]
+                  : [...effConfig.activeBillingMonths]
+              ).sort(compareEcMonthKeys);
+
+              for (let i = 0; i < targetMos.length && principal > 0; i++) {
+                const mKey = targetMos[i];
+                const rate = getMonthlyRateForEcMonth(mKey, effConfig);
+                const curPaid = Math.max(
+                  0,
+                  Number(ledger.monthlyPayments[mKey]) || 0
+                );
+                const rem = Math.max(0, rate - curPaid);
+                const creditAmt =
+                  i === targetMos.length - 1
+                    ? principal
+                    : Math.min(rem > 0 ? rem : rate, principal);
+                ledger.monthlyPayments[mKey] =
+                  Math.round((curPaid + creditAmt) * 100) / 100;
+                principal = Math.max(0, principal - creditAmt);
+              }
+            }
+          }
+
+          ledger.lastUpdatedAt = today;
+          const updatedPaidMonths = derivePaidMonthsFromLedger(
+            ledger,
+            effConfig
+          );
+          batch.update(
+            doc(db, 'members', targetMember.id),
+            stripUndefinedDeep({
+              contributions: ledger,
+              paidMonths: updatedPaidMonths,
+            })
+          );
+        }
+      }
+
+      const specialIds = Array.from(
+        new Set([
+          ...lineItems
+            .filter(
+              (it) => it.paymentType === 'special' && it.specialContributionId
+            )
+            .map((it) => it.specialContributionId as string),
+          ...(target.specialContributionId
+            ? [target.specialContributionId]
+            : []),
+        ])
+      );
+
+      for (const scId of specialIds) {
+        const existingSc = state.specialContributions.find((s) => s.id === scId);
+        if (existingSc) {
+          batch.update(doc(db, 'specialContributions', scId), {
+            paidMemberIds: arrayUnion(target.memberId),
+          });
+        }
+      }
     }
 
-    commitState(
-      (prev) => {
-        const target = prev.paymentReceipts.find((r) => r.id === receiptId);
-        const paymentReceipts = prev.paymentReceipts.map((r) =>
-          r.id === receiptId
-            ? {
-                ...r,
-                status: decision,
-                reviewerNote: note,
-                reviewedBy: currentUser?.fullNameEn,
-                reviewedAt: today,
-                ...(isVc
-                  ? {
-                      authorizedByVc: currentUser?.fullNameEn,
-                      authorizedAtVc: today,
-                    }
-                  : {}),
-              }
-            : r
-        );
-        const updatedRec = paymentReceipts.find((r) => r.id === receiptId);
-        if (updatedRec) persistCollectionDoc('paymentReceipts', updatedRec);
+    void batch.commit().catch((err) => {
+      reportSyncError(
+        logFirestoreError(err, OperationType.WRITE, `paymentReceipts/${receiptId}`)
+      );
+    });
 
-        let members = prev.members;
-        let specialContributions = prev.specialContributions;
+    const receiptNotif: EdirNotification = {
+      id: `notif-rec-${Date.now()}`,
+      recipientMemberId: target.memberId,
+      category: 'receipt_status',
+      priority: decision === 'rejected' ? 'urgent' : 'normal',
+      titleAm:
+        decision === 'verified'
+          ? `የክፍያ ደረሰኝ ተረጋግጧል (${formatETB(target.amount, 'am')})`
+          : `የክፍያ ደረሰኝ ተመልሷል (${formatETB(target.amount, 'am')})`,
+      titleEn:
+        decision === 'verified'
+          ? `Payment Receipt Verified (${formatETB(target.amount, 'en')})`
+          : `Payment Receipt Rejected (${formatETB(target.amount, 'en')})`,
+      bodyAm:
+        decision === 'verified'
+          ? `በ ${target.channel} (Ref: ${target.referenceNumber}) የላኩት ክፍያ በመዝገብዎ ላይ ተካቷል።`
+          : `በ ${target.channel} (Ref: ${target.referenceNumber}) የላኩት ደረሰኝ አልጸደቀም።${note ? ` ምክንያት: ${note}` : ''}`,
+      bodyEn:
+        decision === 'verified'
+          ? `Your ${target.channel} receipt (Ref: ${target.referenceNumber}) has been verified and credited to your ledger.`
+          : `Your ${target.channel} receipt (Ref: ${target.referenceNumber}) was rejected.${note ? ` Note: ${note}` : ''}`,
+      createdAt: today,
+      createdBy: currentUser?.fullNameEn || 'Cashier',
+      actorRole: currentUser?.role,
+      readByMemberIds: [],
+      actionTab: 'pay_receipt',
+    };
+    dispatchInAppAndPushNotification(receiptNotif);
 
-        if (decision === 'verified' && target && target.status !== 'verified') {
-          const effConfig = getEffectiveBillingConfig(prev.billingConfig);
-          const lineItems: PaymentLineItem[] =
-            target.items && target.items.length > 0
-              ? target.items
-              : [
-                  {
-                    paymentType:
-                      target.paymentType === 'combined'
-                        ? 'monthly'
-                        : target.paymentType,
-                    amount: Math.max(
-                      0,
-                      target.paymentType === 'monthly'
-                        ? target.amount - (target.penaltyIncluded || 0)
-                        : target.amount
-                    ),
-                    targetMonths: target.targetMonths,
-                    specialContributionId: target.specialContributionId,
-                  },
-                ];
-
-          const hasLedgerItems = lineItems.some(
-            (it) =>
-              it.paymentType === 'monthly' ||
-              it.paymentType === 'founding' ||
-              it.paymentType === 'tent' ||
-              it.paymentType === 'chair'
-          );
-
-          if (hasLedgerItems) {
-            members = prev.members.map((m) => {
-              if (m.id !== target.memberId) return m;
-              const ledger = getMemberContributionLedger(m, effConfig);
-
-              for (const item of lineItems) {
-                const itemAmt = Math.max(0, Number(item.amount) || 0);
-                if (itemAmt <= 0) continue;
-
-                if (item.paymentType === 'founding') {
-                  ledger.foundingPaid =
-                    Math.round((ledger.foundingPaid + itemAmt) * 100) / 100;
-                } else if (item.paymentType === 'tent') {
-                  ledger.tentPaid =
-                    Math.round((ledger.tentPaid + itemAmt) * 100) / 100;
-                } else if (item.paymentType === 'chair') {
-                  ledger.chairPaid =
-                    Math.round((ledger.chairPaid + itemAmt) * 100) / 100;
-                } else if (item.paymentType === 'monthly') {
-                  let principal = itemAmt;
-                  const targetMos = (
-                    item.targetMonths && item.targetMonths.length > 0
-                      ? [...item.targetMonths]
-                      : target.targetMonths && target.targetMonths.length > 0
-                      ? [...target.targetMonths]
-                      : [...effConfig.activeBillingMonths]
-                  ).sort(compareEcMonthKeys);
-
-                  for (let i = 0; i < targetMos.length && principal > 0; i++) {
-                    const mKey = targetMos[i];
-                    const rate = getMonthlyRateForEcMonth(mKey, effConfig);
-                    const curPaid = Math.max(
-                      0,
-                      Number(ledger.monthlyPayments[mKey]) || 0
-                    );
-                    const rem = Math.max(0, rate - curPaid);
-                    const creditAmt =
-                      i === targetMos.length - 1
-                        ? principal
-                        : Math.min(rem > 0 ? rem : rate, principal);
-                    ledger.monthlyPayments[mKey] =
-                      Math.round((curPaid + creditAmt) * 100) / 100;
-                    principal = Math.max(0, principal - creditAmt);
-                  }
-                }
-              }
-
-              ledger.lastUpdatedAt = today;
-              const updatedPaidMonths = derivePaidMonthsFromLedger(
-                ledger,
-                effConfig
-              );
-              const updatedMem: MemberRecord = {
-                ...m,
-                contributions: ledger,
-                paidMonths: updatedPaidMonths,
-              };
-              persistCollectionDoc('members', updatedMem);
-              return updatedMem;
-            });
-          }
-
-          const specialIds = Array.from(
-            new Set([
-              ...lineItems
-                .filter(
-                  (it) =>
-                    it.paymentType === 'special' && it.specialContributionId
-                )
-                .map((it) => it.specialContributionId as string),
-              ...(target.specialContributionId
-                ? [target.specialContributionId]
-                : []),
-            ])
-          );
-
-          if (specialIds.length > 0) {
-            specialContributions = prev.specialContributions.map((sc) => {
-              if (!specialIds.includes(sc.id)) return sc;
-              const updatedSc = {
-                ...sc,
-                paidMemberIds: Array.from(
-                  new Set([...sc.paidMemberIds, target.memberId])
-                ),
-              };
-              persistCollectionDoc('specialContributions', updatedSc);
-              return updatedSc;
-            });
-          }
-        }
-        return {
-          ...prev,
-          paymentReceipts,
-          members,
-          specialContributions,
-          notifications: receiptNotif
-            ? [receiptNotif, ...(prev.notifications || [])]
-            : prev.notifications,
-        };
-      },
-      {
-        action:
-          decision === 'verified'
-            ? isVc
-              ? 'RECEIPT_AUTHORIZED_BY_VC'
-              : 'RECEIPT_VERIFIED'
-            : 'RECEIPT_REJECTED',
-        module: 'Finance',
-        details: `${
-          isVc ? 'Vice Chairman' : 'Cashier'
-        } ${decision} receipt ${receiptId}.`,
-      }
-    );
+    logAuditEvent({
+      action:
+        decision === 'verified'
+          ? isVc
+            ? 'RECEIPT_AUTHORIZED_BY_VC'
+            : 'RECEIPT_VERIFIED'
+          : 'RECEIPT_REJECTED',
+      module: 'Finance',
+      details: `${isVc ? 'Vice Chairman' : 'Cashier'} ${decision} receipt ${receiptId}.`,
+    });
   };
 
   const handleCreateSpecialContribution = (
     payload: Omit<SpecialContribution, 'id' | 'createdAt' | 'paidMemberIds'>
   ) => {
     const today = new Date().toISOString().slice(0, 10);
-    const newSc: SpecialContribution = {
+    const newScPayload: Omit<SpecialContribution, 'id'> = {
       ...payload,
-      id: `spec-${Date.now()}`,
       createdAt: today,
       paidMemberIds: [],
     };
@@ -1436,42 +1324,28 @@ export default function App() {
       readByMemberIds: [],
       actionTab: 'pay_receipt',
     };
-    persistCollectionDoc('specialContributions', newSc);
+    void addCollectionDoc('specialContributions', newScPayload, reportSyncError);
     dispatchInAppAndPushNotification(notif);
-    commitState(
-      (prev) => ({
-        ...prev,
-        specialContributions: [newSc, ...prev.specialContributions],
-        notifications: [notif, ...(prev.notifications || [])],
-      }),
-      {
-        action: 'SPECIAL_CONTRIBUTION_CREATED',
-        module: 'Finance',
-        details: `Published ${payload.category} contribution: ${payload.titleEn} (${payload.amount} ETB).`,
-      }
-    );
+    logAuditEvent({
+      action: 'SPECIAL_CONTRIBUTION_CREATED',
+      module: 'Finance',
+      details: `Published ${payload.category} contribution: ${payload.titleEn} (${payload.amount} ETB).`,
+    });
   };
 
   const handleSaveReconciliation = (
     payload: Omit<BankReconciliation, 'id' | 'createdAt'>
   ) => {
-    const newRecon: BankReconciliation = {
+    const newReconPayload: Omit<BankReconciliation, 'id'> = {
       ...payload,
-      id: `recon-${Date.now()}`,
       createdAt: new Date().toISOString().slice(0, 10),
     };
-    persistCollectionDoc('reconciliations', newRecon);
-    commitState(
-      (prev) => ({
-        ...prev,
-        reconciliations: [newRecon, ...prev.reconciliations],
-      }),
-      {
-        action: 'BANK_RECONCILIATION_LOGGED',
-        module: 'Finance',
-        details: `Bank=${payload.bankStatementBalance} ETB vs System=${payload.systemCalculatedBalance} ETB (Variance: ${payload.variance} ETB).`,
-      }
-    );
+    void addCollectionDoc('reconciliations', newReconPayload, reportSyncError);
+    logAuditEvent({
+      action: 'BANK_RECONCILIATION_LOGGED',
+      module: 'Finance',
+      details: `Bank=${payload.bankStatementBalance} ETB vs System=${payload.systemCalculatedBalance} ETB (Variance: ${payload.variance} ETB).`,
+    });
   };
 
   const handleAssetAction = (
@@ -1490,8 +1364,7 @@ export default function App() {
     const member = state.members.find((m) => m.id === payload.memberId);
     if (!asset || !member) return;
 
-    const newLog: AssetMovementLog = {
-      id: `alog-${Date.now()}`,
+    const newLogPayload: Omit<AssetMovementLog, 'id'> = {
       assetId,
       assetNameAm: asset.nameAm,
       assetNameEn: asset.nameEn,
@@ -1507,81 +1380,69 @@ export default function App() {
       notes: payload.notes,
       recordedBy: currentUser?.fullNameEn || 'Committee',
     };
-    persistCollectionDoc('assetLogs', newLog);
 
-    commitState(
-      (prev) => {
-        const assets = prev.assets.map((a) => {
-          if (a.id !== assetId) return a;
-          const nextAvail =
-            action === 'issued'
-              ? Math.max(0, a.availableQuantity - payload.quantity)
-              : Math.min(a.totalQuantity, a.availableQuantity + payload.quantity);
-          const updatedAsset = { ...a, availableQuantity: nextAvail };
-          persistCollectionDoc('assets', updatedAsset);
-          return updatedAsset;
-        });
+    const nextAvail =
+      action === 'issued'
+        ? Math.max(0, asset.availableQuantity - payload.quantity)
+        : Math.min(asset.totalQuantity, asset.availableQuantity + payload.quantity);
 
-        let requests = prev.requests;
-        if (payload.requestId) {
-          requests = prev.requests.map((r) => {
-            if (r.id !== payload.requestId) return r;
-            const updatedReq = {
-              ...r,
-              status:
-                action === 'issued'
-                  ? ('issued' as const)
-                  : ('returned' as const),
-            };
-            persistCollectionDoc('requests', updatedReq);
-            return updatedReq;
-          });
-        }
-
-        return {
-          ...prev,
-          assets,
-          requests,
-          assetLogs: [newLog, ...prev.assetLogs],
-        };
-      },
-      {
-        action: action === 'issued' ? 'ASSET_ISSUED' : 'ASSET_RETURNED',
-        module: 'Operations & Property',
-        details: `${action.toUpperCase()} ${payload.quantity} × ${asset.nameEn} (${member.fullNameEn}).`,
-      }
+    void addCollectionDoc('assetLogs', newLogPayload, reportSyncError);
+    void updateCollectionDoc(
+      'assets',
+      assetId,
+      { availableQuantity: nextAvail },
+      reportSyncError
     );
+    if (payload.requestId) {
+      void updateCollectionDoc(
+        'requests',
+        payload.requestId,
+        { status: action === 'issued' ? 'issued' : 'returned' },
+        reportSyncError
+      );
+    }
+
+    logAuditEvent({
+      action: action === 'issued' ? 'ASSET_ISSUED' : 'ASSET_RETURNED',
+      module: 'Operations & Property',
+      details: `${action.toUpperCase()} ${payload.quantity} × ${asset.nameEn} (${member.fullNameEn}).`,
+    });
   };
 
   const handleAddAsset = (payload: Omit<EdirAsset, 'id'>) => {
-    const newAsset: EdirAsset = {
-      ...payload,
-      id: `ast-${Date.now()}`,
-    };
-    persistCollectionDoc('assets', newAsset);
-    commitState(
-      (prev) => ({ ...prev, assets: [...prev.assets, newAsset] }),
-      {
-        action: 'ASSET_ADDED',
-        module: 'Operations & Property',
-        details: `Added ${payload.totalQuantity} × ${payload.nameEn}.`,
-      }
-    );
+    void addCollectionDoc('assets', payload, reportSyncError);
+    logAuditEvent({
+      action: 'ASSET_ADDED',
+      module: 'Operations & Property',
+      details: `Added ${payload.totalQuantity} × ${payload.nameEn}.`,
+    });
   };
 
   const handleCreateMeeting = (
     payload: Omit<MeetingSession, 'id' | 'qrCodeValue' | 'createdAt' | 'status'>
   ) => {
     if (!currentUser || currentUser.role !== 'chairman') return;
-    const id = `mtg-${Date.now()}`;
     const today = new Date().toISOString().slice(0, 10);
+    const newMtgRef = doc(collection(db, 'meetings'));
     const newMtg: MeetingSession = {
       ...payload,
-      id,
+      id: newMtgRef.id,
       status: 'active',
-      qrCodeValue: `EAW-MEETING:${id}:${payload.date}`,
+      qrCodeValue: `EAW-MEETING:${newMtgRef.id}:${payload.date}`,
       createdAt: today,
     };
+
+    const batch = writeBatch(db);
+    for (const m of state.meetings) {
+      if (m.status === 'active') {
+        batch.update(doc(db, 'meetings', m.id), { status: 'closed' });
+      }
+    }
+    batch.set(newMtgRef, stripUndefinedDeep(newMtg));
+    void batch.commit().catch((err) => {
+      reportSyncError(logFirestoreError(err, OperationType.WRITE, 'meetings'));
+    });
+
     const notif: EdirNotification = {
       id: `notif-mtg-${Date.now()}`,
       recipientMemberId: 'all_members',
@@ -1597,43 +1458,27 @@ export default function App() {
       readByMemberIds: [],
       actionTab: 'status_id',
     };
-    persistCollectionDoc('meetings', newMtg);
-    broadcastLiveAlert('meeting', newMtg as unknown as Record<string, unknown>);
     dispatchInAppAndPushNotification(notif);
-    commitState(
-      (prev) => ({
-        ...prev,
-        meetings: [
-          newMtg,
-          ...prev.meetings.map((m) => ({ ...m, status: 'closed' as const })),
-        ],
-        notifications: [notif, ...(prev.notifications || [])],
-      }),
-      {
-        action: 'MEETING_INITIATED',
-        module: 'Operations & Meetings',
-        details: `Initiated meeting "${payload.titleEn}" on ${payload.date}.`,
-      }
-    );
+    logAuditEvent({
+      action: 'MEETING_INITIATED',
+      module: 'Operations & Meetings',
+      details: `Initiated meeting "${payload.titleEn}" on ${payload.date}.`,
+    });
   };
 
   const handleCloseMeeting = (meetingId: string) => {
     if (!currentUser || currentUser.role !== 'chairman') return;
-    commitState(
-      (prev) => {
-        const meetings = prev.meetings.map((m) =>
-          m.id === meetingId ? { ...m, status: 'closed' as const } : m
-        );
-        const updated = meetings.find((m) => m.id === meetingId);
-        if (updated) persistCollectionDoc('meetings', updated);
-        return { ...prev, meetings };
-      },
-      {
-        action: 'MEETING_CLOSED',
-        module: 'Operations & Meetings',
-        details: `Closed meeting ${meetingId}.`,
-      }
+    void updateCollectionDoc(
+      'meetings',
+      meetingId,
+      { status: 'closed' },
+      reportSyncError
     );
+    logAuditEvent({
+      action: 'MEETING_CLOSED',
+      module: 'Operations & Meetings',
+      details: `Closed meeting ${meetingId}.`,
+    });
   };
 
   const handleMarkAttendance = (
@@ -1657,18 +1502,12 @@ export default function App() {
       checkedInAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
       checkedInBy: currentUser?.fullNameEn,
     };
-    persistCollectionDoc('attendance', rec);
-    commitState(
-      (prev) => ({
-        ...prev,
-        attendance: [rec, ...prev.attendance.filter((a) => a.id !== attId)],
-      }),
-      {
-        action: 'ATTENDANCE_MARKED',
-        module: 'Operations & Meetings',
-        details: `Marked ${m.fullNameEn} as ${status} for meeting ${meetingId}.`,
-      }
-    );
+    void setCollectionDoc('attendance', rec, reportSyncError);
+    logAuditEvent({
+      action: 'ATTENDANCE_MARKED',
+      module: 'Operations & Meetings',
+      details: `Marked ${m.fullNameEn} as ${status} for meeting ${meetingId}.`,
+    });
   };
 
   const handlePublishAnnouncement = (
@@ -1677,9 +1516,8 @@ export default function App() {
     if (!currentUser) return;
     if (payload.category === 'meeting' && currentUser.role !== 'chairman') return;
     const today = new Date().toISOString().slice(0, 10);
-    const newAnn: Announcement = {
+    const newAnnPayload: Omit<Announcement, 'id'> = {
       ...payload,
-      id: `ann-${Date.now()}`,
       createdAt: today,
     };
     const notif: EdirNotification = {
@@ -1697,20 +1535,13 @@ export default function App() {
       readByMemberIds: [],
       actionTab: 'records_alerts',
     };
-    persistCollectionDoc('announcements', newAnn);
+    void addCollectionDoc('announcements', newAnnPayload, reportSyncError);
     dispatchInAppAndPushNotification(notif);
-    commitState(
-      (prev) => ({
-        ...prev,
-        announcements: [newAnn, ...prev.announcements],
-        notifications: [notif, ...(prev.notifications || [])],
-      }),
-      {
-        action: 'ANNOUNCEMENT_PUBLISHED',
-        module: 'Info & Communications',
-        details: `Published ${payload.priority} ${payload.category} announcement: ${payload.titleEn}.`,
-      }
-    );
+    logAuditEvent({
+      action: 'ANNOUNCEMENT_PUBLISHED',
+      module: 'Info & Communications',
+      details: `Published ${payload.priority} ${payload.category} announcement: ${payload.titleEn}.`,
+    });
   };
 
   const handleSendPaymentReminder = (target: 'all_overdue' | string): number => {
@@ -1745,7 +1576,7 @@ export default function App() {
         .map((mk) => formatMonthLabel(mk, 'en'))
         .join(', ');
 
-      const notif: EdirNotification = {
+      return {
         id: `notif-rem-${Date.now()}-${idx}`,
         recipientMemberId: m.id,
         category: hasPenalty ? 'penalty_alert' : 'payment_reminder',
@@ -1768,9 +1599,17 @@ export default function App() {
         readByMemberIds: [],
         actionTab: 'pay_receipt',
       };
-      persistCollectionDoc('notifications', notif);
-      broadcastLiveAlert('notification', notif as unknown as Record<string, unknown>);
-      return notif;
+    });
+
+    void commitBatchOps(
+      batchNotifs.map((n) => (b) => {
+        const ref = doc(collection(db, 'notifications'));
+        b.set(ref, stripUndefinedDeep({ ...n, id: ref.id }));
+      })
+    ).catch((err) => {
+      reportSyncError(
+        logFirestoreError(err, OperationType.WRITE, 'notifications')
+      );
     });
 
     showBrowserPushNotification(
@@ -1787,222 +1626,173 @@ export default function App() {
       `cashier-rem-${Date.now()}`
     );
 
-    commitState(
-      (prev) => ({
-        ...prev,
-        notifications: [...batchNotifs, ...(prev.notifications || [])],
-      }),
-      {
-        action: 'IN_APP_PAYMENT_REMINDERS_SENT',
-        module: 'Finance & Notifications',
-        details: `Sent in-app & push payment/penalty reminders to ${batchNotifs.length} member(s) (zero email).`,
-      }
-    );
+    logAuditEvent({
+      action: 'IN_APP_PAYMENT_REMINDERS_SENT',
+      module: 'Finance & Notifications',
+      details: `Sent in-app & push payment/penalty reminders to ${batchNotifs.length} member(s) (zero email).`,
+    });
     return batchNotifs.length;
   };
 
   const handleMarkNotificationRead = (notifId: string, isSynthetic: boolean) => {
     if (!currentUser) return;
     if (isSynthetic) {
-      markLocalNotifRead(currentUser.id, notifId);
-      setState((prev) => ({ ...prev }));
+      setSyntheticReadIds((prev) => new Set([...prev, notifId]));
       return;
     }
-    markLocalNotifRead(currentUser.id, notifId);
-    setState((prev) => {
-      const notifications = (prev.notifications || []).map((n) => {
-        if (n.id !== notifId) return n;
-        if (n.readByMemberIds?.includes(currentUser.id)) return n;
-        const updated: EdirNotification = {
-          ...n,
-          readByMemberIds: [...(n.readByMemberIds || []), currentUser.id],
-        };
-        persistCollectionDoc('notifications', updated);
-        return updated;
-      });
-      const next = { ...prev, notifications };
-      saveCachedState(next);
-      return next;
-    });
+    void markNotificationReadInFirestore(
+      notifId,
+      currentUser.id,
+      reportSyncError
+    );
   };
 
   const handleMarkAllNotificationsRead = (items: FeedNotificationItem[]) => {
     if (!currentUser) return;
-    markAllLocalNotifsRead(
-      currentUser.id,
-      items.map((i) => i.id)
-    );
-    const persistedIds = new Set(
-      items.filter((i) => !i.isSynthetic).map((i) => i.id)
-    );
-    setState((prev) => {
-      const notifications = (prev.notifications || []).map((n) => {
-        if (!persistedIds.has(n.id)) return n;
-        if (n.readByMemberIds?.includes(currentUser.id)) return n;
-        const updated: EdirNotification = {
-          ...n,
-          readByMemberIds: [...(n.readByMemberIds || []), currentUser.id],
-        };
-        persistCollectionDoc('notifications', updated);
-        return updated;
+    const synthIds = items.filter((i) => i.isSynthetic).map((i) => i.id);
+    if (synthIds.length > 0) {
+      setSyntheticReadIds((prev) => new Set([...prev, ...synthIds]));
+    }
+    const persistedIds = items
+      .filter((i) => !i.isSynthetic && !i.read)
+      .map((i) => i.id);
+    if (persistedIds.length > 0) {
+      void commitBatchOps(
+        persistedIds.map((id) => (b) =>
+          b.update(doc(db, 'notifications', id), {
+            readByMemberIds: arrayUnion(currentUser.id),
+          })
+        )
+      ).catch((err) => {
+        reportSyncError(
+          logFirestoreError(err, OperationType.UPDATE, 'notifications')
+        );
       });
-      const next = { ...prev, notifications };
-      saveCachedState(next);
-      return next;
-    });
+    }
   };
 
   const handleUploadDocument = (
     payload: Omit<DocumentArchiveItem, 'id' | 'uploadedAt'>
   ) => {
-    const newDoc: DocumentArchiveItem = {
+    const newDocPayload: Omit<DocumentArchiveItem, 'id'> = {
       ...payload,
-      id: `doc-${Date.now()}`,
       uploadedAt: new Date().toISOString().slice(0, 10),
     };
-    persistCollectionDoc('documents', newDoc);
-    commitState(
-      (prev) => ({ ...prev, documents: [newDoc, ...prev.documents] }),
-      {
-        action: 'DOCUMENT_UPLOADED',
-        module: 'Info & Archive',
-        details: `Uploaded ${payload.docType} document: ${payload.titleEn}.`,
-      }
-    );
+    void addCollectionDoc('documents', newDocPayload, reportSyncError);
+    logAuditEvent({
+      action: 'DOCUMENT_UPLOADED',
+      module: 'Info & Archive',
+      details: `Uploaded ${payload.docType} document: ${payload.titleEn}.`,
+    });
   };
 
   const handleCreatePoll = (
     payload: Omit<EdirPoll, 'id' | 'createdAt' | 'status'>
   ) => {
-    const newPoll: EdirPoll = {
+    const newPollPayload: Omit<EdirPoll, 'id'> = {
       ...payload,
-      id: `poll-${Date.now()}`,
       status: 'open',
       createdAt: new Date().toISOString().slice(0, 10),
     };
-    persistCollectionDoc('polls', newPoll);
-    commitState(
-      (prev) => ({ ...prev, polls: [newPoll, ...prev.polls] }),
-      {
-        action: 'POLL_CREATED',
-        module: 'PR & Member Voting',
-        details: `Created ${payload.pollType} poll: ${payload.titleEn}.`,
-      }
-    );
+    void addCollectionDoc('polls', newPollPayload, reportSyncError);
+    logAuditEvent({
+      action: 'POLL_CREATED',
+      module: 'PR & Member Voting',
+      details: `Created ${payload.pollType} poll: ${payload.titleEn}.`,
+    });
   };
 
   const handleTogglePollStatus = (
     pollId: string,
     nextStatus: EdirPoll['status']
   ) => {
-    commitState(
-      (prev) => {
-        const polls = prev.polls.map((p) =>
-          p.id === pollId ? { ...p, status: nextStatus } : p
-        );
-        const updated = polls.find((p) => p.id === pollId);
-        if (updated) persistCollectionDoc('polls', updated);
-        return { ...prev, polls };
-      },
-      {
-        action: 'POLL_STATUS_UPDATED',
-        module: 'PR & Member Voting',
-        details: `Updated poll ${pollId} status to ${nextStatus}.`,
-      }
+    void updateCollectionDoc(
+      'polls',
+      pollId,
+      { status: nextStatus },
+      reportSyncError
     );
+    logAuditEvent({
+      action: 'POLL_STATUS_UPDATED',
+      module: 'PR & Member Voting',
+      details: `Updated poll ${pollId} status to ${nextStatus}.`,
+    });
   };
 
   const handleCastVote = (pollId: string, optionId: string) => {
     if (!currentUser || currentUser.accessStatus !== 'active') return;
-    commitState(
-      (prev) => {
-        const polls = prev.polls.map((p) => {
-          if (p.id !== pollId || p.status !== 'open') return p;
-          const alreadyVoted = p.options.some((o) =>
-            o.voterIds.includes(currentUser.id)
-          );
-          if (alreadyVoted) return p;
-          const updatedPoll: EdirPoll = {
-            ...p,
-            options: p.options.map((o) =>
-              o.id === optionId
-                ? { ...o, voterIds: [...o.voterIds, currentUser.id] }
-                : o
-            ),
-          };
-          persistCollectionDoc('polls', updatedPoll);
-          return updatedPoll;
-        });
-        return { ...prev, polls };
-      },
-      {
-        action: 'MEMBER_VOTE_CAST',
-        module: 'Member Voting',
-        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) cast vote in poll ${pollId}.`,
-      }
+    const poll = state.polls.find((p) => p.id === pollId);
+    if (!poll || poll.status !== 'open') return;
+    const alreadyVoted = poll.options.some((o) =>
+      o.voterIds.includes(currentUser.id)
     );
+    if (alreadyVoted) return;
+
+    const nextOptions = poll.options.map((o) =>
+      o.id === optionId
+        ? { ...o, voterIds: [...o.voterIds, currentUser.id] }
+        : o
+    );
+    void updateCollectionDoc(
+      'polls',
+      pollId,
+      { options: nextOptions },
+      reportSyncError
+    );
+    logAuditEvent({
+      action: 'MEMBER_VOTE_CAST',
+      module: 'Member Voting',
+      details: `${currentUser.fullNameEn} (${currentUser.memberCode}) cast vote in poll ${pollId}.`,
+    });
   };
 
   const handleResolveEmergency = (
     emgId: string,
     status: 'acknowledged' | 'resolved'
   ) => {
-    commitState(
-      (prev) => {
-        const emergencies = prev.emergencies.map((e) =>
-          e.id === emgId ? { ...e, status } : e
-        );
-        const updated = emergencies.find((e) => e.id === emgId);
-        if (updated) persistCollectionDoc('emergencies', updated);
-        return { ...prev, emergencies };
-      },
-      {
-        action: 'EMERGENCY_UPDATED',
-        module: 'Emergency Queue',
-        details: `Updated emergency alert ${emgId} to ${status}.`,
-      }
+    void updateCollectionDoc(
+      'emergencies',
+      emgId,
+      { status },
+      reportSyncError
     );
+    logAuditEvent({
+      action: 'EMERGENCY_UPDATED',
+      module: 'Emergency Queue',
+      details: `Updated emergency alert ${emgId} to ${status}.`,
+    });
   };
 
   const handleSyncFirebase = async () => {
     const res = await syncFullStateToFirestore(state);
     if (res.ok) {
       setFirebaseStatus({ connected: true });
+      setFirestoreError(null);
     } else {
       setFirebaseStatus({ connected: false, note: res.error });
+      if (res.error) setFirestoreError(res.error);
     }
     return res;
   };
 
   const handleUpdateBillingConfig = (config: BillingConfig) => {
     if (!isItSystemAdmin(currentUser) || !currentUser) return;
-    persistBillingConfig(config);
-    commitState(
-      (prev) => ({ ...prev, billingConfig: config }),
-      {
-        action: 'SYSTEM_BILLING_CONFIG_UPDATED',
-        module: 'IT System Settings',
-        details: `Admin ${currentUser.fullNameEn} (${currentUser.memberCode}) updated monthlyFee=${config.monthlyFee} ETB, latePenalty=${config.latePenaltyFee} ETB.`,
-      }
-    );
+    void persistBillingConfig(config, reportSyncError);
+    logAuditEvent({
+      action: 'SYSTEM_BILLING_CONFIG_UPDATED',
+      module: 'IT System Settings',
+      details: `Admin ${currentUser.fullNameEn} (${currentUser.memberCode}) updated monthlyFee=${config.monthlyFee} ETB, latePenalty=${config.latePenaltyFee} ETB.`,
+    });
   };
 
   const handleUpdateBenefitRule = (rule: BenefitRule) => {
     if (!isItSystemAdmin(currentUser) || !currentUser) return;
-    persistCollectionDoc('benefitRules', rule);
-    commitState(
-      (prev) => ({
-        ...prev,
-        benefitRules: prev.benefitRules.map((b) =>
-          b.id === rule.id ? rule : b
-        ),
-      }),
-      {
-        action: 'BENEFIT_PAYOUT_RULE_UPDATED',
-        module: 'IT System Settings',
-        details: `Admin ${currentUser.fullNameEn} (${currentUser.memberCode}) updated benefit payout "${rule.categoryEn}" to ${rule.amount} ETB.`,
-      }
-    );
+    void setCollectionDoc('benefitRules', rule, reportSyncError);
+    logAuditEvent({
+      action: 'BENEFIT_PAYOUT_RULE_UPDATED',
+      module: 'IT System Settings',
+      details: `Admin ${currentUser.fullNameEn} (${currentUser.memberCode}) updated benefit payout "${rule.categoryEn}" to ${rule.amount} ETB.`,
+    });
   };
 
   const handleUpdateMemberRecord = (
@@ -2014,41 +1804,31 @@ export default function App() {
     const isSec = currentUser.role === 'secretary';
     if (!isAdmin && !isSec) return;
 
-    commitState(
-      (prev) => {
-        const existing = prev.members.find((m) => m.id === updated.id);
-        if (!existing) return prev;
-        // Enforce RBAC: only IT System Admin may change role, accessStatus, approvalStatus, lock state, or historical contribution ledger
-        const safeMember: MemberRecord = isAdmin
-          ? updated
-          : {
-              ...updated,
-              role: existing.role,
-              accessStatus: existing.accessStatus,
-              approvalStatus: existing.approvalStatus,
-              isItAdmin: existing.isItAdmin,
-              googleAdminPermission: existing.googleAdminPermission,
-              locked: existing.locked,
-              contributions: existing.contributions,
-              paidMonths: existing.paidMonths,
-              legacyPaidBalance: existing.legacyPaidBalance,
-              legacyBalanceDueAdjustment: existing.legacyBalanceDueAdjustment,
-              legacyImportNote: existing.legacyImportNote,
-            };
-        persistCollectionDoc('members', safeMember);
-        return {
-          ...prev,
-          members: prev.members.map((m) =>
-            m.id === safeMember.id ? safeMember : m
-          ),
+    const existing = state.members.find((m) => m.id === updated.id);
+    if (!existing) return;
+
+    const safeMember: MemberRecord = isAdmin
+      ? updated
+      : {
+          ...updated,
+          role: existing.role,
+          accessStatus: existing.accessStatus,
+          approvalStatus: existing.approvalStatus,
+          isItAdmin: existing.isItAdmin,
+          googleAdminPermission: existing.googleAdminPermission,
+          locked: existing.locked,
+          contributions: existing.contributions,
+          paidMonths: existing.paidMonths,
+          legacyPaidBalance: existing.legacyPaidBalance,
+          legacyBalanceDueAdjustment: existing.legacyBalanceDueAdjustment,
+          legacyImportNote: existing.legacyImportNote,
         };
-      },
-      {
-        action: 'MEMBER_RECORD_UPDATED',
-        module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
-        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) ${changeSummary}`,
-      }
-    );
+    void setCollectionDoc('members', safeMember, reportSyncError);
+    logAuditEvent({
+      action: 'MEMBER_RECORD_UPDATED',
+      module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
+      details: `${currentUser.fullNameEn} (${currentUser.memberCode}) ${changeSummary}`,
+    });
   };
 
   const handleDeleteMember = (memberId: string, reason?: string) => {
@@ -2071,28 +1851,14 @@ export default function App() {
       ...(cleanReason ? { deleteReason: cleanReason } : {}),
     };
 
-    void persistDeleteMember(deletedRecord);
-
-    commitState(
-      (prev) => {
-        if (!prev.members.some((m) => m.id === memberId)) return prev;
-        return {
-          ...prev,
-          members: prev.members.filter((m) => m.id !== memberId),
-          deletedMembers: [
-            deletedRecord,
-            ...(prev.deletedMembers || []).filter((d) => d.id !== memberId),
-          ],
-        };
-      },
-      {
-        action: 'MEMBER_DELETED',
-        module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
-        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) deleted member ${target.fullNameEn} (${target.memberCode})${
-          cleanReason ? ` — Reason: ${cleanReason}` : ''
-        }.`,
-      }
-    );
+    void persistDeleteMember(deletedRecord, reportSyncError);
+    logAuditEvent({
+      action: 'MEMBER_DELETED',
+      module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
+      details: `${currentUser.fullNameEn} (${currentUser.memberCode}) deleted member ${target.fullNameEn} (${target.memberCode})${
+        cleanReason ? ` — Reason: ${cleanReason}` : ''
+      }.`,
+    });
   };
 
   const handleRestoreMember = (memberId: string) => {
@@ -2111,24 +1877,12 @@ export default function App() {
       ...restoredMember
     } = target;
 
-    void persistRestoreMember(restoredMember);
-
-    commitState(
-      (prev) => ({
-        ...prev,
-        members: prev.members.some((m) => m.id === memberId)
-          ? prev.members
-          : [...prev.members, restoredMember],
-        deletedMembers: (prev.deletedMembers || []).filter(
-          (d) => d.id !== memberId
-        ),
-      }),
-      {
-        action: 'MEMBER_RESTORED',
-        module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
-        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) restored deleted member ${target.fullNameEn} (${target.memberCode}).`,
-      }
-    );
+    void persistRestoreMember(restoredMember, reportSyncError);
+    logAuditEvent({
+      action: 'MEMBER_RESTORED',
+      module: isAdmin ? 'IT System Admin & Members' : 'Secretary & Members',
+      details: `${currentUser.fullNameEn} (${currentUser.memberCode}) restored deleted member ${target.fullNameEn} (${target.memberCode}).`,
+    });
   };
 
   const handlePermanentDeleteMember = (memberId: string) => {
@@ -2136,21 +1890,12 @@ export default function App() {
     const target = (state.deletedMembers || []).find((m) => m.id === memberId);
     if (!target) return;
 
-    void persistPermanentDeleteMember(memberId);
-
-    commitState(
-      (prev) => ({
-        ...prev,
-        deletedMembers: (prev.deletedMembers || []).filter(
-          (d) => d.id !== memberId
-        ),
-      }),
-      {
-        action: 'MEMBER_PERMANENTLY_DELETED',
-        module: 'IT System Admin & Members',
-        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) permanently removed deleted member ${target.fullNameEn} (${target.memberCode}).`,
-      }
-    );
+    void persistPermanentDeleteMember(memberId, reportSyncError);
+    logAuditEvent({
+      action: 'MEMBER_PERMANENTLY_DELETED',
+      module: 'IT System Admin & Members',
+      details: `${currentUser.fullNameEn} (${currentUser.memberCode}) permanently removed deleted member ${target.fullNameEn} (${target.memberCode}).`,
+    });
   };
 
   const handleBulkSaveContributions = (
@@ -2160,29 +1905,29 @@ export default function App() {
       return;
     }
 
-    const updateMap = new Map(updates.map((u) => [u.memberId, u.contributions]));
-    commitState(
-      (prev) => {
-        const effConfig = getEffectiveBillingConfig(prev.billingConfig);
-        const members = prev.members.map((m) => {
-          const nextLedger = updateMap.get(m.id);
-          if (!nextLedger) return m;
-          const updatedMem: MemberRecord = {
-            ...m,
-            contributions: nextLedger,
-            paidMonths: derivePaidMonthsFromLedger(nextLedger, effConfig),
-          };
-          persistCollectionDoc('members', updatedMem);
-          return updatedMem;
-        });
-        return { ...prev, members };
-      },
-      {
-        action: 'BULK_CONTRIBUTIONS_UPDATED',
-        module: 'Contributions & Ledger',
-        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) updated contributions for ${updates.length} member(s).`,
-      }
-    );
+    const effConfig = getEffectiveBillingConfig(state.billingConfig);
+    const ops = updates.map((u) => (b: ReturnType<typeof writeBatch>) => {
+      const paidMonths = derivePaidMonthsFromLedger(u.contributions, effConfig);
+      b.update(
+        doc(db, 'members', u.memberId),
+        stripUndefinedDeep({
+          contributions: u.contributions,
+          paidMonths,
+        })
+      );
+    });
+
+    void commitBatchOps(ops).catch((err) => {
+      reportSyncError(
+        logFirestoreError(err, OperationType.UPDATE, 'members')
+      );
+    });
+
+    logAuditEvent({
+      action: 'BULK_CONTRIBUTIONS_UPDATED',
+      module: 'Contributions & Ledger',
+      details: `${currentUser.fullNameEn} (${currentUser.memberCode}) updated contributions for ${updates.length} member(s).`,
+    });
   };
 
   const handleClearTestData = async (
@@ -2276,8 +2021,6 @@ export default function App() {
       billingConfig: nextBillingConfig,
     };
 
-    setState(nextState);
-    saveCachedState(nextState);
     return await clearCollectionsAndSyncState(
       collectionsToWipe,
       removedMemberIds,
@@ -2313,7 +2056,8 @@ export default function App() {
     const months2018Plus = sortedEcMonths.filter((m) => !/^EC-2017-/i.test(m));
 
     const updatedMembersList = [...state.members];
-    const newlyCreatedForHash: MemberRecord[] = [];
+    const patchedMembers: MemberRecord[] = [];
+    const newlyCreated: MemberRecord[] = [];
 
     for (let idx = 0; idx < rows.length; idx++) {
       const row = rows[idx];
@@ -2409,12 +2153,14 @@ export default function App() {
           residenceZone: mf.residenceZone
             ? row.residenceZone || existing.residenceZone
             : existing.residenceZone,
-          residenceCityAm: mf.city && row.residenceCityAm
-            ? row.residenceCityAm
-            : existing.residenceCityAm,
-          residenceCityEn: mf.city && row.residenceCityEn
-            ? row.residenceCityEn
-            : existing.residenceCityEn,
+          residenceCityAm:
+            mf.city && row.residenceCityAm
+              ? row.residenceCityAm
+              : existing.residenceCityAm,
+          residenceCityEn:
+            mf.city && row.residenceCityEn
+              ? row.residenceCityEn
+              : existing.residenceCityEn,
           kebele: mf.kebele && row.kebele ? row.kebele : existing.kebele,
           joinedDate:
             mf.joinedDate && row.joinedDate ? row.joinedDate : existing.joinedDate,
@@ -2436,7 +2182,7 @@ export default function App() {
           familyMembers: mergedFamily,
         };
         updatedMembersList[existingIdx] = patched;
-        persistCollectionDoc('members', patched);
+        patchedMembers.push(patched);
         updatedCount++;
         continue;
       }
@@ -2446,7 +2192,7 @@ export default function App() {
         row.memberCode && /^EAW-\d+$/i.test(row.memberCode.trim())
           ? row.memberCode.trim().toUpperCase()
           : `EAW-${String(maxCodeNum).padStart(3, '0')}`;
-      const id = `mem-mig-${Date.now()}-${idx}`;
+      const newRef = doc(collection(db, 'members'));
       const emailVal =
         row.email.trim() ||
         `member.${assignedCode.toLowerCase()}@aletawondoedir.org`;
@@ -2483,7 +2229,7 @@ export default function App() {
       const newPaidMonths = derivePaidMonthsFromLedger(newLedger, effConfig);
 
       const created: MemberRecord = {
-        id,
+        id: newRef.id,
         memberCode: assignedCode,
         fullNameAm: row.fullNameAm.trim() || row.fullNameEn.trim(),
         fullNameEn: row.fullNameEn.trim() || row.fullNameAm.trim(),
@@ -2502,7 +2248,7 @@ export default function App() {
         familyMembers: row.familyMembers || [],
         registeredBy: `Historical Excel/CSV Migration (${currentUser.fullNameEn})`,
         approvedBy: 'Historical Ledger Cutover',
-        qrToken: `EAW-ID:${assignedCode}:${id}`,
+        qrToken: `EAW-ID:${assignedCode}:${newRef.id}`,
         mustChangePassword: true,
         defaultTempPassword: DEFAULT_TEMP_PASSWORD,
         legacyPaidBalance: row.legacyPaidBalance || 0,
@@ -2511,26 +2257,8 @@ export default function App() {
           row.legacyImportNote || `Migrated on ${nowDate}`,
       };
       updatedMembersList.push(created);
-      newlyCreatedForHash.push(created);
-      persistCollectionDoc('members', created);
+      newlyCreated.push(created);
       importedCount++;
-    }
-
-    if (newlyCreatedForHash.length > 0) {
-      hashPassword(DEFAULT_TEMP_PASSWORD).then((digest) => {
-        const createdIds = new Set(newlyCreatedForHash.map((m) => m.id));
-        setState((prev) => {
-          const members = prev.members.map((m) => {
-            if (!createdIds.has(m.id)) return m;
-            const withHash = { ...m, passwordHash: digest };
-            persistCollectionDoc('members', withHash);
-            return withHash;
-          });
-          const next = { ...prev, members };
-          saveCachedState(next);
-          return next;
-        });
-      });
     }
 
     const nextBillingConfig: BillingConfig = {
@@ -2545,20 +2273,44 @@ export default function App() {
           updatedCount,
       },
     };
-    persistBillingConfig(nextBillingConfig);
 
-    commitState(
-      (prev) => ({
-        ...prev,
-        members: updatedMembersList,
-        billingConfig: nextBillingConfig,
-      }),
-      {
-        action: 'EXCEL_LEGACY_MIGRATION',
-        module: 'IT System Admin & Migration',
-        details: `Migrated historical Excel/CSV records: imported=${importedCount}, updated=${updatedCount}, skipped=${skippedCount}.`,
+    void (async () => {
+      try {
+        const digest =
+          newlyCreated.length > 0
+            ? await hashPassword(DEFAULT_TEMP_PASSWORD)
+            : undefined;
+        const ops = [
+          ...patchedMembers.map((m) => (b: ReturnType<typeof writeBatch>) =>
+            b.set(doc(db, 'members', m.id), stripUndefinedDeep(m))
+          ),
+          ...newlyCreated.map((m) => (b: ReturnType<typeof writeBatch>) =>
+            b.set(
+              doc(db, 'members', m.id),
+              stripUndefinedDeep({
+                ...m,
+                ...(digest ? { passwordHash: digest } : {}),
+              })
+            )
+          ),
+          (b: ReturnType<typeof writeBatch>) =>
+            b.set(
+              doc(db, 'settings', 'billingConfig'),
+              stripUndefinedDeep(nextBillingConfig),
+              { merge: true }
+            ),
+        ];
+        await commitBatchOps(ops);
+      } catch (err) {
+        reportSyncError(logFirestoreError(err, OperationType.WRITE, 'members'));
       }
-    );
+    })();
+
+    logAuditEvent({
+      action: 'EXCEL_LEGACY_MIGRATION',
+      module: 'IT System Admin & Migration',
+      details: `Migrated historical Excel/CSV records: imported=${importedCount}, updated=${updatedCount}, skipped=${skippedCount}.`,
+    });
 
     return { importedCount, updatedCount, skippedCount };
   };
@@ -2576,15 +2328,12 @@ export default function App() {
         wentLiveBy: `${currentUser.fullNameEn} (${currentUser.memberCode})`,
       },
     };
-    persistBillingConfig(nextBillingConfig);
-    commitState(
-      (prev) => ({ ...prev, billingConfig: nextBillingConfig }),
-      {
-        action: 'SYSTEM_GO_LIVE_ACTIVATED',
-        module: 'IT System Admin & Go-Live',
-        details: `${currentUser.fullNameEn} (${currentUser.memberCode}) certified readiness and marked system LIVE at ${nowStamp}.`,
-      }
-    );
+    void persistBillingConfig(nextBillingConfig, reportSyncError);
+    logAuditEvent({
+      action: 'SYSTEM_GO_LIVE_ACTIVATED',
+      module: 'IT System Admin & Go-Live',
+      details: `${currentUser.fullNameEn} (${currentUser.memberCode}) certified readiness and marked system LIVE at ${nowStamp}.`,
+    });
   };
 
   // ============================================================================
@@ -2595,6 +2344,8 @@ export default function App() {
       <LoginView
         lang={lang}
         members={state.members}
+        isSyncingInitial={!firestoreReady && state.members.length === 0}
+        firestoreError={firestoreError}
         onLoginSuccess={handleLoginSuccess}
         onGoogleSignIn={handleGoogleSignIn}
       />
@@ -3011,6 +2762,7 @@ export default function App() {
               lang={lang}
               currentUser={currentUser}
               state={state}
+              syntheticReadIds={syntheticReadIds}
               onMarkRead={handleMarkNotificationRead}
               onMarkAllRead={handleMarkAllNotificationsRead}
               onNavigateAction={(actionTab) => {
@@ -3152,6 +2904,31 @@ export default function App() {
 
       {/* Main Single-Owner Workspace */}
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {firestoreError && (
+          <div
+            role="alert"
+            className="bg-amber-50 text-amber-950 border border-amber-300 border-l-4 border-l-amber-600 rounded-xl px-4 py-3 shadow-xs flex items-start justify-between gap-3 no-print"
+          >
+            <div className="min-w-0 text-xs">
+              <p className="font-bold">
+                {getText(
+                  lang,
+                  'የFirestore የቀጥታ ግንኙነት ማስጠንቀቂያ',
+                  'Firestore Live Sync Warning'
+                )}
+              </p>
+              <p className="mt-0.5 text-amber-900">{firestoreError}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFirestoreError(null)}
+              className="text-amber-700 hover:text-amber-950 p-1 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {liveToast && (
           <div
             role="status"

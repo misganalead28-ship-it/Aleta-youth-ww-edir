@@ -330,8 +330,8 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
                 res.ok
                   ? getText(
                       lang,
-                      'Firebase (aleta-pt) በተሳካ ሁኔታ ተመሳስሏል።',
-                      'Firebase (aleta-pt) synced successfully.'
+                      'Firebase (performance-tracker-fcd90) በተሳካ ሁኔታ ተመሳስሏል።',
+                      'Firebase (performance-tracker-fcd90) synced successfully.'
                     )
                   : res.error || 'Sync failed'
               );
@@ -1399,7 +1399,7 @@ export const SystemAdminView: React.FC<SystemAdminViewProps> = ({
           </div>
 
           <p className="text-[11px] text-slate-500 pt-2">
-            Firebase (`aleta-pt`):{' '}
+            Firebase (`performance-tracker-fcd90`):{' '}
             <span
               className={
                 firebaseStatus.connected ? 'text-[#047857] font-semibold' : 'text-[#D97706]'
