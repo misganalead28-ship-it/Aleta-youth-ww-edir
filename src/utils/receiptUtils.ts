@@ -1,9 +1,11 @@
 import jsQR from 'jsqr';
-import { PaymentReceipt } from '../types';
+import { PaymentReceipt, ReceiptAttachmentItem } from '../types';
 
 export interface ReceiptExtractionResult {
   ok: boolean;
   amount?: number;
+  transferredAmount?: number;
+  bankCommission?: number;
   transactionId?: string;
   referenceNumber?: string;
   payerName?: string;
@@ -12,6 +14,37 @@ export interface ReceiptExtractionResult {
   paymentDate?: string;
   bankChannel?: 'CBE' | 'Coop';
   error?: string;
+}
+
+export function getReceiptAttachments(r: PaymentReceipt): ReceiptAttachmentItem[] {
+  if (r.attachments && r.attachments.length > 0) {
+    return r.attachments;
+  }
+  if (!r.receiptDataUrl && !r.receiptFileName) {
+    return [];
+  }
+  return [
+    {
+      id: `${r.id}-att-0`,
+      fileName: r.receiptFileName || 'Receipt',
+      dataUrl: r.receiptDataUrl || '',
+      fileHash: r.fileHash,
+      channel: r.channel,
+      referenceNumber: r.referenceNumber,
+      paymentDate: r.paymentDate,
+      receiptTotalAmount: r.receiptTotalAmount ?? r.extractedAmount,
+      transferredAmount: r.extractedAmount && r.bankCommissionAmount
+        ? Math.max(0, Math.round((r.extractedAmount - r.bankCommissionAmount) * 100) / 100)
+        : undefined,
+      bankCommission: r.bankCommissionAmount,
+      extractedTransactionId: r.extractedTransactionId,
+      extractedReferenceNumber: r.extractedReferenceNumber,
+      extractedPayerName: r.extractedPayerName,
+      extractedPayeeName: r.extractedPayeeName,
+      extractedPayeeAccount: r.extractedPayeeAccount,
+      extractedPaymentDate: r.extractedPaymentDate,
+    },
+  ];
 }
 
 export interface DuplicateReceiptMatch {
@@ -101,6 +134,14 @@ export async function computeFileSha256(file: File): Promise<string> {
   return `fb-${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}-${bytes.length}`;
 }
 
+function splitTxTokens(val?: string): string[] {
+  if (!val) return [];
+  return val
+    .split(/[\/,;|\s]+/)
+    .map((part) => normalizeTransactionId(part))
+    .filter((v) => v.length >= 3);
+}
+
 export function findDuplicateReceipt(
   receipts: PaymentReceipt[],
   candidate: {
@@ -116,11 +157,14 @@ export function findDuplicateReceipt(
 ): DuplicateReceiptMatch {
   const activeReceipts = (receipts || []).filter((r) => r.status !== 'rejected');
 
-  // 1. Exact file attachment hash check
+  // 1. Exact file attachment hash check (across top-level and all multi-attachments)
   if (candidate.fileHash) {
-    const hashMatch = activeReceipts.find(
-      (r) => r.fileHash && r.fileHash === candidate.fileHash
-    );
+    const hashMatch = activeReceipts.find((r) => {
+      if (r.fileHash && r.fileHash === candidate.fileHash) return true;
+      return (r.attachments || []).some(
+        (att) => att.fileHash && att.fileHash === candidate.fileHash
+      );
+    });
     if (hashMatch) {
       return {
         isDuplicate: true,
@@ -131,42 +175,40 @@ export function findDuplicateReceipt(
     }
   }
 
-  // 2. Transaction ID / Reference No check across both user-entered and OCR-extracted IDs
+  // 2. Transaction ID / Reference No check across both user-entered and OCR-extracted IDs & multi-attachments
   const candidateTxList = Array.from(
-    new Set(
-      [
-        candidate.transactionId,
-        candidate.extractedTransactionId,
-        candidate.extractedReferenceNumber,
-      ]
-        .map((v) => (v ? normalizeTransactionId(v) : ''))
-        .filter((v) => v.length >= 3)
-    )
+    new Set([
+      ...splitTxTokens(candidate.transactionId),
+      ...splitTxTokens(candidate.extractedTransactionId),
+      ...splitTxTokens(candidate.extractedReferenceNumber),
+    ])
   );
 
   if (candidateTxList.length > 0) {
-    const txMatch = activeReceipts.find((r) => {
-      const existingTxList = [
-        r.referenceNumber,
-        r.extractedTransactionId,
-        r.extractedReferenceNumber,
-      ]
-        .map((v) => (v ? normalizeTransactionId(v) : ''))
-        .filter((v) => v.length >= 3);
-      return candidateTxList.some((cTx) => existingTxList.includes(cTx));
-    });
-    if (txMatch) {
-      return {
-        isDuplicate: true,
-        reason: 'transaction_id',
-        matchedValue: txMatch.referenceNumber || candidateTxList[0],
-        existingReceipt: txMatch,
-      };
+    for (const r of activeReceipts) {
+      const existingTxList = new Set<string>([
+        ...splitTxTokens(r.referenceNumber),
+        ...splitTxTokens(r.extractedTransactionId),
+        ...splitTxTokens(r.extractedReferenceNumber),
+      ]);
+      for (const att of r.attachments || []) {
+        for (const tok of splitTxTokens(att.referenceNumber)) existingTxList.add(tok);
+        for (const tok of splitTxTokens(att.extractedTransactionId)) existingTxList.add(tok);
+        for (const tok of splitTxTokens(att.extractedReferenceNumber)) existingTxList.add(tok);
+      }
+      const matched = candidateTxList.find((cTx) => existingTxList.has(cTx));
+      if (matched) {
+        return {
+          isDuplicate: true,
+          reason: 'transaction_id',
+          matchedValue: matched || r.referenceNumber,
+          existingReceipt: r,
+        };
+      }
     }
   }
 
   // 3. Composite metadata fingerprint check (Payer + Payee + Date + Amount)
-  // Catches cropped/re-screenshotted receipts where fileHash differs and Tx ID was altered/omitted
   const candPayer = candidate.payerName
     ? normalizeReceiptName(candidate.payerName)
     : '';
@@ -183,40 +225,67 @@ export function findDuplicateReceipt(
 
   if (candPayer.length >= 3 && candDate.length === 10 && candAmt > 0) {
     const fpMatch = activeReceipts.find((r) => {
-      const exPayer = normalizeReceiptName(
-        r.extractedPayerName || r.memberNameEn || r.memberNameAm || ''
-      );
-      const exDate = normalizeReceiptDate(
-        r.extractedPaymentDate || r.paymentDate || ''
-      );
-      const exAmt =
-        typeof r.extractedAmount === 'number' && r.extractedAmount > 0
-          ? Math.round(r.extractedAmount * 100) / 100
-          : Math.round((r.amount || 0) * 100) / 100;
+      const candidatesToCompare =
+        r.attachments && r.attachments.length > 0
+          ? r.attachments.map((att) => ({
+              payer: att.extractedPayerName || r.extractedPayerName || r.memberNameEn || r.memberNameAm || '',
+              payee: att.extractedPayeeName || r.extractedPayeeName || '',
+              date: att.extractedPaymentDate || att.paymentDate || r.extractedPaymentDate || r.paymentDate || '',
+              amt:
+                typeof att.receiptTotalAmount === 'number' && att.receiptTotalAmount > 0
+                  ? Math.round(att.receiptTotalAmount * 100) / 100
+                  : typeof r.extractedAmount === 'number' && r.extractedAmount > 0
+                  ? Math.round(r.extractedAmount * 100) / 100
+                  : Math.round((r.amount || 0) * 100) / 100,
+              ocrTx: normalizeTransactionId(
+                att.extractedTransactionId || att.extractedReferenceNumber || att.referenceNumber || ''
+              ),
+            }))
+          : [
+              {
+                payer: r.extractedPayerName || r.memberNameEn || r.memberNameAm || '',
+                payee: r.extractedPayeeName || '',
+                date: r.extractedPaymentDate || r.paymentDate || '',
+                amt:
+                  typeof r.extractedAmount === 'number' && r.extractedAmount > 0
+                    ? Math.round(r.extractedAmount * 100) / 100
+                    : Math.round((r.amount || 0) * 100) / 100,
+                ocrTx: normalizeTransactionId(
+                  r.extractedTransactionId || r.extractedReferenceNumber || ''
+                ),
+              },
+            ];
 
-      if (exPayer !== candPayer || exDate !== candDate || Math.abs(exAmt - candAmt) > 0.01) {
-        return false;
-      }
-
-      if (candPayee.length >= 3 && r.extractedPayeeName) {
-        const exPayee = normalizeReceiptName(r.extractedPayeeName);
-        if (exPayee && exPayee !== candPayee && !exPayee.includes(candPayee) && !candPayee.includes(exPayee)) {
-          return false;
-        }
-      }
-
-      // If both receipts carry distinct >= 5-char OCR transaction IDs, allow separate transfers on the same day
       const candOcrTx = normalizeTransactionId(
         candidate.extractedTransactionId || candidate.extractedReferenceNumber || ''
       );
-      const exOcrTx = normalizeTransactionId(
-        r.extractedTransactionId || r.extractedReferenceNumber || ''
-      );
-      if (candOcrTx.length >= 5 && exOcrTx.length >= 5 && candOcrTx !== exOcrTx) {
-        return false;
-      }
 
-      return true;
+      return candidatesToCompare.some((ex) => {
+        const exPayer = normalizeReceiptName(ex.payer);
+        const exDate = normalizeReceiptDate(ex.date);
+        if (
+          exPayer !== candPayer ||
+          exDate !== candDate ||
+          Math.abs(ex.amt - candAmt) > 0.01
+        ) {
+          return false;
+        }
+        if (candPayee.length >= 3 && ex.payee) {
+          const exPayee = normalizeReceiptName(ex.payee);
+          if (
+            exPayee &&
+            exPayee !== candPayee &&
+            !exPayee.includes(candPayee) &&
+            !candPayee.includes(exPayee)
+          ) {
+            return false;
+          }
+        }
+        if (candOcrTx.length >= 5 && ex.ocrTx.length >= 5 && candOcrTx !== ex.ocrTx) {
+          return false;
+        }
+        return true;
+      });
     });
 
     if (fpMatch) {
@@ -230,6 +299,155 @@ export function findDuplicateReceipt(
   }
 
   return { isDuplicate: false, reason: null };
+}
+
+export interface CommissionValidationResult {
+  ok: boolean;
+  allHaveReceiptAmounts: boolean;
+  receiptTotal: number;
+  paymentAmount: number;
+  difference: number;
+  extractedCommissionTotal: number;
+  effectiveCommission: number;
+  errorAm?: string;
+  errorEn?: string;
+}
+
+export function validateReceiptsCommissionRule(
+  attachments: {
+    receiptTotalAmount?: number;
+    transferredAmount?: number;
+    bankCommission?: number;
+  }[],
+  paymentAmount: number
+): CommissionValidationResult {
+  const cleanPayment = Math.round(Math.max(0, paymentAmount) * 100) / 100;
+  if (!attachments || attachments.length === 0) {
+    return {
+      ok: true,
+      allHaveReceiptAmounts: false,
+      receiptTotal: 0,
+      paymentAmount: cleanPayment,
+      difference: 0,
+      extractedCommissionTotal: 0,
+      effectiveCommission: 0,
+    };
+  }
+
+  const itemTotals = attachments.map((att) => {
+    const tot =
+      typeof att.receiptTotalAmount === 'number' && att.receiptTotalAmount > 0
+        ? att.receiptTotalAmount
+        : typeof att.transferredAmount === 'number' && att.transferredAmount > 0
+        ? att.transferredAmount + (att.bankCommission || 0)
+        : 0;
+    return Math.round(tot * 100) / 100;
+  });
+
+  const allHaveReceiptAmounts = itemTotals.every((v) => v > 0);
+  const receiptTotal = Math.round(itemTotals.reduce((s, v) => s + v, 0) * 100) / 100;
+
+  const extractedCommissionTotal =
+    Math.round(
+      attachments.reduce((sum, att) => {
+        if (typeof att.bankCommission === 'number' && att.bankCommission > 0) {
+          return sum + att.bankCommission;
+        }
+        if (
+          typeof att.receiptTotalAmount === 'number' &&
+          typeof att.transferredAmount === 'number' &&
+          att.receiptTotalAmount > att.transferredAmount &&
+          att.transferredAmount > 0
+        ) {
+          return sum + (att.receiptTotalAmount - att.transferredAmount);
+        }
+        return sum;
+      }, 0) * 100
+    ) / 100;
+
+  if (!allHaveReceiptAmounts || receiptTotal <= 0) {
+    return {
+      ok: true,
+      allHaveReceiptAmounts,
+      receiptTotal,
+      paymentAmount: cleanPayment,
+      difference: 0,
+      extractedCommissionTotal,
+      effectiveCommission: extractedCommissionTotal,
+    };
+  }
+
+  const diff = Math.round((receiptTotal - cleanPayment) * 100) / 100;
+
+  // 1. Receipt total cannot be less than the selected Edir payment amount
+  if (diff < -0.5) {
+    return {
+      ok: false,
+      allHaveReceiptAmounts,
+      receiptTotal,
+      paymentAmount: cleanPayment,
+      difference: diff,
+      extractedCommissionTotal,
+      effectiveCommission: extractedCommissionTotal,
+      errorAm: `በተያያዙት ደረሰኞች ላይ ያለው ጠቅላላ መጠን (${receiptTotal} ብር) ከተሞላው የክፍያ መጠን (${cleanPayment} ብር) ያነሰ ነው።`,
+      errorEn: `Total receipt amount (${receiptTotal} ETB) is less than the selected payment amount (${cleanPayment} ETB).`,
+    };
+  }
+
+  // 2. If bank commission was itemized on the receipt(s), the difference MUST match that commission
+  if (extractedCommissionTotal > 0) {
+    if (Math.abs(diff - extractedCommissionTotal) > 1.0) {
+      return {
+        ok: false,
+        allHaveReceiptAmounts,
+        receiptTotal,
+        paymentAmount: cleanPayment,
+        difference: diff,
+        extractedCommissionTotal,
+        effectiveCommission: extractedCommissionTotal,
+        errorAm: `የደረሰኙ ጠቅላላ (${receiptTotal} ብር) እና የክፍያው መጠን (${cleanPayment} ብር) ልዩነት (${diff} ብር) ከባንኩ ኮሚሽን (${extractedCommissionTotal} ብር) ውጭ ነው፤ እባክዎ የክፍያውን መጠን ያስተካክሉ።`,
+        errorEn: `Difference (${diff} ETB) between receipt total (${receiptTotal} ETB) and payment (${cleanPayment} ETB) must equal only the bank commission (${extractedCommissionTotal} ETB).`,
+      };
+    }
+    return {
+      ok: true,
+      allHaveReceiptAmounts,
+      receiptTotal,
+      paymentAmount: cleanPayment,
+      difference: diff,
+      extractedCommissionTotal,
+      effectiveCommission: Math.max(0, diff),
+    };
+  }
+
+  // 3. No explicit commission line itemized: difference must still stay strictly within realistic Ethiopian bank commission limits
+  const maxAllowedCommission = Math.max(
+    25,
+    Math.min(200, Math.round(cleanPayment * 0.05 * 100) / 100)
+  );
+  if (diff > maxAllowedCommission) {
+    return {
+      ok: false,
+      allHaveReceiptAmounts,
+      receiptTotal,
+      paymentAmount: cleanPayment,
+      difference: diff,
+      extractedCommissionTotal: 0,
+      effectiveCommission: Math.max(0, diff),
+      errorAm: `በደረሰኙ ላይ ያለው ገንዘብ (${receiptTotal} ብር) እና የተሞላው ክፍያ (${cleanPayment} ብር) ልዩነት (${diff} ብር) ከባንክ ኮሚሽን በላይ ነው፤ እባክዎ የሚከፈለውን የክፍያ አይነት መጠን ያስተካክሉ።`,
+      errorEn: `Difference (${diff} ETB) between receipt total (${receiptTotal} ETB) and payment amount (${cleanPayment} ETB) exceeds normal bank commission; adjust the payment amount.`,
+    };
+  }
+
+  return {
+    ok: true,
+    allHaveReceiptAmounts,
+    receiptTotal,
+    paymentAmount: cleanPayment,
+    difference: diff,
+    extractedCommissionTotal: 0,
+    effectiveCommission: Math.max(0, diff),
+  };
 }
 
 export function checkReceiptFieldsConsistency(params: {
@@ -326,6 +544,8 @@ function inferReceiptMimeType(file: File, headerMime?: string): string {
 interface FallbackReceiptDetails {
   transactionId?: string;
   amount?: number;
+  transferredAmount?: number;
+  bankCommission?: number;
   paymentDate?: string;
   payerName?: string;
   payeeName?: string;
@@ -624,6 +844,8 @@ function buildFallbackResult(
 ): ReceiptExtractionResult | null {
   const tx = qrDetails?.transactionId || pdfDetails?.transactionId;
   const amount = qrDetails?.amount || pdfDetails?.amount;
+  const transferredAmount = qrDetails?.transferredAmount || pdfDetails?.transferredAmount;
+  const bankCommission = qrDetails?.bankCommission ?? pdfDetails?.bankCommission;
   const paymentDate = qrDetails?.paymentDate || pdfDetails?.paymentDate;
   const payerName = qrDetails?.payerName || pdfDetails?.payerName;
   const payeeName = qrDetails?.payeeName || pdfDetails?.payeeName;
@@ -636,6 +858,8 @@ function buildFallbackResult(
   return {
     ok: true,
     amount,
+    transferredAmount,
+    bankCommission,
     transactionId: tx,
     referenceNumber: tx,
     payerName,
@@ -699,6 +923,16 @@ export async function extractReceiptFields(
         ? data.amount
         : qrDetails?.amount || pdfDetails?.amount;
 
+    const resolvedTransferredAmount =
+      typeof data.transferredAmount === 'number' && data.transferredAmount > 0
+        ? data.transferredAmount
+        : qrDetails?.transferredAmount || pdfDetails?.transferredAmount;
+
+    const resolvedCommission =
+      typeof data.bankCommission === 'number' && data.bankCommission >= 0
+        ? data.bankCommission
+        : qrDetails?.bankCommission ?? pdfDetails?.bankCommission;
+
     const resolvedDateRaw =
       typeof data.paymentDate === 'string' && data.paymentDate.trim()
         ? normalizeReceiptDate(data.paymentDate)
@@ -722,6 +956,8 @@ export async function extractReceiptFields(
     return {
       ok: true,
       amount: resolvedAmount,
+      transferredAmount: resolvedTransferredAmount,
+      bankCommission: resolvedCommission,
       transactionId: resolvedTxId,
       referenceNumber: resolvedRefNo,
       payerName: resolvedPayer,

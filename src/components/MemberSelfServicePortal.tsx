@@ -20,6 +20,7 @@ import {
   Loader2,
   Pencil,
   Plus,
+  RefreshCw,
   Send,
   Star,
   Trash2,
@@ -37,6 +38,7 @@ import {
   MemberRecord,
   PaymentLineItem,
   PaymentReceipt,
+  ReceiptAttachmentItem,
   SinglePaymentType,
 } from '../types';
 import {
@@ -44,7 +46,7 @@ import {
   ROLE_LABELS,
   formatETB,
   formatMonthLabel,
-  formatReceiptCategoryLabel,
+  formatReceiptTypeSummary,
   getText,
 } from '../i18n';
 import {
@@ -55,10 +57,12 @@ import {
 } from '../utils/billing';
 import { formatEthiopianDate } from '../utils/ethiopianCalendar';
 import {
-  checkReceiptFieldsConsistency,
+  ReceiptExtractionResult,
   computeFileSha256,
   extractReceiptFields,
   findDuplicateReceipt,
+  normalizeTransactionId,
+  validateReceiptsCommissionRule,
 } from '../utils/receiptUtils';
 import { ApprovalStepper, StepItem } from './ApprovalStepper';
 import { uploadFileToStorage } from '../services/edirStore';
@@ -152,47 +156,43 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
   const [itemCustomAmounts, setItemCustomAmounts] = useState<
     Partial<Record<SinglePaymentType, string>>
   >({});
-  const [channel, setChannel] = useState<PaymentReceipt['channel']>('CBE');
-  const [payDate, setPayDate] = useState(new Date().toISOString().slice(0, 10));
+  interface AttachedReceiptDraft {
+    id: string;
+    file: File | null;
+    fileName: string;
+    dataUrl: string;
+    fileHash: string;
+    channel: PaymentReceipt['channel'];
+    txIdInput: string;
+    payDate: string;
+    payerNameInput: string;
+    payeeNameInput: string;
+    receiptTotalAmount?: number;
+    transferredAmount?: number;
+    bankCommission?: number;
+    extractedTxId?: string;
+    extractedRefNo?: string;
+    extractedName?: string;
+    extractedPayeeName?: string;
+    extractedPayeeAccount?: string;
+    extractedPaymentDate?: string;
+    extracting: boolean;
+    extractionOk?: boolean;
+    showEdit: boolean;
+  }
+
   const receiptInputRef = useRef<HTMLInputElement>(null);
-  const [receiptFileName, setReceiptFileName] = useState('');
-  const [receiptDataUrl, setReceiptDataUrl] = useState('');
-  const [receiptFileHash, setReceiptFileHash] = useState('');
-  const [txIdInput, setTxIdInput] = useState('');
-  const [payerNameInput, setPayerNameInput] = useState('');
-  const [payeeNameInput, setPayeeNameInput] = useState('');
-  const [extractedAmount, setExtractedAmount] = useState<number | undefined>(
-    undefined
-  );
-  const [extractedTxId, setExtractedTxId] = useState<string | undefined>(
-    undefined
-  );
-  const [extractedRefNo, setExtractedRefNo] = useState<string | undefined>(
-    undefined
-  );
-  const [extractedName, setExtractedName] = useState<string | undefined>(
-    undefined
-  );
-  const [extractedPayeeName, setExtractedPayeeName] = useState<
-    string | undefined
-  >(undefined);
-  const [extractedPayeeAccount, setExtractedPayeeAccount] = useState<
-    string | undefined
-  >(undefined);
-  const [extractedPaymentDate, setExtractedPaymentDate] = useState<
-    string | undefined
-  >(undefined);
+  const [attachedReceipts, setAttachedReceipts] = useState<AttachedReceiptDraft[]>([]);
   const [uploadingReceipt, setUploadingReceipt] = useState(false);
-  const [extractingReceipt, setExtractingReceipt] = useState(false);
   const [extractionStatus, setExtractionStatus] = useState<{
     type: 'success' | 'info';
     text: string;
   } | null>(null);
-  const [showManualReceiptFields, setShowManualReceiptFields] = useState(false);
   const [autoAllocatedByReceipt, setAutoAllocatedByReceipt] = useState(false);
   const [payError, setPayError] = useState('');
   const [payFeedback, setPayFeedback] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [showMyStatement, setShowMyStatement] = useState(false);
 
   const copyValue = (key: string, value: string) => {
     navigator.clipboard?.writeText(value).catch(() => {});
@@ -395,31 +395,56 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     }
   };
 
-  const liveDuplicate = findDuplicateReceipt(state.paymentReceipts, {
-    fileHash: receiptFileHash || undefined,
-    transactionId: txIdInput.trim() || undefined,
-    extractedTransactionId: extractedTxId,
-    extractedReferenceNumber: extractedRefNo,
-    payerName: payerNameInput.trim() || extractedName,
-    payeeName: payeeNameInput.trim() || extractedPayeeName,
-    paymentDate: extractedPaymentDate || payDate,
-    amount: extractedAmount ?? computedPayAmount,
-  });
+  const anyExtracting = attachedReceipts.some((a) => a.extracting);
 
-  const receiptConsistency = receiptDataUrl
-    ? checkReceiptFieldsConsistency({
-        payerName: payerNameInput.trim() || extractedName,
-        payeeName: payeeNameInput.trim() || extractedPayeeName,
-        payeeAccountNumber: extractedPayeeAccount,
-        transactionId: txIdInput.trim() || extractedTxId || extractedRefNo,
-        paymentDate: extractedPaymentDate || payDate,
-        extractedAmount,
-        expectedAmount: computedPayAmount,
-        expectedPayeeName: cbeAccountName,
-        expectedCbeAccount: cbeAccount,
-        expectedCoopAccount: coopAccount,
-      })
-    : null;
+  const liveDuplicate = (() => {
+    const seenHashes = new Set<string>();
+    const seenTxs = new Set<string>();
+    for (const att of attachedReceipts) {
+      if (att.fileHash) {
+        if (seenHashes.has(att.fileHash)) {
+          return {
+            isDuplicate: true as const,
+            reason: 'file_hash' as const,
+            matchedValue: att.fileName,
+          };
+        }
+        seenHashes.add(att.fileHash);
+      }
+      const normTx = normalizeTransactionId(att.txIdInput || att.extractedTxId || '');
+      if (normTx.length >= 3) {
+        if (seenTxs.has(normTx)) {
+          return {
+            isDuplicate: true as const,
+            reason: 'transaction_id' as const,
+            matchedValue: att.txIdInput || att.extractedTxId,
+          };
+        }
+        seenTxs.add(normTx);
+      }
+      const dup = findDuplicateReceipt(state.paymentReceipts, {
+        fileHash: att.fileHash || undefined,
+        transactionId: att.txIdInput.trim() || undefined,
+        extractedTransactionId: att.extractedTxId,
+        extractedReferenceNumber: att.extractedRefNo,
+        payerName: att.payerNameInput.trim() || att.extractedName,
+        payeeName: att.payeeNameInput.trim() || att.extractedPayeeName,
+        paymentDate: att.extractedPaymentDate || att.payDate,
+        amount: att.receiptTotalAmount ?? att.transferredAmount ?? computedPayAmount,
+      });
+      if (dup.isDuplicate) return dup;
+    }
+    return { isDuplicate: false as const, reason: null };
+  })();
+
+  const commissionValidation = validateReceiptsCommissionRule(
+    attachedReceipts.map((att) => ({
+      receiptTotalAmount: att.receiptTotalAmount,
+      transferredAmount: att.transferredAmount,
+      bankCommission: att.bankCommission,
+    })),
+    computedPayAmount
+  );
 
   const autoAllocateReceiptAmount = (targetAmount: number) => {
     const cleanTarget = Math.round(targetAmount * 100) / 100;
@@ -473,7 +498,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       return;
     }
 
-    // 4. Greedy multi-category / advance allocation across unpaid balances so total matches receipt
+    // 4. Greedy multi-category / advance allocation across unpaid balances
     let budget = cleanTarget;
     const nextTypes: SinglePaymentType[] = [];
     const nextCustom: Partial<Record<SinglePaymentType, string>> = {};
@@ -553,7 +578,6 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       if (Math.abs(extraMonthsSum - totalMonthlyNeeded) > 0.5 || tempBudget > 0.01) {
         nextCustom.monthly = String(totalMonthlyNeeded);
       } else {
-        // Verify range sum matches cleanly; otherwise store exact custom monthly total
         const rangeMonths = unpaidMonths.filter(
           (m) =>
             (!nextFrom || compareEcMonthKeys(m.monthKey, nextFrom) >= 0) &&
@@ -576,178 +600,280 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     }
   };
 
-  const handleReceiptFileChange = async (
-    e: React.ChangeEvent<HTMLInputElement>
+  const resolvePrincipalTargetForDrafts = (drafts: AttachedReceiptDraft[]): number => {
+    let explicitPrincipalSum = 0;
+    let rawTotalSum = 0;
+    let allHaveExplicitPrincipal = drafts.length > 0;
+
+    for (const d of drafts) {
+      const tot = d.receiptTotalAmount || 0;
+      rawTotalSum += tot;
+      if (d.transferredAmount && d.transferredAmount > 0) {
+        explicitPrincipalSum += d.transferredAmount;
+      } else if (tot > 0 && d.bankCommission && d.bankCommission > 0 && tot > d.bankCommission) {
+        explicitPrincipalSum += Math.round((tot - d.bankCommission) * 100) / 100;
+      } else if (tot > 0) {
+        allHaveExplicitPrincipal = false;
+        explicitPrincipalSum += tot;
+      } else {
+        allHaveExplicitPrincipal = false;
+      }
+    }
+
+    if (allHaveExplicitPrincipal && explicitPrincipalSum > 0) {
+      return Math.round(explicitPrincipalSum * 100) / 100;
+    }
+
+    // If bank commission wasn't itemized separately on the receipt, check if rawTotalSum
+    // equals an exact unpaid Edir obligation + small Ethiopian bank commission on top.
+    const candidateTotal = Math.round(rawTotalSum * 100) / 100;
+    if (candidateTotal <= 0) return 0;
+
+    const unpaidMonths = payableMonthItems.filter((it) => it.remaining > 0);
+    const candidateObligations: number[] = [];
+    let rolling = 0;
+    for (let i = 0; i < Math.min(unpaidMonths.length, 12); i++) {
+      rolling = Math.round((rolling + unpaidMonths[i].remaining) * 100) / 100;
+      candidateObligations.push(rolling);
+    }
+    for (const pt of ['penalty_settlement', 'founding', 'tent', 'chair'] as SinglePaymentType[]) {
+      const bal = getOutstandingBalanceForType(pt);
+      if (bal > 0) candidateObligations.push(bal);
+    }
+    for (const sc of fin.unpaidSpecialContributions) {
+      if (sc.amount > 0) candidateObligations.push(sc.amount);
+    }
+    if (fin.totalDue > 0) candidateObligations.push(fin.totalDue);
+
+    for (const ob of candidateObligations) {
+      const diff = Math.round((candidateTotal - ob) * 100) / 100;
+      const maxComm = Math.max(25, Math.min(200, Math.round(ob * 0.05 * 100) / 100));
+      if (diff >= 0 && diff <= maxComm) {
+        return ob;
+      }
+    }
+
+    return Math.round(explicitPrincipalSum * 100) / 100;
+  };
+
+  const applyExtractionToDraft = (
+    draftId: string,
+    extracted: ReceiptExtractionResult
   ) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setPayError('');
-    setPayFeedback('');
-    setExtractionStatus(null);
-    setShowManualReceiptFields(false);
-    setAutoAllocatedByReceipt(false);
-    setUploadingReceipt(true);
-    setReceiptFileName(file.name);
-    setReceiptDataUrl('');
-    setReceiptFileHash('');
-    setTxIdInput('');
-    setPayerNameInput('');
-    setPayeeNameInput('');
-    setExtractedAmount(undefined);
-    setExtractedTxId(undefined);
-    setExtractedRefNo(undefined);
-    setExtractedName(undefined);
-    setExtractedPayeeName(undefined);
-    setExtractedPayeeAccount(undefined);
-    setExtractedPaymentDate(undefined);
-
-    try {
-      const fileHash = await computeFileSha256(file);
-      const hashDup = findDuplicateReceipt(state.paymentReceipts, { fileHash });
-      if (hashDup.isDuplicate) {
-        setReceiptFileName('');
-        setPayError(
-          getText(
-            lang,
-            `ይህ የክፍያ ደረሰኝ ፋይል ቀደም ብሎ ገብቷል (${hashDup.existingReceipt?.referenceNumber || 'Existing Receipt'})። ተመሳሳይ ደረሰኝ ደግሞ መላክ አይቻልም።`,
-            `Duplicate receipt blocked: this exact receipt file was already submitted (Ref: ${hashDup.existingReceipt?.referenceNumber || 'Existing Receipt'}).`
-          )
-        );
-        return;
-      }
-
-      const [storageResult, extracted] = await Promise.all([
-        uploadFileToStorage('receipts', file),
-        (() => {
-          setExtractingReceipt(true);
-          return extractReceiptFields(file);
-        })(),
-      ]);
-
-      const { url } = storageResult;
-      if (!url) {
-        setReceiptFileName('');
-        setPayError(
-          getText(
-            lang,
-            'ደረሰኙን ማንበብ አልተቻለም፤ እባክዎ እንደገና ይምረጡ።',
-            'Unable to read the selected file. Please choose an image or PDF again.'
-          )
-        );
-        return;
-      }
-
-      setReceiptFileHash(fileHash);
-      setReceiptDataUrl(url);
-      setUploadingReceipt(false);
-
-      if (extracted.ok) {
-        const foundParts: string[] = [];
-        const detectedTx = extracted.transactionId || extracted.referenceNumber;
-        const detectedRef = extracted.referenceNumber || extracted.transactionId;
-        if (extracted.amount && extracted.amount > 0) {
-          setExtractedAmount(extracted.amount);
-          autoAllocateReceiptAmount(extracted.amount);
-          foundParts.push(
-            `${getText(lang, 'መጠን', 'Amount')}: ${formatETB(extracted.amount, lang)}`
-          );
-        }
-        if (detectedTx) {
-          setExtractedTxId(detectedTx);
-          setExtractedRefNo(detectedRef);
-          setTxIdInput(detectedTx);
-          foundParts.push(`ID/Ref: ${detectedTx}`);
-        }
-        if (extracted.payerName) {
-          setExtractedName(extracted.payerName);
-          setPayerNameInput(extracted.payerName);
-          foundParts.push(`${getText(lang, 'ከፋይ', 'Payer')}: ${extracted.payerName}`);
-        }
-        if (extracted.payeeName) {
-          setExtractedPayeeName(extracted.payeeName);
-          setPayeeNameInput(extracted.payeeName);
-          foundParts.push(`${getText(lang, 'ተከፋይ', 'Payee')}: ${extracted.payeeName}`);
-        }
-        if (extracted.payeeAccountNumber) {
-          setExtractedPayeeAccount(extracted.payeeAccountNumber);
-        }
-        if (extracted.bankChannel) {
-          setChannel(extracted.bankChannel);
-        }
-        if (extracted.paymentDate) {
-          setExtractedPaymentDate(extracted.paymentDate);
-          setPayDate(extracted.paymentDate);
-          foundParts.push(`${getText(lang, 'ቀን', 'Date')}: ${extracted.paymentDate}`);
-        }
-
+    setAttachedReceipts((prev) => {
+      const next = prev.map((item) => {
+        if (item.id !== draftId) return item;
+        const detectedTx = extracted.transactionId || extracted.referenceNumber || '';
+        const detectedRef = extracted.referenceNumber || extracted.transactionId || '';
         const hasValidTx = Boolean(detectedTx && detectedTx.trim().length >= 3);
-        setShowManualReceiptFields(!hasValidTx);
+        const totalOnReceipt = extracted.amount && extracted.amount > 0
+          ? extracted.amount
+          : extracted.transferredAmount && extracted.transferredAmount > 0
+          ? Math.round((extracted.transferredAmount + (extracted.bankCommission || 0)) * 100) / 100
+          : item.receiptTotalAmount;
 
-        const autoDup = findDuplicateReceipt(state.paymentReceipts, {
-          fileHash,
-          transactionId: detectedTx,
-          extractedTransactionId: detectedTx,
-          extractedReferenceNumber: detectedRef,
-          payerName: extracted.payerName,
-          payeeName: extracted.payeeName,
-          paymentDate: extracted.paymentDate,
-          amount: extracted.amount,
-        });
-        if (autoDup.isDuplicate) {
-          setPayError(
-            autoDup.reason === 'receipt_fingerprint'
-              ? getText(
-                  lang,
-                  `ማስጠንቀቂያ፡ ይህ ደረሰኝ (ከፋይ፣ ተከፋይ፣ ቀን እና መጠን) ከቀደመ ገቢ ጋር ተመሳሳይ ነው (${autoDup.existingReceipt?.referenceNumber || ''})። በድጋሚ መላክ አይቻልም።`,
-                  `Duplicate receipt fingerprint detected (same payer, payee, date, and amount as Ref: ${autoDup.existingReceipt?.referenceNumber || ''}).`
-                )
-              : getText(
-                  lang,
-                  `ማስጠንቀቂያ፡ በደረሰኙ ላይ የተገኘው ትራንዛክሽን ID / ሪፈረንስ (${detectedTx || autoDup.matchedValue || ''}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
-                  `Duplicate Transaction ID detected: "${detectedTx || autoDup.matchedValue || ''}" has already been submitted.`
-                )
-          );
+        return {
+          ...item,
+          extracting: false,
+          extractionOk: extracted.ok,
+          channel: extracted.bankChannel || item.channel,
+          txIdInput: detectedTx || item.txIdInput,
+          payDate: extracted.paymentDate || item.payDate,
+          payerNameInput: extracted.payerName || item.payerNameInput,
+          payeeNameInput: extracted.payeeName || item.payeeNameInput,
+          receiptTotalAmount: totalOnReceipt,
+          transferredAmount: extracted.transferredAmount ?? item.transferredAmount,
+          bankCommission: extracted.bankCommission ?? item.bankCommission,
+          extractedTxId: detectedTx || item.extractedTxId,
+          extractedRefNo: detectedRef || item.extractedRefNo,
+          extractedName: extracted.payerName || item.extractedName,
+          extractedPayeeName: extracted.payeeName || item.extractedPayeeName,
+          extractedPayeeAccount: extracted.payeeAccountNumber || item.extractedPayeeAccount,
+          extractedPaymentDate: extracted.paymentDate || item.extractedPaymentDate,
+          showEdit: !hasValidTx && !item.txIdInput.trim(),
+        };
+      });
+
+      if (!next.some((d) => d.extracting)) {
+        const principalTarget = resolvePrincipalTargetForDrafts(next);
+        if (principalTarget > 0) {
+          setTimeout(() => autoAllocateReceiptAmount(principalTarget), 0);
         }
-
+        const missingFt = next.some((d) => d.txIdInput.trim().length < 3);
+        const totalReceiptsAmt =
+          Math.round(next.reduce((s, d) => s + (d.receiptTotalAmount || 0), 0) * 100) / 100;
+        const totalCommAmt =
+          Math.round(next.reduce((s, d) => s + (d.bankCommission || 0), 0) * 100) / 100;
         setExtractionStatus({
-          type: hasValidTx ? 'success' : 'info',
-          text: hasValidTx
+          type: missingFt ? 'info' : 'success',
+          text: missingFt
             ? getText(
                 lang,
-                `ከደረሰኙ FT እና መረጃዎች በራስ-ሰር ተሞልተዋል (${foundParts.join(' · ')})።`,
-                `Auto-filled FT & checklist from receipt (${foundParts.join(' · ')}).`
+                `${next.length} ደረሰኝ(ኞች) ተያይዘዋል፤ FT ያልተነበበበትን «FT በድጋሚ አንብብ» ይጫኑ ወይም በእጅ ያስገቡ።`,
+                `${next.length} receipt(s) attached; click "Re-read FT" or enter FT for any missing one.`
               )
             : getText(
                 lang,
-                'ደረሰኙ ተነቧል፤ ነገር ግን FT / ትራንዛክሽን ID ስላልተገኘ ከታች ያስገቡ።',
-                'Receipt scanned, but FT / Transaction ID was not detected — please enter it below.'
+                `${next.length} ደረሰኝ(ኞች) በራስ-ሰር ተነበዋል (የደረሰኝ ድምር: ${formatETB(totalReceiptsAmt, 'am')}${totalCommAmt > 0 ? ` · የባንክ ኮሚሽን: ${formatETB(totalCommAmt, 'am')}` : ''})።`,
+                `${next.length} receipt(s) auto-read (Total: ${formatETB(totalReceiptsAmt, 'en')}${totalCommAmt > 0 ? ` · Bank Commission: ${formatETB(totalCommAmt, 'en')}` : ''}).`
               ),
         });
-      } else {
-        setShowManualReceiptFields(true);
-        setExtractionStatus({
-          type: 'info',
-          text: getText(
-            lang,
-            'ከደረሰኙ ላይ መረጃዎችን በራስ-ሰር ማንበብ አልተቻለም። እባክዎ ትራንዛክሽን ID፣ ስም እና ቀን ከታች ያስገቡ።',
-            'Automatic receipt reading was unavailable for this file. Please enter Transaction ID and details below.'
-          ),
-        });
       }
+
+      return next;
+    });
+  };
+
+  const retryExtractFtForDraft = async (draftId: string) => {
+    const target = attachedReceipts.find((d) => d.id === draftId);
+    if (!target?.file || target.extracting || uploadingReceipt) return;
+    setPayError('');
+    setAttachedReceipts((prev) =>
+      prev.map((d) => (d.id === draftId ? { ...d, extracting: true } : d))
+    );
+    try {
+      const extracted = await extractReceiptFields(target.file);
+      applyExtractionToDraft(draftId, extracted);
     } catch {
-      setReceiptFileName('');
-      setShowManualReceiptFields(false);
-      setPayError(
-        getText(
-          lang,
-          'ደረሰኙን መጫን አልተቻለም፤ እባክዎ እንደገና ይሞክሩ።',
-          'Could not attach receipt file. Please try again.'
+      setAttachedReceipts((prev) =>
+        prev.map((d) =>
+          d.id === draftId ? { ...d, extracting: false, showEdit: true } : d
         )
+      );
+      setExtractionStatus({
+        type: 'info',
+        text: getText(
+          lang,
+          'FT በድጋሚ ማንበብ አልተቻለም፤ እባክዎ በእጅ ያስገቡ።',
+          'Could not re-read FT automatically; please enter it manually.'
+        ),
+      });
+    }
+  };
+
+  const removeAttachedDraft = (draftId: string) => {
+    setPayError('');
+    setAttachedReceipts((prev) => {
+      const next = prev.filter((d) => d.id !== draftId);
+      if (next.length === 0) {
+        setExtractionStatus(null);
+        setAutoAllocatedByReceipt(false);
+      } else {
+        const principalTarget = resolvePrincipalTargetForDrafts(next);
+        if (principalTarget > 0) {
+          setTimeout(() => autoAllocateReceiptAmount(principalTarget), 0);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleReceiptFilesChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    setPayError('');
+    setPayFeedback('');
+    setExtractionStatus(null);
+    setUploadingReceipt(true);
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const existingHashes = new Set(
+      attachedReceipts.map((d) => d.fileHash).filter(Boolean)
+    );
+    const acceptedFiles: { id: string; file: File; fileHash: string }[] = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      try {
+        const fileHash = await computeFileSha256(file);
+        if (existingHashes.has(fileHash)) {
+          setPayError(
+            getText(
+              lang,
+              `«${file.name}» ቀደም ብሎ በዚህ ክፍያ ውስጥ ተያይዟል።`,
+              `"${file.name}" is already attached to this payment.`
+            )
+          );
+          continue;
+        }
+        const hashDup = findDuplicateReceipt(state.paymentReceipts, { fileHash });
+        if (hashDup.isDuplicate) {
+          setPayError(
+            getText(
+              lang,
+              `«${file.name}» ቀደም ብሎ የገባ ደረሰኝ ነው (${hashDup.existingReceipt?.referenceNumber || 'Existing Receipt'})። ተመሳሳይ ደረሰኝ ደግሞ መላክ አይቻልም።`,
+              `"${file.name}" was already submitted (Ref: ${hashDup.existingReceipt?.referenceNumber || 'Existing Receipt'}).`
+            )
+          );
+          continue;
+        }
+        existingHashes.add(fileHash);
+        acceptedFiles.push({
+          id: `att-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+          file,
+          fileHash,
+        });
+      } catch {
+        // Skip unreadable file
+      }
+    }
+
+    if (acceptedFiles.length === 0) {
+      setUploadingReceipt(false);
+      return;
+    }
+
+    setAttachedReceipts((prev) => [
+      ...prev,
+      ...acceptedFiles.map((af) => ({
+        id: af.id,
+        file: af.file,
+        fileName: af.file.name,
+        dataUrl: '',
+        fileHash: af.fileHash,
+        channel: 'CBE' as const,
+        txIdInput: '',
+        payDate: todayStr,
+        payerNameInput: '',
+        payeeNameInput: '',
+        extracting: true,
+        showEdit: false,
+      })),
+    ]);
+
+    try {
+      await Promise.all(
+        acceptedFiles.map(async (af) => {
+          try {
+            const [storageResult, extracted] = await Promise.all([
+              uploadFileToStorage('receipts', af.file),
+              extractReceiptFields(af.file),
+            ]);
+            if (!storageResult.url) {
+              setAttachedReceipts((prev) => prev.filter((d) => d.id !== af.id));
+              return;
+            }
+            setAttachedReceipts((prev) =>
+              prev.map((d) =>
+                d.id === af.id ? { ...d, dataUrl: storageResult.url } : d
+              )
+            );
+            applyExtractionToDraft(af.id, extracted);
+          } catch {
+            setAttachedReceipts((prev) =>
+              prev.map((d) =>
+                d.id === af.id ? { ...d, extracting: false, showEdit: true } : d
+              )
+            );
+          }
+        })
       );
     } finally {
       setUploadingReceipt(false);
-      setExtractingReceipt(false);
     }
   };
 
@@ -790,28 +916,33 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     setPayFeedback('');
 
     if (!validateSelectionForAttach()) return;
-    if (uploadingReceipt || extractingReceipt) return;
-    if (!receiptFileName || !receiptDataUrl) {
+    if (uploadingReceipt || anyExtracting) return;
+    const readyReceipts = attachedReceipts.filter((a) => Boolean(a.dataUrl));
+    if (readyReceipts.length === 0) {
       setPayError(
         getText(
           lang,
-          'እባክዎ መጀመሪያ የክፍያ ደረሰኝ ፋይል (Image / PDF) አታች ያድርጉ (ግዴታ ነው)።',
-          'Attaching a payment receipt (Image / PDF) is mandatory before submitting.'
+          'እባክዎ መጀመሪያ ቢያንስ አንድ የክፍያ ደረሰኝ ፋይል (Image / PDF) አታች ያድርጉ (ግዴታ ነው)።',
+          'Attaching at least one payment receipt (Image / PDF) is mandatory before submitting.'
         )
       );
       return;
     }
-    const cleanTxId = txIdInput.trim();
-    if (cleanTxId.length < 3) {
-      setShowManualReceiptFields(true);
-      setPayError(
-        getText(
-          lang,
-          'እባክዎ በደረሰኙ ላይ ያለውን ትራንዛክሽን ID (ቢያንስ 3 ቁምፊ) ያስገቡ ወይም ያረጋግጡ።',
-          'Please enter or verify the receipt Transaction ID (at least 3 characters).'
-        )
-      );
-      return;
+
+    for (const att of readyReceipts) {
+      if (att.txIdInput.trim().length < 3) {
+        setAttachedReceipts((prev) =>
+          prev.map((d) => (d.id === att.id ? { ...d, showEdit: true } : d))
+        );
+        setPayError(
+          getText(
+            lang,
+            `እባክዎ በ«${att.fileName}» ደረሰኝ ላይ ያለውን ትራንዛክሽን ID (ቢያንስ 3 ቁምፊ) ያስገቡ ወይም «FT በድጋሚ አንብብ» ይጫኑ።`,
+            `Please enter or re-read the Transaction ID (at least 3 characters) for "${att.fileName}".`
+          )
+        );
+        return;
+      }
     }
 
     if (liveDuplicate.isDuplicate) {
@@ -830,9 +961,20 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
             )
           : getText(
               lang,
-              `ይህ ትራንዛክሽን ID (${liveDuplicate.matchedValue || cleanTxId}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
-              `Duplicate Transaction ID (${liveDuplicate.matchedValue || cleanTxId}): this receipt reference was already submitted.`
+              `ይህ ትራንዛክሽን ID (${liveDuplicate.matchedValue || ''}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
+              `Duplicate Transaction ID (${liveDuplicate.matchedValue || ''}): this receipt reference was already submitted.`
             )
+      );
+      return;
+    }
+
+    if (!commissionValidation.ok) {
+      setPayError(
+        getText(
+          lang,
+          commissionValidation.errorAm || 'የደረሰኙ እና የክፍያው መጠን ልዩነት ትክክል አይደለም።',
+          commissionValidation.errorEn || 'Receipt total vs payment amount difference is invalid.'
+        )
       );
       return;
     }
@@ -853,6 +995,37 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
           .reduce((sum, it) => sum + it.amount, 0) * 100
       ) / 100;
 
+    const attachmentItems: ReceiptAttachmentItem[] = readyReceipts.map((att) => ({
+      id: att.id,
+      fileName: att.fileName,
+      dataUrl: att.dataUrl,
+      fileHash: att.fileHash || undefined,
+      channel: att.channel,
+      referenceNumber: att.txIdInput.trim(),
+      paymentDate: att.payDate,
+      receiptTotalAmount: att.receiptTotalAmount,
+      transferredAmount: att.transferredAmount,
+      bankCommission: att.bankCommission,
+      extractedTransactionId: att.extractedTxId,
+      extractedReferenceNumber: att.extractedRefNo,
+      extractedPayerName: att.payerNameInput.trim() || att.extractedName,
+      extractedPayeeName: att.payeeNameInput.trim() || att.extractedPayeeName,
+      extractedPayeeAccount: att.extractedPayeeAccount,
+      extractedPaymentDate: att.extractedPaymentDate,
+    }));
+
+    const primary = attachmentItems[0];
+    const joinedRefs = attachmentItems.map((a) => a.referenceNumber).join(' / ');
+    const joinedFiles = attachmentItems.map((a) => a.fileName).join(', ');
+    const receiptTotalSum =
+      commissionValidation.receiptTotal > 0
+        ? commissionValidation.receiptTotal
+        : undefined;
+    const commissionSum =
+      commissionValidation.effectiveCommission > 0
+        ? commissionValidation.effectiveCommission
+        : undefined;
+
     const result = onSubmitReceipt({
       memberId: currentUser.id,
       memberCode: currentUser.memberCode,
@@ -866,20 +1039,23 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       targetMonths: monthlyItem?.targetMonths || penaltyItem?.targetMonths,
       specialContributionId: specialItem?.specialContributionId,
       amount: computedPayAmount,
+      receiptTotalAmount: receiptTotalSum,
+      bankCommissionAmount: commissionSum,
       penaltyIncluded: penaltyTotal,
-      channel,
-      referenceNumber: cleanTxId,
-      paymentDate: payDate,
-      receiptFileName,
-      receiptDataUrl,
-      fileHash: receiptFileHash || undefined,
-      extractedAmount,
-      extractedTransactionId: extractedTxId,
-      extractedReferenceNumber: extractedRefNo,
-      extractedPayerName: payerNameInput.trim() || extractedName,
-      extractedPayeeName: payeeNameInput.trim() || extractedPayeeName,
-      extractedPayeeAccount,
-      extractedPaymentDate,
+      channel: primary.channel,
+      referenceNumber: joinedRefs,
+      paymentDate: primary.paymentDate,
+      receiptFileName: joinedFiles,
+      receiptDataUrl: primary.dataUrl,
+      fileHash: primary.fileHash,
+      attachments: attachmentItems,
+      extractedAmount: receiptTotalSum,
+      extractedTransactionId: primary.extractedTransactionId,
+      extractedReferenceNumber: primary.extractedReferenceNumber,
+      extractedPayerName: primary.extractedPayerName,
+      extractedPayeeName: primary.extractedPayeeName,
+      extractedPayeeAccount: primary.extractedPayeeAccount,
+      extractedPaymentDate: primary.extractedPaymentDate,
     });
 
     if (result && result.ok === false) {
@@ -893,28 +1069,15 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       return;
     }
 
-    setReceiptFileName('');
-    setReceiptDataUrl('');
-    setReceiptFileHash('');
-    setTxIdInput('');
-    setPayerNameInput('');
-    setPayeeNameInput('');
-    setExtractedAmount(undefined);
-    setExtractedTxId(undefined);
-    setExtractedRefNo(undefined);
-    setExtractedName(undefined);
-    setExtractedPayeeName(undefined);
-    setExtractedPayeeAccount(undefined);
-    setExtractedPaymentDate(undefined);
+    setAttachedReceipts([]);
     setExtractionStatus(null);
-    setShowManualReceiptFields(false);
     setAutoAllocatedByReceipt(false);
     setItemCustomAmounts({});
     setPayFeedback(
       getText(
         lang,
-        'የክፍያ ደረሰኝዎ በተሳካ ሁኔታ ተልኳል።',
-        'Payment receipt submitted successfully.'
+        `የክፍያ ደረሰኝዎ (${attachmentItems.length} ፋይል) ለማረጋገጫ በተሳካ ሁኔታ ተልኳል።`,
+        `Payment submitted successfully with ${attachmentItems.length} receipt(s).`
       )
     );
   };
@@ -1624,57 +1787,61 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
             </div>
           )}
 
-          {/* UNIFIED ATTACHMENT-FIRST PAYMENT & AUTO-FILLED CHECKLIST FORM */}
+          {/* UNIFIED MULTI-ATTACHMENT PAYMENT & COMMISSION-AWARE CHECKLIST FORM */}
           <form
             onSubmit={submitPayment}
             className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-5"
           >
-            {/* 1. Receipt Upload Dropzone (Auto-reads FT, Amount, Date, Payer, Payee & fills checklist) */}
-            <div>
+            {/* 1. Multi-Receipt Upload Dropzone */}
+            <div className="space-y-3">
               <input
                 ref={receiptInputRef}
                 type="file"
                 accept="image/*,.pdf"
-                onChange={handleReceiptFileChange}
+                multiple
+                onChange={handleReceiptFilesChange}
                 className="sr-only"
               />
               <button
                 type="button"
                 onClick={() => receiptInputRef.current?.click()}
                 className={`w-full inline-flex items-center justify-center gap-2 px-4 py-4 text-xs sm:text-sm font-bold rounded-xl border-2 cursor-pointer transition-colors ${
-                  receiptDataUrl
+                  attachedReceipts.length > 0
                     ? 'bg-[#047857]/10 border-[#047857] text-[#064E3B]'
                     : 'bg-slate-50 hover:bg-slate-100 border-dashed border-[#D97706] text-[#064E3B]'
                 }`}
               >
-                {uploadingReceipt || extractingReceipt ? (
+                {uploadingReceipt || anyExtracting ? (
                   <Loader2 className="w-4 h-4 text-[#D97706] animate-spin shrink-0" />
-                ) : receiptDataUrl ? (
-                  <FileCheck2 className="w-4 h-4 text-[#047857] shrink-0" />
+                ) : attachedReceipts.length > 0 ? (
+                  <Plus className="w-4 h-4 text-[#047857] shrink-0" />
                 ) : (
                   <Upload className="w-4 h-4 text-[#047857] shrink-0" />
                 )}
                 <span className="truncate">
-                  {uploadingReceipt
-                    ? getText(lang, 'ደረሰኝ በመጫን ላይ...', 'Uploading receipt...')
-                    : extractingReceipt
+                  {uploadingReceipt || anyExtracting
                     ? getText(
                         lang,
-                        'ከደረሰኙ ላይ FT እና መረጃዎችን በራስ-ሰር በማንበብ ላይ...',
-                        'Auto-reading FT & receipt details...'
+                        'ደረሰኝ(ኞች) በመጫን እና FT በማንበብ ላይ...',
+                        'Uploading & reading receipt(s)...'
                       )
-                    : receiptFileName && receiptDataUrl
-                    ? `${receiptFileName} (${getText(lang, 'ተያይዟል — ለመቀየር ይጫኑ', 'Attached — click to replace')})`
+                    : attachedReceipts.length > 0
+                    ? getText(
+                        lang,
+                        `+ ሌላ ደረሰኝ ጨምር (${attachedReceipts.length} ተያይዟል — ብዙ ደረሰኞች ማያያዝ ይቻላል)`,
+                        `+ Add Another Receipt (${attachedReceipts.length} attached)`
+                      )
                     : getText(
                         lang,
-                        'ደረሰኝ አታች ያድርጉ (Image / PDF) — FT እና የክፍያ ዝርዝሩን በራስ-ሰር ይሞላል *',
-                        'Attach Receipt (Image / PDF) — Auto-inserts FT & fills checklist *'
+                        'ደረሰኝ አታች ያድርጉ (1 ወይም ብዙ Image / PDF) — FT እና ዝርዝሩን በራስ-ሰር ይሞላል *',
+                        'Attach Receipt(s) (1 or Multiple Image / PDF) — Auto-fills FT & checklist *'
                       )}
                 </span>
               </button>
+
               {extractionStatus && (
                 <p
-                  className={`mt-2 text-xs font-medium ${
+                  className={`text-xs font-medium ${
                     extractionStatus.type === 'success'
                       ? 'text-[#047857]'
                       : 'text-amber-700'
@@ -1683,197 +1850,312 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                   {extractionStatus.text}
                 </p>
               )}
+
+              {/* 2. Attached Receipts Cards (Each with FT Re-read, Edit, Remove & Commission view) */}
+              {attachedReceipts.length > 0 && (
+                <div className="space-y-3">
+                  {attachedReceipts.map((att, idx) => (
+                    <div
+                      key={att.id}
+                      className="bg-emerald-50/50 border border-emerald-200 rounded-xl p-3 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {att.dataUrl && att.dataUrl.startsWith('data:image') ? (
+                            <img
+                              src={att.dataUrl}
+                              alt={att.fileName}
+                              className="w-9 h-9 rounded border border-emerald-200 object-cover shrink-0 bg-white"
+                            />
+                          ) : (
+                            <span className="w-9 h-9 rounded border border-emerald-200 bg-white flex items-center justify-center shrink-0">
+                              <FileCheck2 className="w-4 h-4 text-[#047857]" />
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-[#064E3B] truncate">
+                              #{idx + 1} · {att.fileName}
+                            </p>
+                            <p className="text-[11px] font-mono text-slate-600">
+                              {att.extracting
+                                ? getText(lang, 'በማንበብ ላይ...', 'Reading...')
+                                : `FT: ${att.txIdInput.trim() || getText(lang, 'አልተነበበም', 'Missing')}${
+                                    att.receiptTotalAmount
+                                      ? ` · ${getText(lang, 'በደረሰኝ:', 'Receipt:')} ${formatETB(att.receiptTotalAmount, lang)}`
+                                      : ''
+                                  }${
+                                    att.bankCommission && att.bankCommission > 0
+                                      ? ` · ${getText(lang, 'ኮሚሽን:', 'Commission:')} ${formatETB(att.bankCommission, lang)}`
+                                      : ''
+                                  }`}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {att.file && (
+                            <button
+                              type="button"
+                              onClick={() => void retryExtractFtForDraft(att.id)}
+                              disabled={att.extracting}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg cursor-pointer disabled:opacity-50 ${
+                                !att.txIdInput.trim()
+                                  ? 'bg-[#D97706] hover:bg-[#b45309] text-white'
+                                  : 'bg-white hover:bg-slate-50 border border-slate-300 text-[#064E3B]'
+                              }`}
+                            >
+                              <RefreshCw
+                                className={`w-3 h-3 ${att.extracting ? 'animate-spin' : ''}`}
+                              />
+                              <span>
+                                {att.extracting
+                                  ? getText(lang, 'በማንበብ ላይ...', 'Reading...')
+                                  : getText(lang, 'FT በድጋሚ አንብብ', 'Re-read FT')}
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAttachedReceipts((prev) =>
+                                prev.map((d) =>
+                                  d.id === att.id ? { ...d, showEdit: !d.showEdit } : d
+                                )
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-slate-50 border border-slate-300 text-[#064E3B] text-[11px] font-bold rounded-lg cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>
+                              {att.showEdit
+                                ? getText(lang, 'ዝጋ', 'Hide')
+                                : getText(lang, 'አስተካክል', 'Edit')}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => removeAttachedDraft(att.id)}
+                            title={getText(lang, 'አስወግድ', 'Remove')}
+                            className="p-1.5 bg-white hover:bg-red-50 border border-red-200 text-red-700 rounded-lg cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {!att.extracting && (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px]">
+                          <div className="bg-white/90 border border-emerald-100 rounded-lg px-2 py-1">
+                            <span className="block text-slate-500">
+                              {getText(lang, 'ባንክ', 'Bank')}
+                            </span>
+                            <span className="font-bold text-[#064E3B]">{att.channel}</span>
+                          </div>
+                          <div className="bg-white/90 border border-emerald-200 rounded-lg px-2 py-1">
+                            <span className="block text-slate-500">
+                              {getText(lang, 'FT / ID', 'FT / ID')}
+                            </span>
+                            <span className="font-mono font-bold text-[#064E3B] break-all">
+                              {att.txIdInput.trim() || getText(lang, 'አልተነበበም', 'Missing')}
+                            </span>
+                          </div>
+                          <div className="bg-white/90 border border-emerald-100 rounded-lg px-2 py-1">
+                            <span className="block text-slate-500">
+                              {getText(lang, 'ቀን', 'Date')}
+                            </span>
+                            <span className="font-mono font-bold text-slate-900">
+                              {att.payDate}
+                            </span>
+                          </div>
+                          <div className="bg-white/90 border border-emerald-100 rounded-lg px-2 py-1">
+                            <span className="block text-slate-500">
+                              {getText(lang, 'ከፋይ', 'Payer')}
+                            </span>
+                            <span className="font-semibold text-slate-900 truncate block">
+                              {att.payerNameInput.trim() || '-'}
+                            </span>
+                          </div>
+                          <div className="bg-white/90 border border-emerald-100 rounded-lg px-2 py-1">
+                            <span className="block text-slate-500">
+                              {getText(lang, 'በደረሰኝ የታየ ጠቅላላ', 'Receipt Total')}
+                            </span>
+                            <span className="font-mono font-bold text-[#047857]">
+                              {att.receiptTotalAmount
+                                ? formatETB(att.receiptTotalAmount, lang)
+                                : '-'}
+                            </span>
+                          </div>
+                          <div className="bg-white/90 border border-emerald-100 rounded-lg px-2 py-1">
+                            <span className="block text-slate-500">
+                              {getText(lang, 'የባንክ ኮሚሽን', 'Bank Commission')}
+                            </span>
+                            <span className="font-mono font-bold text-[#D97706]">
+                              {att.bankCommission && att.bankCommission > 0
+                                ? formatETB(att.bankCommission, lang)
+                                : getText(lang, 'አልተለየም', 'Auto')}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+
+                      {att.showEdit && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 pt-1 border-t border-emerald-100">
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                              {getText(lang, 'ባንክ', 'Bank')}
+                            </label>
+                            <select
+                              value={att.channel}
+                              onChange={(e) =>
+                                setAttachedReceipts((prev) =>
+                                  prev.map((d) =>
+                                    d.id === att.id
+                                      ? { ...d, channel: e.target.value as PaymentReceipt['channel'] }
+                                      : d
+                                  )
+                                )
+                              }
+                              className="w-full px-2.5 py-1.5 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-[#064E3B]"
+                            >
+                              <option value="CBE">CBE</option>
+                              <option value="Coop">Coop</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                              {getText(lang, 'FT / Transaction ID *', 'Transaction ID / FT *')}
+                            </label>
+                            <input
+                              type="text"
+                              value={att.txIdInput}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                setPayError('');
+                                setAttachedReceipts((prev) =>
+                                  prev.map((d) =>
+                                    d.id === att.id ? { ...d, txIdInput: v } : d
+                                  )
+                                );
+                              }}
+                              placeholder="FT..."
+                              className="w-full px-2.5 py-1.5 text-xs font-mono font-bold border border-slate-300 rounded-lg bg-white text-slate-900"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                              {getText(lang, 'ቀን', 'Date')}
+                            </label>
+                            <input
+                              type="date"
+                              value={att.payDate}
+                              onChange={(e) =>
+                                setAttachedReceipts((prev) =>
+                                  prev.map((d) =>
+                                    d.id === att.id ? { ...d, payDate: e.target.value } : d
+                                  )
+                                )
+                              }
+                              className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                              {getText(lang, 'የደረሰኝ ጠቅላላ (ETB)', 'Receipt Total (ETB)')}
+                            </label>
+                            <input
+                              type="number"
+                              step="any"
+                              min={0}
+                              value={att.receiptTotalAmount ?? ''}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setPayError('');
+                                setAttachedReceipts((prev) =>
+                                  prev.map((d) =>
+                                    d.id === att.id
+                                      ? {
+                                          ...d,
+                                          receiptTotalAmount:
+                                            e.target.value === '' || !Number.isFinite(val)
+                                              ? undefined
+                                              : val,
+                                        }
+                                      : d
+                                  )
+                                );
+                              }}
+                              className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                              {getText(lang, 'የባንክ ኮሚሽን (ETB)', 'Commission (ETB)')}
+                            </label>
+                            <input
+                              type="number"
+                              step="any"
+                              min={0}
+                              value={att.bankCommission ?? ''}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setPayError('');
+                                setAttachedReceipts((prev) =>
+                                  prev.map((d) =>
+                                    d.id === att.id
+                                      ? {
+                                          ...d,
+                                          bankCommission:
+                                            e.target.value === '' || !Number.isFinite(val)
+                                              ? undefined
+                                              : val,
+                                        }
+                                      : d
+                                  )
+                                );
+                              }}
+                              className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                              {getText(lang, 'ከፋይ ስም', 'Payer Name')}
+                            </label>
+                            <input
+                              type="text"
+                              value={att.payerNameInput}
+                              onChange={(e) =>
+                                setAttachedReceipts((prev) =>
+                                  prev.map((d) =>
+                                    d.id === att.id
+                                      ? { ...d, payerNameInput: e.target.value }
+                                      : d
+                                  )
+                                )
+                              }
+                              placeholder={currentUser.fullNameEn}
+                              className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
-            {/* 2. Auto-Filled Receipt Summary Bar + Optional Manual Edit Toggle */}
-            {receiptDataUrl && !uploadingReceipt && !extractingReceipt && (
-              <div className="bg-emerald-50/60 border border-emerald-200 rounded-xl p-3.5 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-[#064E3B] inline-flex items-center gap-1.5">
-                    <CheckCircle2 className="w-4 h-4 text-[#047857] shrink-0" />
-                    {getText(
-                      lang,
-                      'በራስ-ሰር የተሞሉ የደረሰኝ መረጃዎች',
-                      'Auto-Filled Receipt Details'
-                    )}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    {extractedAmount &&
-                      extractedAmount > 0 &&
-                      Math.abs(extractedAmount - computedPayAmount) > 0.5 && (
-                        <button
-                          type="button"
-                          onClick={() => autoAllocateReceiptAmount(extractedAmount)}
-                          className="px-2.5 py-1 bg-[#D97706] hover:bg-[#b45309] text-white text-[11px] font-bold rounded-lg cursor-pointer"
-                        >
-                          {getText(
-                            lang,
-                            `ዝርዝሩን ከ ${formatETB(extractedAmount, 'am')} ጋር አስተካክል`,
-                            `Auto-fill checklist for ${formatETB(extractedAmount, 'en')}`
-                          )}
-                        </button>
-                      )}
-                    <button
-                      type="button"
-                      onClick={() => setShowManualReceiptFields((v) => !v)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-slate-50 border border-slate-300 text-[#064E3B] text-[11px] font-bold rounded-lg cursor-pointer"
-                    >
-                      <Pencil className="w-3 h-3" />
-                      <span>
-                        {showManualReceiptFields
-                          ? getText(lang, 'አስተካክል ዝጋ', 'Hide Edit')
-                          : getText(lang, 'መረጃ አስተካክል', 'Edit Details')}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px]">
-                  <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                    <span className="block text-slate-500">
-                      {getText(lang, 'ባንክ', 'Bank')}
-                    </span>
-                    <span className="font-bold text-[#064E3B]">{channel}</span>
-                  </div>
-                  <div className="bg-white/90 border border-emerald-200 rounded-lg px-2.5 py-1.5">
-                    <span className="block text-slate-500">
-                      {getText(lang, 'ትራንዛክሽን (FT / ID)', 'FT / Transaction ID')}
-                    </span>
-                    <span className="font-mono font-bold text-[#064E3B] break-all">
-                      {txIdInput.trim() || getText(lang, 'አልተነበበም', 'Missing')}
-                    </span>
-                  </div>
-                  <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                    <span className="block text-slate-500">
-                      {getText(lang, 'ቀን', 'Date')}
-                    </span>
-                    <span className="font-mono font-bold text-slate-900">
-                      {payDate}
-                    </span>
-                  </div>
-                  <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                    <span className="block text-slate-500">
-                      {getText(lang, 'የከፋይ ስም', 'Payer')}
-                    </span>
-                    <span className="font-semibold text-slate-900 truncate block">
-                      {payerNameInput.trim() || getText(lang, 'አልተነበበም', 'Not detected')}
-                    </span>
-                  </div>
-                  <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                    <span className="block text-slate-500">
-                      {getText(lang, 'የተከፋይ ስም', 'Payee')}
-                    </span>
-                    <span className="font-semibold text-slate-900 truncate block">
-                      {payeeNameInput.trim() ||
-                        extractedPayeeAccount ||
-                        getText(lang, 'አልተነበበም', 'Not detected')}
-                    </span>
-                  </div>
-                  <div className="bg-white/90 border border-emerald-100 rounded-lg px-2.5 py-1.5">
-                    <span className="block text-slate-500">
-                      {getText(lang, 'የደረሰኝ መጠን', 'Receipt Amount')}
-                    </span>
-                    <span className="font-mono font-bold text-[#047857]">
-                      {extractedAmount
-                        ? formatETB(extractedAmount, lang)
-                        : formatETB(computedPayAmount, lang)}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {showManualReceiptFields && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-1">
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'ባንክ', 'Bank')}
-                  </label>
-                  <select
-                    value={channel}
-                    onChange={(e) =>
-                      setChannel(e.target.value as PaymentReceipt['channel'])
-                    }
-                    className="w-full px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-[#064E3B]"
-                  >
-                    <option value="CBE">CBE</option>
-                    <option value="Coop">Coop</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'ትራንዛክሽን ID / FT *', 'Transaction ID / FT *')}
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={txIdInput}
-                    onChange={(e) => {
-                      setTxIdInput(e.target.value);
-                      setPayError('');
-                    }}
-                    placeholder="FT..."
-                    className={`w-full px-3 py-2 text-xs font-mono font-bold border rounded-lg bg-white ${
-                      liveDuplicate.isDuplicate
-                        ? 'border-red-500 text-red-700'
-                        : 'border-slate-300 text-slate-900'
-                    }`}
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'የክፍያ ቀን', 'Date')}
-                  </label>
-                  <input
-                    type="date"
-                    value={payDate}
-                    onChange={(e) => setPayDate(e.target.value)}
-                    className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'የከፋይ ስም', 'Payer Name')}
-                  </label>
-                  <input
-                    type="text"
-                    value={payerNameInput}
-                    onChange={(e) => setPayerNameInput(e.target.value)}
-                    placeholder={currentUser.fullNameEn}
-                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'የተከፋይ ስም', 'Payee Name')}
-                  </label>
-                  <input
-                    type="text"
-                    value={payeeNameInput}
-                    onChange={(e) => setPayeeNameInput(e.target.value)}
-                    placeholder={cbeAccountName}
-                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
-                  />
-                </div>
-              </div>
-            )}
-
-            {/* 3. Payment Types Checklist (Auto-filled from Receipt Amount, editable anytime) */}
+            {/* 3. Payment Types Checklist (Takes Edir Payment Amount Excluding Bank Commission) */}
             <div className="space-y-2.5 pt-1 border-t border-slate-100">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="text-xs font-bold text-[#064E3B]">
                     {getText(
                       lang,
-                      'የክፍያ አይነቶች ዝርዝር (Checklist)',
-                      'Payment Types Checklist'
+                      'የክፍያ አይነቶች ዝርዝር (ያለ ባንክ ኮሚሽን ለዕድር የሚከፈል)',
+                      'Payment Types Checklist (Net Edir Amount Excl. Commission)'
                     )}
                   </p>
-                  {autoAllocatedByReceipt && receiptDataUrl && (
+                  {autoAllocatedByReceipt && attachedReceipts.length > 0 && (
                     <span className="px-2 py-0.5 bg-emerald-100 text-[#047857] text-[10px] font-bold rounded-md">
                       {getText(lang, 'ከደረሰኙ በራስ-ሰር ተሞልቷል', 'Auto-filled from receipt')}
                     </span>
@@ -2086,120 +2368,6 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
               </div>
             </div>
 
-            {/* 4. Automatic 5-Point Verification Checklist */}
-            {receiptConsistency && (
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">
-                <p className="font-bold text-[#064E3B]">
-                  {getText(
-                    lang,
-                    'የደረሰኝ ራስ-ሰር ማረጋገጫ (5 ነጥቦች)',
-                    'Automatic 5-Point Receipt Check'
-                  )}
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px]">
-                  <div className="flex items-center gap-1.5">
-                    {receiptConsistency.hasPayerName ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-                    ) : (
-                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    )}
-                    <span className="truncate">
-                      {getText(lang, 'ከፋይ:', 'Payer:')}{' '}
-                      <strong>
-                        {payerNameInput.trim() ||
-                          extractedName ||
-                          getText(lang, 'አልተነበበም', 'Not detected')}
-                      </strong>
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    {receiptConsistency.payeeMatchesEdir === false ? (
-                      <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
-                    ) : receiptConsistency.hasPayeeName ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-                    ) : (
-                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    )}
-                    <span className="truncate">
-                      {getText(lang, 'ተከፋይ:', 'Payee:')}{' '}
-                      <strong>
-                        {payeeNameInput.trim() ||
-                          extractedPayeeName ||
-                          extractedPayeeAccount ||
-                          getText(lang, 'አልተነበበም', 'Not detected')}
-                      </strong>
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    {liveDuplicate.isDuplicate ? (
-                      <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
-                    ) : receiptConsistency.hasTransactionId ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-                    ) : (
-                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    )}
-                    <span className="truncate font-mono">
-                      FT / ID:{' '}
-                      <strong>
-                        {txIdInput.trim() ||
-                          extractedTxId ||
-                          getText(lang, 'ያስፈልጋል', 'Required')}
-                      </strong>
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    {receiptConsistency.hasPaymentDate ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-                    ) : (
-                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    )}
-                    <span className="font-mono">
-                      {getText(lang, 'ቀን:', 'Date:')}{' '}
-                      <strong>{extractedPaymentDate || payDate}</strong>
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 sm:col-span-2">
-                    {receiptConsistency.amountMatchesSelected === false ? (
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    ) : receiptConsistency.amountMatchesSelected === true ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-                    ) : (
-                      <AlertCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    )}
-                    <span className="font-mono">
-                      {getText(lang, 'መጠን:', 'Amount:')}{' '}
-                      <strong>
-                        {extractedAmount
-                          ? `${formatETB(extractedAmount, lang)} (${
-                              receiptConsistency.amountMatchesSelected
-                                ? getText(lang, 'ከተመረጠው ጋር ይስማማል', 'Matches checklist')
-                                : getText(
-                                    lang,
-                                    `ከተመረጠው (${formatETB(computedPayAmount, lang)}) ይለያል`,
-                                    `Differs from ${formatETB(computedPayAmount, lang)}`
-                                  )
-                            })`
-                          : formatETB(computedPayAmount, lang)}
-                      </strong>
-                    </span>
-                  </div>
-                </div>
-                {receiptConsistency.payeeMatchesEdir === false && (
-                  <p className="text-[11px] font-semibold text-red-700">
-                    {getText(
-                      lang,
-                      'ማሳሰቢያ፡ በደረሰኙ ላይ የተነበበው የተከፋይ ስም/ሂሳብ ከዕድሩ ስም ወይም የባንክ ሂሳብ ጋር አይመሳሰልም፤ እባክዎ ትክክለኛ ደረሰኝ መሆኑን ያረጋግጡ።',
-                      'Warning: The extracted Payee name/account does not match the Edir account. Please verify this is the right receipt.'
-                    )}
-                  </p>
-                )}
-              </div>
-            )}
-
             {liveDuplicate.isDuplicate && (
               <div className="p-3 bg-red-50 border border-red-300 rounded-lg text-xs text-red-800 font-bold flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
@@ -2218,12 +2386,60 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                       )
                     : getText(
                         lang,
-                        `ይህ ትራንዛክሽን ID (${liveDuplicate.matchedValue || txIdInput.trim()}) ቀደም ብሎ ተመዝግቧል።`,
-                        `Duplicate Transaction ID (${liveDuplicate.matchedValue || txIdInput.trim()}) detected.`
+                        `ይህ ትራንዛክሽን ID (${liveDuplicate.matchedValue || ''}) ቀደም ብሎ ተመዝግቧል።`,
+                        `Duplicate Transaction ID (${liveDuplicate.matchedValue || ''}) detected.`
                       )}
                 </span>
               </div>
             )}
+
+            {attachedReceipts.length > 0 && !commissionValidation.ok && (
+              <div className="p-3 bg-red-50 border border-red-300 rounded-lg text-xs text-red-800 font-bold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+                <span>
+                  {getText(
+                    lang,
+                    commissionValidation.errorAm || '',
+                    commissionValidation.errorEn || ''
+                  )}
+                </span>
+              </div>
+            )}
+
+            {attachedReceipts.length > 0 &&
+              commissionValidation.allHaveReceiptAmounts &&
+              commissionValidation.ok && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                  <div>
+                    <span className="text-slate-500 block">
+                      {getText(lang, 'ለዕድር የሚመዘገብ (በክፍያ አይነት)', 'Credited Edir Payment')}
+                    </span>
+                    <span className="font-mono font-bold text-[#064E3B]">
+                      {formatETB(computedPayAmount, lang)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">
+                      {getText(lang, 'የባንክ ኮሚሽን (ልዩነት ብቻ)', 'Bank Commission (Only Diff)')}
+                    </span>
+                    <span className="font-mono font-bold text-[#D97706]">
+                      {formatETB(commissionValidation.effectiveCommission, lang)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block">
+                      {getText(
+                        lang,
+                        `በደረሰኝ(ኞች) የታየ ጠቅላላ (${attachedReceipts.length})`,
+                        `Receipt(s) Shown Total (${attachedReceipts.length})`
+                      )}
+                    </span>
+                    <span className="font-mono font-bold text-slate-900">
+                      {formatETB(commissionValidation.receiptTotal, lang)}
+                    </span>
+                  </div>
+                </div>
+              )}
 
             {/* 5. Total & Submit Footer */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-slate-100">
@@ -2231,8 +2447,8 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                 <span className="text-xs font-semibold text-slate-600">
                   {getText(
                     lang,
-                    `የተመረጡ (${orderedSelectedTypes.length}) · ጠቅላላ:`,
-                    `Selected (${orderedSelectedTypes.length}) · Total:`
+                    `የተመረጡ (${orderedSelectedTypes.length}) · ለዕድር የሚከፈል:`,
+                    `Selected (${orderedSelectedTypes.length}) · Net Edir Payment:`
                   )}
                 </span>
                 <span className="text-lg font-mono font-bold tabular-nums text-[#064E3B]">
@@ -2244,10 +2460,11 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                 type="submit"
                 disabled={
                   computedPayAmount <= 0 ||
-                  !receiptDataUrl ||
+                  attachedReceipts.filter((a) => Boolean(a.dataUrl)).length === 0 ||
                   uploadingReceipt ||
-                  extractingReceipt ||
-                  liveDuplicate.isDuplicate
+                  anyExtracting ||
+                  liveDuplicate.isDuplicate ||
+                  !commissionValidation.ok
                 }
                 className="inline-flex items-center justify-center gap-2 px-6 py-2.5 bg-[#064E3B] hover:bg-[#047857] text-white text-sm font-bold rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
               >
@@ -2256,6 +2473,94 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
               </button>
             </div>
           </form>
+
+          {/* Member's Personal Payment Statement (Authorized Transactions Saved on Statement) */}
+          <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-[#064E3B]">
+                  {getText(
+                    lang,
+                    'የእኔ የክፍያ ስቴትመንት (Authorized Statement)',
+                    'My Payment Statement'
+                  )}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {getText(
+                    lang,
+                    'አውቶራይዝ የተደረጉ ክፍያዎችዎ በቀጥታ ስቴትመንቱ ላይ ይመዘገባሉ።',
+                    'Authorized payments are recorded permanently on your statement.'
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMyStatement((v) => !v)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 border border-slate-200 hover:bg-slate-50 text-[#064E3B] text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                {showMyStatement ? (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {showMyStatement
+                    ? getText(lang, 'ስቴትመንት ደብቅ', 'Hide Statement')
+                    : getText(lang, 'ስቴትመንት አሳይ', 'View Statement')}
+                </span>
+              </button>
+            </div>
+
+            {showMyStatement && (() => {
+              const myVerifiedReceipts = state.paymentReceipts.filter(
+                (r) => r.memberId === currentUser.id && r.status === 'verified'
+              );
+              return myVerifiedReceipts.length === 0 ? (
+                <p className="text-xs text-slate-500">{COPY[lang].noRecords}</p>
+              ) : (
+                <div className="overflow-x-auto pt-2 border-t border-slate-100">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-[#064E3B] font-bold">
+                        <th className="py-2 px-2.5">{getText(lang, 'ቀን', 'Date')}</th>
+                        <th className="py-2 px-2.5">{getText(lang, 'የክፍያ አይነት', 'Payment Type')}</th>
+                        <th className="py-2 px-2.5">{getText(lang, 'FT / Ref', 'FT / Ref')}</th>
+                        <th className="py-2 px-2.5 text-right">{getText(lang, 'የተመዘገበ ክፍያ', 'Credited')}</th>
+                        <th className="py-2 px-2.5 text-right">{getText(lang, 'ኮሚሽን', 'Commission')}</th>
+                        <th className="py-2 px-2.5">{getText(lang, 'ያረጋገጠው', 'Authorized By')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {myVerifiedReceipts.map((r) => (
+                        <tr key={r.id}>
+                          <td className="py-2 px-2.5 font-mono text-slate-600 whitespace-nowrap">
+                            {r.authorizedAtVc || r.reviewedAt || r.paymentDate}
+                          </td>
+                          <td className="py-2 px-2.5 font-semibold text-slate-900">
+                            {formatReceiptTypeSummary(r, lang)}
+                          </td>
+                          <td className="py-2 px-2.5 font-mono text-slate-700">
+                            {r.referenceNumber}
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono font-bold text-[#047857]">
+                            {formatETB(r.amount, lang)}
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono text-slate-500">
+                            {r.bankCommissionAmount && r.bankCommissionAmount > 0
+                              ? formatETB(r.bankCommissionAmount, lang)
+                              : '-'}
+                          </td>
+                          <td className="py-2 px-2.5 text-slate-600">
+                            {r.authorizedByVc || r.reviewedBy || '-'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
+          </section>
         </div>
       )}
 

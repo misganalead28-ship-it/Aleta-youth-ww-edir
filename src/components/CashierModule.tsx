@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   Landmark,
   Plus,
   Receipt,
@@ -20,13 +21,15 @@ import {
   EdirState,
   Language,
   MemberRecord,
-  PaymentReceipt,
   SpecialContribution,
 } from '../types';
 import { COPY, formatETB, formatReceiptTypeSummary, getText } from '../i18n';
 import { computeTreasurySummary } from '../utils/billing';
+import { getReceiptAttachments } from '../utils/receiptUtils';
 import { ContributionBulkGrid } from './ContributionBulkGrid';
 import { EditMemberModal } from './EditMemberModal';
+import { ReceiptAttachmentsViewer } from './ReceiptAttachmentsViewer';
+import { FinancialStatementView } from './FinancialStatementView';
 
 type CashierTab =
   | 'verify_receipts'
@@ -75,6 +78,8 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
   const [receiptSearch, setReceiptSearch] = useState('');
   const [showReceiptsList, setShowReceiptsList] = useState(false);
   const [openSingleReceipt, setOpenSingleReceipt] = useState(false);
+  const [receiptsSubView, setReceiptsSubView] = useState<'pending_queue' | 'statement'>('pending_queue');
+  const [expandedListReceiptId, setExpandedListReceiptId] = useState<string | null>(null);
   const [showSpecialForm, setShowSpecialForm] = useState(false);
   const [spCat, setSpCat] = useState<SpecialContribution['category']>('tents');
   const [spTitleAm, setSpTitleAm] = useState('');
@@ -121,19 +126,28 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
   const pendingReceipts = state.paymentReceipts.filter(
     (r) => r.status === 'pending'
   );
+  const verifiedReceiptsCount = state.paymentReceipts.filter(
+    (r) => r.status === 'verified'
+  ).length;
   const authorizedPayouts = state.disbursements.filter(
     (d) => d.status === 'authorized_for_cashier'
   );
   const variance = effectiveBankBal - treasury.systemCalculatedCashBalance;
 
-  const searchedReceipts = state.paymentReceipts.filter((r) => {
+  // Strictly pending-only: once authorized or rejected, receipts immediately disappear from this screen and record on Statement
+  const searchedReceipts = pendingReceipts.filter((r) => {
     const q = receiptSearch.trim().toLowerCase();
-    if (!q) return r.status === 'pending';
+    if (!q) return true;
+    const attRefs = getReceiptAttachments(r)
+      .map((a) => `${a.referenceNumber || ''} ${a.extractedTransactionId || ''}`)
+      .join(' ')
+      .toLowerCase();
     return (
       r.memberNameAm.toLowerCase().includes(q) ||
       r.memberNameEn.toLowerCase().includes(q) ||
       r.memberCode.toLowerCase().includes(q) ||
-      r.referenceNumber.toLowerCase().includes(q)
+      r.referenceNumber.toLowerCase().includes(q) ||
+      attRefs.includes(q)
     );
   });
 
@@ -221,7 +235,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
       {/* 1. VERIFY MEMBER PAYMENT RECEIPTS */}
       {tab === 'verify_receipts' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 no-print">
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs text-slate-500">
                 {getText(lang, 'ማረጋገጫ የሚጠብቁ ደረሰኞች', 'Pending Receipt Verifications')}
@@ -232,7 +246,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs text-slate-500">
-                {getText(lang, 'የተረጋገጡ የደረሰኝ ክፍያዎች', 'Total Verified Receipts')}
+                {getText(lang, 'የተረጋገጡ እና ስቴትመንት የገቡ ክፍያዎች', 'Total Statement Verified Inflow')}
               </p>
               <p className="mt-1.5 text-3xl font-bold font-mono tabular-nums text-[#047857]">
                 {formatETB(treasury.totalVerifiedInflow, lang)}
@@ -248,283 +262,381 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
             </div>
           </div>
 
-          <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="relative flex-1 max-w-sm">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={receiptSearch}
-                  onChange={(e) => setReceiptSearch(e.target.value)}
-                  placeholder={getText(
-                    lang,
-                    'በስም፣ በመለያ ወይም በRef No. ይፈልጉ...',
-                    'Search receipt by member or reference...'
-                  )}
-                  className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {onSendPaymentReminder && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const sentCount = onSendPaymentReminder('all_overdue');
-                      setFeedback(
-                        sentCount > 0
-                          ? getText(
-                              lang,
-                              `ለ ${sentCount} ያልከፈሉ / ቅጣት ላለባቸው አባላት የክፍያ ማሳወቂያ (In-App / Push — ያለ ኢሜይል) ተልኳል።`,
-                              `Sent in-app & push payment/penalty reminder to ${sentCount} member(s) with unpaid dues (zero email sent).`
-                            )
-                          : getText(
-                              lang,
-                              'በአሁኑ ጊዜ ቀሪ ወርሃዊ ክፍያ ወይም ቅጣት ያለበት አባል የለም።',
-                              'No members currently have unpaid monthly dues or penalties.'
-                            )
-                      );
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-semibold rounded-lg cursor-pointer"
-                  >
-                    <BellRing className="w-3.5 h-3.5 text-[#F59E0B]" />
-                    <span>
-                      {getText(
-                        lang,
-                        'የክፍያ/ቅጣት ማሳወቂያ ላክ (Push)',
-                        'Send Payment Reminder (Push)'
-                      )}
-                    </span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowSpecialForm((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-semibold rounded-lg cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>{getText(lang, 'ልዩ መዋጮ ክፈት', 'New Special Levy')}</span>
-                </button>
-                {pendingReceipts.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setOpenSingleReceipt((v) => !v)}
-                    className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
-                  >
-                    {openSingleReceipt
-                      ? getText(lang, 'ዝጋ', 'Close Item')
-                      : getText(lang, 'ቀጣይ ደረሰኝ ክፈት', 'Open Next Receipt')}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowReceiptsList((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-200 hover:bg-slate-50 text-[#064E3B] text-xs font-semibold rounded-lg cursor-pointer"
-                >
-                  {showReceiptsList ? (
-                    <EyeOff className="w-3.5 h-3.5" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5" />
-                  )}
-                  <span>
-                    {showReceiptsList
-                      ? getText(lang, 'ዝርዝር ደብቅ', 'Hide List')
-                      : getText(lang, 'ዝርዝር አሳይ', 'View List')}
-                  </span>
-                </button>
-              </div>
-            </div>
-
-            {showSpecialForm && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!spTitleAm.trim() && !spTitleEn.trim()) return;
-                  onCreateSpecialContribution({
-                    category: spCat,
-                    titleAm: spTitleAm.trim() || spTitleEn.trim(),
-                    titleEn: spTitleEn.trim() || spTitleAm.trim(),
-                    amount: spAmount,
-                    dueDate: spDue,
-                    createdBy: currentUser.fullNameEn,
-                  });
-                  setSpTitleAm('');
-                  setSpTitleEn('');
-                  setShowSpecialForm(false);
-                  setFeedback(
-                    getText(
-                      lang,
-                      'አዲስ ልዩ መዋጮ ተለጥፏል።',
-                      'Special contribution published.'
-                    )
-                  );
-                }}
-                className="p-4 bg-slate-50 border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-5 gap-3 items-end"
-              >
-                <select
-                  value={spCat}
-                  onChange={(e) =>
-                    setSpCat(e.target.value as SpecialContribution['category'])
-                  }
-                  className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                >
-                  <option value="wedding">{getText(lang, 'ሰርግ', 'Wedding')}</option>
-                  <option value="bereavement">{getText(lang, 'ሀዘን', 'Bereavement')}</option>
-                  <option value="tents">{getText(lang, 'ድንኳን', 'Tents')}</option>
-                  <option value="chairs">{getText(lang, 'ወንበር', 'Chairs')}</option>
-                  <option value="other">{getText(lang, 'ሌላ', 'Other')}</option>
-                </select>
-                <input
-                  type="text"
-                  placeholder={getText(lang, 'ርዕስ (አማርኛ)', 'Title (Amharic)')}
-                  value={spTitleAm}
-                  onChange={(e) => setSpTitleAm(e.target.value)}
-                  className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
-                />
-                <input
-                  type="number"
-                  min={10}
-                  value={spAmount}
-                  onChange={(e) => setSpAmount(Number(e.target.value))}
-                  className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
-                />
-                <input
-                  type="date"
-                  value={spDue}
-                  onChange={(e) => setSpDue(e.target.value)}
-                  className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
-                />
-                <button
-                  type="submit"
-                  className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
-                >
-                  {COPY[lang].submit}
-                </button>
-              </form>
-            )}
-
-            {pendingReceipts.length === 0 && (
-              <p className="text-xs text-slate-500">
+          {/* Sub-view switcher: Pending Queue vs Authorized Statement */}
+          <div className="inline-flex bg-white border border-slate-200 rounded-xl p-1 gap-1 no-print">
+            <button
+              type="button"
+              onClick={() => setReceiptsSubView('pending_queue')}
+              className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
+                receiptsSubView === 'pending_queue'
+                  ? 'bg-[#064E3B] text-white'
+                  : 'text-[#064E3B] hover:bg-slate-50'
+              }`}
+            >
+              <Receipt className="w-3.5 h-3.5" />
+              <span>
                 {getText(
                   lang,
-                  'ማረጋገጫ የሚጠብቅ ደረሰኝ የለም።',
-                  'No pending payment receipts.'
+                  `ማረጋገጫ የሚጠብቁ (${pendingReceipts.length})`,
+                  `Pending Queue (${pendingReceipts.length})`
                 )}
-              </p>
-            )}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setReceiptsSubView('statement')}
+              className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
+                receiptsSubView === 'statement'
+                  ? 'bg-[#064E3B] text-white'
+                  : 'text-[#064E3B] hover:bg-slate-50'
+              }`}
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>
+                {getText(
+                  lang,
+                  `ስቴትመንት — የተፈቀዱ ክፍያዎች (${verifiedReceiptsCount})`,
+                  `Authorized Statement (${verifiedReceiptsCount})`
+                )}
+              </span>
+            </button>
+          </div>
 
-            {openSingleReceipt && pendingReceipts[0] && (
-              <div className="p-4 border border-[#064E3B]/20 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <p className="text-sm font-bold text-[#064E3B]">
-                    {getText(
+          {receiptsSubView === 'statement' ? (
+            <FinancialStatementView lang={lang} state={state} />
+          ) : (
+            <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="relative flex-1 max-w-sm">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={receiptSearch}
+                    onChange={(e) => setReceiptSearch(e.target.value)}
+                    placeholder={getText(
                       lang,
-                      pendingReceipts[0].memberNameAm,
-                      pendingReceipts[0].memberNameEn
-                    )}{' '}
-                    ({pendingReceipts[0].memberCode})
-                  </p>
-                  <p className="text-xs text-slate-600 mt-0.5 font-mono">
-                    {formatETB(pendingReceipts[0].amount, lang)} ·{' '}
-                    <span className="font-sans font-bold text-[#D97706]">
-                      {formatReceiptTypeSummary(pendingReceipts[0], lang)}
-                    </span>{' '}
-                    · {pendingReceipts[0].channel} · Ref:{' '}
-                    {pendingReceipts[0].referenceNumber}
-                    {pendingReceipts[0].extractedPayerName
-                      ? ` · ${getText(lang, 'ከፋይ፡', 'Payer:')} ${pendingReceipts[0].extractedPayerName}`
-                      : ''}
-                    {pendingReceipts[0].extractedPayeeName
-                      ? ` · ${getText(lang, 'ተከፋይ፡', 'Payee:')} ${pendingReceipts[0].extractedPayeeName}`
-                      : ''}
-                  </p>
+                      'በስም፣ በመለያ ወይም በFT Ref ይፈልጉ...',
+                      'Search pending receipt by member or FT ref...'
+                    )}
+                    className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-lg"
+                  />
                 </div>
-                <div className="flex gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onVerifyReceipt(pendingReceipts[0].id, 'verified');
-                      setFeedback(
-                        getText(
-                          lang,
-                          'ደረሰኙ ተረጋግጧል።',
-                          'Payment receipt verified.'
-                        )
-                      );
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>{getText(lang, 'አረጋግጥ', 'Verify')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onVerifyReceipt(pendingReceipts[0].id, 'rejected')
-                    }
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold rounded-lg cursor-pointer"
-                  >
-                    <XCircle className="w-3.5 h-3.5" />
-                    <span>{COPY[lang].reject}</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {(showReceiptsList || receiptSearch.trim().length > 0) && (
-              <div className="divide-y divide-slate-100 pt-2">
-                {searchedReceipts.length === 0 ? (
-                  <p className="text-xs text-slate-500">{COPY[lang].noRecords}</p>
-                ) : (
-                  searchedReceipts.map((r) => (
-                    <div
-                      key={r.id}
-                      className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                <div className="flex flex-wrap gap-2">
+                  {onSendPaymentReminder && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const sentCount = onSendPaymentReminder('all_overdue');
+                        setFeedback(
+                          sentCount > 0
+                            ? getText(
+                                lang,
+                                `ለ ${sentCount} ያልከፈሉ / ቅጣት ላለባቸው አባላት የክፍያ ማሳወቂያ (In-App / Push — ያለ ኢሜይል) ተልኳል።`,
+                                `Sent in-app & push payment/penalty reminder to ${sentCount} member(s) with unpaid dues (zero email sent).`
+                              )
+                            : getText(
+                                lang,
+                                'በአሁኑ ጊዜ ቀሪ ወርሃዊ ክፍያ ወይም ቅጣት ያለበት አባል የለም።',
+                                'No members currently have unpaid monthly dues or penalties.'
+                              )
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-semibold rounded-lg cursor-pointer"
                     >
-                      <div>
-                        <p className="text-sm font-bold text-slate-900">
-                          {getText(lang, r.memberNameAm, r.memberNameEn)} ({r.memberCode}) ·{' '}
-                          <span className="font-mono text-[#064E3B]">
-                            {formatETB(r.amount, lang)}
-                          </span>
-                        </p>
-                        <p className="text-xs text-slate-600 font-mono">
-                          <span className="font-sans font-bold text-[#D97706]">
-                            {formatReceiptTypeSummary(r, lang)}
-                          </span>{' '}
-                          · {r.channel} · Ref: {r.referenceNumber}
-                          {r.extractedPayerName
-                            ? ` · ${getText(lang, 'ከፋይ፡', 'Payer:')} ${r.extractedPayerName}`
-                            : ''}
-                          {r.extractedPayeeName
-                            ? ` · ${getText(lang, 'ተከፋይ፡', 'Payee:')} ${r.extractedPayeeName}`
-                            : ''}{' '}
-                          · {r.paymentDate} · {COPY[lang][r.status]}
-                        </p>
-                      </div>
-                      {r.status === 'pending' && (
-                        <div className="flex gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => onVerifyReceipt(r.id, 'verified')}
-                            className="px-3.5 py-1.5 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-semibold rounded-lg cursor-pointer"
-                          >
-                            {getText(lang, 'አረጋግጥ', 'Verify')}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onVerifyReceipt(r.id, 'rejected')}
-                            className="px-3.5 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold rounded-lg cursor-pointer"
-                          >
-                            {COPY[lang].reject}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))
-                )}
+                      <BellRing className="w-3.5 h-3.5 text-[#F59E0B]" />
+                      <span>
+                        {getText(
+                          lang,
+                          'የክፍያ/ቅጣት ማሳወቂያ ላክ (Push)',
+                          'Send Payment Reminder (Push)'
+                        )}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowSpecialForm((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#D97706] hover:bg-[#F59E0B] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{getText(lang, 'ልዩ መዋጮ ክፈት', 'New Special Levy')}</span>
+                  </button>
+                  {pendingReceipts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setOpenSingleReceipt((v) => !v)}
+                      className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
+                    >
+                      {openSingleReceipt
+                        ? getText(lang, 'ዝጋ', 'Close Item')
+                        : getText(lang, 'ቀጣይ ደረሰኝ ክፈት', 'Open Next Receipt')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowReceiptsList((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 border border-slate-200 hover:bg-slate-50 text-[#064E3B] text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    {showReceiptsList ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {showReceiptsList
+                        ? getText(lang, 'ዝርዝር ደብቅ', 'Hide List')
+                        : getText(lang, 'ዝርዝር አሳይ', 'View List')}
+                    </span>
+                  </button>
+                </div>
               </div>
-            )}
-          </section>
+
+              {showSpecialForm && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!spTitleAm.trim() && !spTitleEn.trim()) return;
+                    onCreateSpecialContribution({
+                      category: spCat,
+                      titleAm: spTitleAm.trim() || spTitleEn.trim(),
+                      titleEn: spTitleEn.trim() || spTitleAm.trim(),
+                      amount: spAmount,
+                      dueDate: spDue,
+                      createdBy: currentUser.fullNameEn,
+                    });
+                    setSpTitleAm('');
+                    setSpTitleEn('');
+                    setShowSpecialForm(false);
+                    setFeedback(
+                      getText(
+                        lang,
+                        'አዲስ ልዩ መዋጮ ተለጥፏል።',
+                        'Special contribution published.'
+                      )
+                    );
+                  }}
+                  className="p-4 bg-slate-50 border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-5 gap-3 items-end"
+                >
+                  <select
+                    value={spCat}
+                    onChange={(e) =>
+                      setSpCat(e.target.value as SpecialContribution['category'])
+                    }
+                    className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="wedding">{getText(lang, 'ሰርግ', 'Wedding')}</option>
+                    <option value="bereavement">{getText(lang, 'ሀዘን', 'Bereavement')}</option>
+                    <option value="tents">{getText(lang, 'ድንኳን', 'Tents')}</option>
+                    <option value="chairs">{getText(lang, 'ወንበር', 'Chairs')}</option>
+                    <option value="other">{getText(lang, 'ሌላ', 'Other')}</option>
+                  </select>
+                  <input
+                    type="text"
+                    placeholder={getText(lang, 'ርዕስ (አማርኛ)', 'Title (Amharic)')}
+                    value={spTitleAm}
+                    onChange={(e) => setSpTitleAm(e.target.value)}
+                    className="px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  />
+                  <input
+                    type="number"
+                    min={10}
+                    value={spAmount}
+                    onChange={(e) => setSpAmount(Number(e.target.value))}
+                    className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                  />
+                  <input
+                    type="date"
+                    value={spDue}
+                    onChange={(e) => setSpDue(e.target.value)}
+                    className="px-3 py-2 text-xs font-mono border border-slate-200 rounded-lg bg-white"
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
+                  >
+                    {COPY[lang].submit}
+                  </button>
+                </form>
+              )}
+
+              {pendingReceipts.length === 0 && (
+                <p className="text-xs text-slate-500">
+                  {getText(
+                    lang,
+                    'ማረጋገጫ የሚጠብቅ ደረሰኝ የለም። የተፈቀዱ ክፍያዎች ከስክሪን ጠፍተው ስቴትመንት ላይ ተቀምጠዋል።',
+                    'No pending payment receipts. Verified payments are recorded on the Statement.'
+                  )}
+                </p>
+              )}
+
+              {openSingleReceipt && pendingReceipts[0] && (
+                <div className="p-5 border border-[#064E3B]/20 rounded-xl space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-bold text-[#064E3B]">
+                        {getText(
+                          lang,
+                          pendingReceipts[0].memberNameAm,
+                          pendingReceipts[0].memberNameEn
+                        )}{' '}
+                        ({pendingReceipts[0].memberCode})
+                      </p>
+                      <p className="text-xs text-slate-600 mt-0.5 font-mono">
+                        {formatETB(pendingReceipts[0].amount, lang)} ·{' '}
+                        <span className="font-sans font-bold text-[#D97706]">
+                          {formatReceiptTypeSummary(pendingReceipts[0], lang)}
+                        </span>{' '}
+                        · {pendingReceipts[0].channel} · Ref:{' '}
+                        {pendingReceipts[0].referenceNumber} ·{' '}
+                        {pendingReceipts[0].paymentDate}
+                      </p>
+                    </div>
+                    <div className="flex gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onVerifyReceipt(pendingReceipts[0].id, 'verified');
+                          setFeedback(
+                            getText(
+                              lang,
+                              'ደረሰኙ አውቶራይዝ ተደርጎ ከስክሪን ጠፍቷል፤ ስቴትመንት ላይም ተቀምጧል።',
+                              'Payment authorized, removed from queue, and saved to Statement.'
+                            )
+                          );
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>{getText(lang, 'አረጋግጥ እና ፍቀድ', 'Verify & Authorize')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onVerifyReceipt(pendingReceipts[0].id, 'rejected');
+                          setFeedback(
+                            getText(
+                              lang,
+                              'ደረሰኙ ውድቅ ተደርጎ ከዝርዝሩ ተነስቷል።',
+                              'Payment receipt rejected and removed from queue.'
+                            )
+                          );
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold rounded-lg cursor-pointer"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>{COPY[lang].reject}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <ReceiptAttachmentsViewer lang={lang} receipt={pendingReceipts[0]} />
+                </div>
+              )}
+
+              {(showReceiptsList || receiptSearch.trim().length > 0) && (
+                <div className="divide-y divide-slate-100 pt-2">
+                  {searchedReceipts.length === 0 ? (
+                    <p className="text-xs text-slate-500">{COPY[lang].noRecords}</p>
+                  ) : (
+                    searchedReceipts.map((r) => {
+                      const attCount = getReceiptAttachments(r).length;
+                      const isExpanded = expandedListReceiptId === r.id;
+                      return (
+                        <div key={r.id} className="py-3 space-y-3">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div>
+                              <p className="text-sm font-bold text-slate-900">
+                                {getText(lang, r.memberNameAm, r.memberNameEn)} ({r.memberCode}) ·{' '}
+                                <span className="font-mono text-[#064E3B]">
+                                  {formatETB(r.amount, lang)}
+                                </span>
+                                {typeof r.bankCommissionAmount === 'number' &&
+                                  r.bankCommissionAmount > 0 && (
+                                    <span className="ml-2 text-[11px] font-mono text-[#D97706]">
+                                      (+{formatETB(r.bankCommissionAmount, lang)}{' '}
+                                      {getText(lang, 'ኮሚሽን', 'fee')})
+                                    </span>
+                                  )}
+                              </p>
+                              <p className="text-xs text-slate-600 font-mono">
+                                <span className="font-sans font-bold text-[#D97706]">
+                                  {formatReceiptTypeSummary(r, lang)}
+                                </span>{' '}
+                                · {r.channel} · Ref: {r.referenceNumber} · {r.paymentDate}
+                                {attCount > 0 && (
+                                  <span className="ml-1.5 px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px]">
+                                    {attCount} {getText(lang, 'ደረሰኝ', attCount > 1 ? 'files' : 'file')}
+                                  </span>
+                                )}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedListReceiptId(isExpanded ? null : r.id)
+                                }
+                                className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-200 hover:bg-slate-50 text-[#064E3B] text-xs font-semibold rounded-lg cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>
+                                  {isExpanded
+                                    ? getText(lang, 'ደረሰኞችን ደብቅ', 'Hide Receipts')
+                                    : getText(
+                                        lang,
+                                        `ደረሰኞችን እይ (${Math.max(1, attCount)})`,
+                                        `Inspect Receipts (${Math.max(1, attCount)})`
+                                      )}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onVerifyReceipt(r.id, 'verified');
+                                  setExpandedListReceiptId(null);
+                                  setFeedback(
+                                    getText(
+                                      lang,
+                                      'ደረሰኙ አውቶራይዝ ተደርጎ ከስክሪን ጠፍቷል፤ ስቴትመንት ላይም ተቀምጧል።',
+                                      'Payment authorized, removed from queue, and saved to Statement.'
+                                    )
+                                  );
+                                }}
+                                className="px-3.5 py-1.5 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                              >
+                                {getText(lang, 'አረጋግጥ እና ፍቀድ', 'Verify & Authorize')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onVerifyReceipt(r.id, 'rejected');
+                                  setExpandedListReceiptId(null);
+                                  setFeedback(
+                                    getText(
+                                      lang,
+                                      'ደረሰኙ ውድቅ ተደርጎ ከዝርዝሩ ተነስቷል።',
+                                      'Payment receipt rejected and removed from queue.'
+                                    )
+                                  );
+                                }}
+                                className="px-3.5 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold rounded-lg cursor-pointer"
+                              >
+                                {COPY[lang].reject}
+                              </button>
+                            </div>
+                          </div>
+                          {isExpanded && (
+                            <div className="p-3.5 bg-slate-50/70 border border-slate-200 rounded-xl">
+                              <ReceiptAttachmentsViewer lang={lang} receipt={r} compact />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </section>
+          )}
         </div>
       )}
 

@@ -121,6 +121,25 @@ export interface PaymentLineItem {
   specialContributionId?: string;
 }
 
+export interface ReceiptAttachmentItem {
+  id: string;
+  fileName: string;
+  dataUrl: string;
+  fileHash?: string;
+  channel: 'CBE' | 'Coop';
+  referenceNumber: string;
+  paymentDate: string;
+  receiptTotalAmount?: number;
+  transferredAmount?: number;
+  bankCommission?: number;
+  extractedTransactionId?: string;
+  extractedReferenceNumber?: string;
+  extractedPayerName?: string;
+  extractedPayeeName?: string;
+  extractedPayeeAccount?: string;
+  extractedPaymentDate?: string;
+}
+
 export interface PaymentReceipt {
   id: string;
   memberId: string;
@@ -132,6 +151,8 @@ export interface PaymentReceipt {
   targetMonths?: string[];
   specialContributionId?: string;
   amount: number;
+  receiptTotalAmount?: number;
+  bankCommissionAmount?: number;
   penaltyIncluded: number;
   channel: 'CBE' | 'Coop';
   referenceNumber: string;
@@ -139,6 +160,7 @@ export interface PaymentReceipt {
   receiptFileName?: string;
   receiptDataUrl?: string;
   fileHash?: string;
+  attachments?: ReceiptAttachmentItem[];
   extractedAmount?: number;
   extractedTransactionId?: string;
   extractedReferenceNumber?: string;

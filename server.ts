@@ -106,6 +106,22 @@ function normalizeExtractedAmount(val: unknown): number | undefined {
   return undefined;
 }
 
+function normalizeNonNegativeAmount(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+    return Math.round(val * 100) / 100;
+  }
+  if (typeof val === 'string') {
+    const cleaned = val.replace(/,/g, '').match(/(\d+(?:\.\d+)?)/);
+    if (cleaned) {
+      const n = Number(cleaned[1]);
+      if (Number.isFinite(n) && n >= 0) {
+        return Math.round(n * 100) / 100;
+      }
+    }
+  }
+  return undefined;
+}
+
 function extractTextFromPdfBuffer(buffer: Buffer): string {
   const chunks: string[] = [];
   try {
@@ -156,6 +172,8 @@ interface ParsedReceiptFallback {
   transactionId?: string;
   referenceNumber?: string;
   amount?: number;
+  transferredAmount?: number;
+  bankCommission?: number;
   payerName?: string;
   payeeName?: string;
   payeeAccountNumber?: string;
@@ -221,14 +239,47 @@ function parseReceiptFallbackFromText(
     }
   }
 
-  // 3. Amount
-  if (!out.amount) {
+  // 3. Principal, Commission/VAT & Total Amount
+  const transferredMatch = combined.match(
+    /(?:Transferred\s*Amount|Principal\s*Amount|Net\s*Amount)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
+  );
+  if (transferredMatch) {
+    out.transferredAmount = normalizeExtractedAmount(transferredMatch[1]);
+  }
+
+  const commMatch = combined.match(
+    /(?:Commission(?:\s*\+\s*VAT)?|Service\s*Charge|Bank\s*Charge|Transfer\s*Fee)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
+  );
+  const vatMatch = combined.match(
+    /(?:15%\s*VAT|VAT\s*(?:\(\d+%\))?|VAT\s*on\s*Commission)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
+  );
+  const commVal = commMatch ? normalizeNonNegativeAmount(commMatch[1]) ?? 0 : 0;
+  const vatVal = vatMatch ? normalizeNonNegativeAmount(vatMatch[1]) ?? 0 : 0;
+  if (commMatch || vatMatch) {
+    out.bankCommission = Math.round((commVal + vatVal) * 100) / 100;
+  }
+
+  const totalMatch = combined.match(
+    /(?:Total\s*(?:Amount\s*Debited(?:\s*from\s*customer(?:'?s)?\s*account)?|Debited(?:\s*from\s*customer(?:'?s)?\s*account)?|Paid|Amount)|Debited\s*Amount)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
+  );
+  if (totalMatch) {
+    out.amount = normalizeExtractedAmount(totalMatch[1]);
+  } else if (!out.amount) {
     const amtMatch = combined.match(
-      /(?:Transferred\s*Amount|Total\s*Amount|Debited\s*Amount|Amount|ETB|Birr)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
+      /(?:Transferred\s*Amount|Amount|ETB|Birr)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
     );
     if (amtMatch) {
       out.amount = normalizeExtractedAmount(amtMatch[1]);
     }
+  }
+
+  if (
+    out.transferredAmount &&
+    out.bankCommission !== undefined &&
+    out.bankCommission > 0 &&
+    (!out.amount || out.amount <= out.transferredAmount)
+  ) {
+    out.amount = Math.round((out.transferredAmount + out.bankCommission) * 100) / 100;
   }
 
   // 4. Date
@@ -243,12 +294,12 @@ function parseReceiptFallbackFromText(
 
   // 5. Payer / Payee / Account
   const payerMatch = combined.match(
-    /(?:Payer|Sender|From\s*Account\s*Name|Debited\s*Customer|Paid\s*By)\s*[:#-]\s*([A-Za-z][A-Za-z\s.'-]{2,60})/i
+    /(?:Payer|Sender|From\s*Account\s*Name|Debited\s*Customer|Paid\s*By)\s*[:#-][ \t]*([A-Za-z][A-Za-z \t.'-]{2,60})/i
   );
   if (payerMatch) out.payerName = payerMatch[1].trim();
 
   const payeeMatch = combined.match(
-    /(?:Payee|Receiver|Beneficiary|Credited\s*Customer|To\s*Account\s*Name|Paid\s*To)\s*[:#-]\s*([A-Za-z][A-Za-z\s.'-]{2,60})/i
+    /(?:Payee|Receiver|Beneficiary|Credited\s*Customer|To\s*Account\s*Name|Paid\s*To)\s*[:#-][ \t]*([A-Za-z][A-Za-z \t.'-]{2,60})/i
   );
   if (payeeMatch) out.payeeName = payeeMatch[1].trim();
 
@@ -354,15 +405,17 @@ async function startServer() {
 
       const prompt = [
         'You are an accurate Ethiopian bank & mobile money receipt OCR parser (CBE, Coop Bank of Oromia / Coopay, CBE Birr, Telebirr, Bank of Abyssinia, Dashen, Awash, Nib, Zemen).',
-        'Carefully read the attached payment receipt image or PDF (including any QR code URL, English text, or Amharic text such as ትራንዛክሽን ID, ሪፈረንስ, የግብይት መለያ, ደረሰኝ ቁጥር, ከፋይ, ተከፋይ) and extract:',
+        'Carefully read the attached payment receipt image or PDF (including any QR code URL, English text, or Amharic text such as ትራንዛክሽን ID, ሪፈረንስ, የግብይት መለያ, ደረሰኝ ቁጥር, ከፋይ, ተከፋይ, ኮሚሽን) and extract:',
         '1. transactionId: the primary Transaction ID / FT number / Trx ID / Receipt No / Confirmation Code (for example FT25344K9L1M, B94K20112, COOP..., etc.). If a QR URL contains ?id=FT..., extract the FT transaction code cleanly. Empty string only if unreadable.',
         '2. referenceNumber: the Reference Number / Ref No / RRN / Payment Reference / VAT Invoice No printed on the receipt (if separate from transactionId, or same as transactionId if only one code exists). Empty string only if unreadable.',
-        '3. amount: numeric payment amount in ETB / Birr (number only, no currency or commas; e.g. 250 or 1000). Use 0 if unreadable.',
-        '4. payerName: the payer / sender / source account holder name printed on the receipt (never the bank name). Empty string if unreadable.',
-        '5. payeeName: the payee / receiver / beneficiary / destination account holder name printed on the receipt (e.g. Aleta Wondo Youth Mutual Aid Edir, አለታ ወንዶ..., or destination person/organization). Empty string if unreadable.',
-        '6. payeeAccountNumber: destination / receiver bank account number if visible (digits only or masked digits). Empty string if unreadable.',
-        '7. paymentDate: ISO date YYYY-MM-DD normalized from whatever date format is printed on the receipt, else empty string.',
-        '8. bankChannel: "CBE" if Commercial Bank of Ethiopia / CBE Birr, "Coop" if Cooperative Bank of Oromia / Coopay, else empty string.',
+        '3. amount: total numeric amount debited / shown on the receipt in ETB / Birr INCLUDING bank commission/service charge/VAT (number only, no currency or commas; e.g. 255.75 or 250). Use 0 if unreadable.',
+        '4. transferredAmount: numeric principal amount transferred to the beneficiary EXCLUDING bank commission / service charge / VAT (if separately shown on the receipt; else 0).',
+        '5. bankCommission: numeric sum of bank service charge / commission + VAT charged on top of the transfer (e.g. if Commission = 5.00 and VAT = 0.75, return 5.75). Use 0 if none or not shown.',
+        '6. payerName: the payer / sender / source account holder name printed on the receipt (never the bank name). Empty string if unreadable.',
+        '7. payeeName: the payee / receiver / beneficiary / destination account holder name printed on the receipt (e.g. Aleta Wondo Youth Mutual Aid Edir, አለታ ወንዶ..., or destination person/organization). Empty string if unreadable.',
+        '8. payeeAccountNumber: destination / receiver bank account number if visible (digits only or masked digits). Empty string if unreadable.',
+        '9. paymentDate: ISO date YYYY-MM-DD normalized from whatever date format is printed on the receipt, else empty string.',
+        '10. bankChannel: "CBE" if Commercial Bank of Ethiopia / CBE Birr, "Coop" if Cooperative Bank of Oromia / Coopay, else empty string.',
         rawQrHint ? `Hint decoded from QR code on the receipt: ${rawQrHint}` : '',
         pdfExtractedText
           ? `Text extracted from PDF stream:\n${pdfExtractedText.slice(0, 3500)}`
@@ -385,7 +438,15 @@ async function startServer() {
           },
           amount: {
             type: Type.NUMBER,
-            description: 'Numeric ETB amount paid on the receipt, or 0 if not readable.',
+            description: 'Total numeric ETB amount shown/debited on the receipt (including bank commission/VAT if shown), or 0 if not readable.',
+          },
+          transferredAmount: {
+            type: Type.NUMBER,
+            description: 'Principal ETB amount transferred to the beneficiary excluding bank commission/service fee/VAT, or 0 if not itemized.',
+          },
+          bankCommission: {
+            type: Type.NUMBER,
+            description: 'Sum of bank commission / service fee + VAT in ETB added on top of the transfer, or 0 if none.',
           },
           payerName: {
             type: Type.STRING,
@@ -485,7 +546,37 @@ async function startServer() {
         return;
       }
 
-      const amount = normalizeExtractedAmount(parsed.amount) ?? fallback.amount;
+      const rawTransferred =
+        normalizeExtractedAmount(parsed.transferredAmount) ?? fallback.transferredAmount;
+      let bankCommission =
+        normalizeNonNegativeAmount(parsed.bankCommission) ?? fallback.bankCommission;
+      let amount = normalizeExtractedAmount(parsed.amount) ?? fallback.amount;
+
+      if (
+        rawTransferred &&
+        bankCommission &&
+        bankCommission > 0 &&
+        (!amount || Math.abs(amount - rawTransferred) < 0.01)
+      ) {
+        // Ensure total receipt amount reflects principal + commission when OCR only echoed principal into amount
+        if (fallback.amount && fallback.amount > rawTransferred) {
+          amount = fallback.amount;
+        }
+      }
+      if (
+        amount &&
+        rawTransferred &&
+        amount > rawTransferred &&
+        (bankCommission === undefined || bankCommission === 0)
+      ) {
+        bankCommission = Math.round((amount - rawTransferred) * 100) / 100;
+      }
+      const transferredAmount =
+        rawTransferred ||
+        (amount && bankCommission && bankCommission > 0 && amount > bankCommission
+          ? Math.round((amount - bankCommission) * 100) / 100
+          : undefined);
+
       const rawTxId = cleanExtractedId(parsed.transactionId);
       const rawRefNo = cleanExtractedId(parsed.referenceNumber);
       const transactionId = rawTxId || rawRefNo || fallback.transactionId;
@@ -503,6 +594,8 @@ async function startServer() {
 
       res.json({
         amount,
+        transferredAmount,
+        bankCommission,
         transactionId,
         referenceNumber,
         payerName,

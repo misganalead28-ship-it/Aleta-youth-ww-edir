@@ -991,7 +991,7 @@ async function readFileAsCompactDataUrl(file: File): Promise<string> {
       image.onerror = reject;
       image.src = rawDataUrl;
     });
-    const maxDim = 1280;
+    const maxDim = 1080;
     const scale = Math.min(
       1,
       maxDim / Math.max(img.width || 1, img.height || 1)
@@ -1004,7 +1004,7 @@ async function readFileAsCompactDataUrl(file: File): Promise<string> {
     const ctx = canvas.getContext('2d');
     if (!ctx) return rawDataUrl;
     ctx.drawImage(img, 0, 0, width, height);
-    const compressed = canvas.toDataURL('image/jpeg', 0.78);
+    const compressed = canvas.toDataURL('image/jpeg', 0.72);
     return compressed.length < rawDataUrl.length ? compressed : rawDataUrl;
   } catch {
     return rawDataUrl;

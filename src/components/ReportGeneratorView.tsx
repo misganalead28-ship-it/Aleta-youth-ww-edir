@@ -4,6 +4,7 @@ import { EdirState, Language } from '../types';
 import { COPY, ORG_NAME, ROLE_LABELS, formatETB, formatReceiptTypeSummary, getText } from '../i18n';
 import { computeMemberFinancials, computeTreasurySummary } from '../utils/billing';
 import { downloadCsvUtf8 } from '../utils/exportUtils';
+import { getReceiptAttachments } from '../utils/receiptUtils';
 
 export type ReportKey =
   | 'member_registry'
@@ -237,6 +238,7 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
 
       case 'payment_receipts_status': {
         let totalAmount = 0;
+        let totalCommission = 0;
         const rows = state.paymentReceipts
           .filter((r) => inRange(r.paymentDate))
           .filter((r) => statusFilter === 'all' || r.status === statusFilter)
@@ -246,7 +248,18 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
             return mem ? matchesLoc(mem.residenceZone) : true;
           })
           .map((r) => {
+            const atts = getReceiptAttachments(r);
+            const attCount = atts.length || 1;
+            const receiptTotal =
+              typeof r.receiptTotalAmount === 'number' && r.receiptTotalAmount > 0
+                ? r.receiptTotalAmount
+                : atts.reduce((s, a) => s + (a.receiptTotalAmount || 0), 0) || r.amount;
+            const commission =
+              typeof r.bankCommissionAmount === 'number' && r.bankCommissionAmount >= 0
+                ? r.bankCommissionAmount
+                : Math.max(0, Math.round((receiptTotal - r.amount) * 100) / 100);
             totalAmount += r.amount;
+            totalCommission += commission;
             return [
               r.paymentDate,
               r.memberCode,
@@ -254,6 +267,9 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
               formatReceiptTypeSummary(r, lang),
               r.channel,
               r.referenceNumber,
+              attCount,
+              receiptTotal,
+              commission,
               r.amount,
               COPY[lang][r.status],
               r.authorizedByVc || r.reviewedBy || '-',
@@ -266,13 +282,16 @@ export const ReportGeneratorView: React.FC<ReportGeneratorViewProps> = ({
             getText(lang, 'የአባል ስም', 'Member Name'),
             getText(lang, 'የክፍያ አይነት', 'Payment Type'),
             getText(lang, 'መንገድ', 'Channel'),
-            getText(lang, 'Ref No.', 'Ref No.'),
-            getText(lang, 'መጠን (ETB)', 'Amount'),
+            getText(lang, 'FT / Ref No.', 'FT / Ref No.'),
+            getText(lang, 'ደረሰኞች', 'Files'),
+            getText(lang, 'የደረሰኝ ጠቅላላ', 'Receipt Total'),
+            getText(lang, 'ኮሚሽን', 'Bank Fee'),
+            getText(lang, 'የዕድር ክፍያ (ETB)', 'Credited Edir'),
             getText(lang, 'ሁኔታ', 'Status'),
             getText(lang, 'ያረጋገጠው', 'Authorized / Reviewed By'),
           ],
           rows,
-          summary: `${getText(lang, 'ደረሰኞች ብዛት፡ ', 'Receipts: ')}${rows.length} · ${getText(lang, 'ጠቅላላ ድምር፡ ', 'Total Amount: ')}${formatETB(totalAmount, lang)}`,
+          summary: `${getText(lang, 'ደረሰኞች ብዛት፡ ', 'Receipts: ')}${rows.length} · ${getText(lang, 'የተጣራ ድምር፡ ', 'Credited Total: ')}${formatETB(totalAmount, lang)} · ${getText(lang, 'የባንክ ኮሚሽን፡ ', 'Bank Fees: ')}${formatETB(totalCommission, lang)}`,
         };
       }
 

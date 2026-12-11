@@ -98,7 +98,11 @@ import {
   isNotificationForUser,
   showBrowserPushNotification,
 } from './utils/pushNotifications';
-import { findDuplicateReceipt } from './utils/receiptUtils';
+import {
+  findDuplicateReceipt,
+  normalizeTransactionId,
+  validateReceiptsCommissionRule,
+} from './utils/receiptUtils';
 import { GoogleAuthPayload, LoginView } from './components/LoginView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { ChairmanModule } from './components/ChairmanModule';
@@ -565,38 +569,105 @@ export default function App() {
   const handleSubmitReceipt = (
     payload: Omit<PaymentReceipt, 'id' | 'status' | 'submittedAt'>
   ): { ok: boolean; errorAm?: string; errorEn?: string } => {
-    const dup = findDuplicateReceipt(state.paymentReceipts, {
-      fileHash: payload.fileHash,
-      transactionId: payload.referenceNumber,
-      extractedTransactionId: payload.extractedTransactionId,
-      extractedReferenceNumber: payload.extractedReferenceNumber,
-      payerName: payload.extractedPayerName,
-      payeeName: payload.extractedPayeeName,
-      paymentDate: payload.extractedPaymentDate || payload.paymentDate,
-      amount: payload.extractedAmount ?? payload.amount,
-    });
-    if (dup.isDuplicate) {
-      return dup.reason === 'file_hash'
-        ? {
+    const attachments = payload.attachments || [];
+
+    // Validate bank commission difference rule on submitted attachments vs Edir payment amount
+    if (attachments.length > 0) {
+      const commissionCheck = validateReceiptsCommissionRule(
+        attachments.map((att) => ({
+          receiptTotalAmount: att.receiptTotalAmount,
+          transferredAmount: att.transferredAmount,
+          bankCommission: att.bankCommission,
+        })),
+        payload.amount
+      );
+      if (!commissionCheck.ok) {
+        return {
+          ok: false,
+          errorAm: commissionCheck.errorAm,
+          errorEn: commissionCheck.errorEn,
+        };
+      }
+    }
+
+    // Check intra-submission duplicates across multiple attached receipts
+    const seenHashes = new Set<string>();
+    const seenTxs = new Set<string>();
+    for (const att of attachments) {
+      if (att.fileHash) {
+        if (seenHashes.has(att.fileHash)) {
+          return {
             ok: false,
-            errorAm:
-              'ተመሳሳይ የክፍያ ደረሰኝ ፋይል ቀደም ብሎ ተልኳል። አንድን ደረሰኝ ሁለት ጊዜ መላክ አይቻልም።',
-            errorEn:
-              'Duplicate receipt detected: this exact receipt file was already submitted.',
-          }
-        : dup.reason === 'receipt_fingerprint'
-        ? {
-            ok: false,
-            errorAm:
-              'ተመሳሳይ የደረሰኝ መረጃ (ከፋይ፣ ተከፋይ፣ ቀን እና መጠን) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።',
-            errorEn:
-              'Duplicate receipt detected (matching payer, payee, payment date, and amount already submitted).',
-          }
-        : {
-            ok: false,
-            errorAm: `ይህ ትራንዛክሽን ID (${dup.matchedValue || payload.referenceNumber}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
-            errorEn: `Duplicate Transaction ID (${dup.matchedValue || payload.referenceNumber}): this receipt reference has already been submitted.`,
+            errorAm: 'ተመሳሳይ የክፍያ ደረሰኝ ፋይል በአንድ ክፍያ ውስጥ ሁለት ጊዜ ተያይዟል።',
+            errorEn: 'Duplicate receipt file attached twice in the same submission.',
           };
+        }
+        seenHashes.add(att.fileHash);
+      }
+      const normTx = normalizeTransactionId(att.referenceNumber || att.extractedTransactionId || '');
+      if (normTx.length >= 3) {
+        if (seenTxs.has(normTx)) {
+          return {
+            ok: false,
+            errorAm: `ተመሳሳይ ትራንዛክሽን ID (${att.referenceNumber}) በአንድ ክፍያ ውስጥ ሁለት ጊዜ ተያይዟል።`,
+            errorEn: `Duplicate Transaction ID (${att.referenceNumber}) attached twice in the same submission.`,
+          };
+        }
+        seenTxs.add(normTx);
+      }
+    }
+
+    // Check against all existing receipts (including all sub-attachments on existing receipts)
+    const candidatesToCheck =
+      attachments.length > 0
+        ? attachments.map((att) => ({
+            fileHash: att.fileHash,
+            transactionId: att.referenceNumber,
+            extractedTransactionId: att.extractedTransactionId,
+            extractedReferenceNumber: att.extractedReferenceNumber,
+            payerName: att.extractedPayerName || payload.extractedPayerName,
+            payeeName: att.extractedPayeeName || payload.extractedPayeeName,
+            paymentDate: att.extractedPaymentDate || att.paymentDate || payload.paymentDate,
+            amount: att.receiptTotalAmount ?? att.transferredAmount ?? payload.amount,
+          }))
+        : [
+            {
+              fileHash: payload.fileHash,
+              transactionId: payload.referenceNumber,
+              extractedTransactionId: payload.extractedTransactionId,
+              extractedReferenceNumber: payload.extractedReferenceNumber,
+              payerName: payload.extractedPayerName,
+              payeeName: payload.extractedPayeeName,
+              paymentDate: payload.extractedPaymentDate || payload.paymentDate,
+              amount: payload.extractedAmount ?? payload.amount,
+            },
+          ];
+
+    for (const cand of candidatesToCheck) {
+      const dup = findDuplicateReceipt(state.paymentReceipts, cand);
+      if (dup.isDuplicate) {
+        return dup.reason === 'file_hash'
+          ? {
+              ok: false,
+              errorAm:
+                'ተመሳሳይ የክፍያ ደረሰኝ ፋይል ቀደም ብሎ ተልኳል። አንድን ደረሰኝ ሁለት ጊዜ መላክ አይቻልም።',
+              errorEn:
+                'Duplicate receipt detected: this exact receipt file was already submitted.',
+            }
+          : dup.reason === 'receipt_fingerprint'
+          ? {
+              ok: false,
+              errorAm:
+                'ተመሳሳይ የደረሰኝ መረጃ (ከፋይ፣ ተከፋይ፣ ቀን እና መጠን) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።',
+              errorEn:
+                'Duplicate receipt detected (matching payer, payee, payment date, and amount already submitted).',
+            }
+          : {
+              ok: false,
+              errorAm: `ይህ ትራንዛክሽን ID (${dup.matchedValue || cand.transactionId || payload.referenceNumber}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
+              errorEn: `Duplicate Transaction ID (${dup.matchedValue || cand.transactionId || payload.referenceNumber}): this receipt reference has already been submitted.`,
+            };
+      }
     }
 
     const newRecPayload: Omit<PaymentReceipt, 'id'> = {
@@ -608,7 +679,7 @@ export default function App() {
     logAuditEvent({
       action: 'RECEIPT_SUBMITTED',
       module: 'Finance',
-      details: `${payload.memberCode} submitted ${payload.amount} ETB via ${payload.channel} (${payload.referenceNumber}).`,
+      details: `${payload.memberCode} submitted ${payload.amount} ETB (${attachments.length || 1} receipt(s), Receipt Total: ${payload.receiptTotalAmount ?? payload.amount} ETB, Bank Commission: ${payload.bankCommissionAmount ?? 0} ETB) via ${payload.channel} (${payload.referenceNumber}).`,
     });
     return { ok: true };
   };
@@ -1368,11 +1439,11 @@ export default function App() {
       action:
         decision === 'verified'
           ? isVc
-            ? 'RECEIPT_AUTHORIZED_BY_VC'
-            : 'RECEIPT_VERIFIED'
+            ? 'RECEIPT_AUTHORIZED_TO_STATEMENT'
+            : 'RECEIPT_VERIFIED_TO_STATEMENT'
           : 'RECEIPT_REJECTED',
       module: 'Finance',
-      details: `${isVc ? 'Vice Chairman' : 'Cashier'} ${decision} receipt ${receiptId}.`,
+      details: `${isVc ? 'Vice Chairman' : 'Cashier'} ${decision} receipt ${receiptId} (${target.memberCode}, Credited: ${target.amount} ETB, Receipt Total: ${target.receiptTotalAmount ?? target.amount} ETB, Bank Commission: ${target.bankCommissionAmount ?? 0} ETB, Ref: ${target.referenceNumber}).`,
     });
   };
 
