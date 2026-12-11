@@ -963,6 +963,9 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
                       {pendingReceipts[0].extractedPayerName
                         ? ` · ${getText(lang, 'ከፋይ፡', 'Payer:')} ${pendingReceipts[0].extractedPayerName}`
                         : ''}
+                      {pendingReceipts[0].extractedPayeeName
+                        ? ` · ${getText(lang, 'ተከፋይ፡', 'Payee:')} ${pendingReceipts[0].extractedPayeeName}`
+                        : ''}
                     </p>
                     {pendingReceipts[0].targetMonths &&
                       pendingReceipts[0].targetMonths.length > 0 && (
@@ -1052,6 +1055,9 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
                           · {r.channel} · Ref: {r.referenceNumber}
                           {r.extractedPayerName
                             ? ` · ${getText(lang, 'ከፋይ፡', 'Payer:')} ${r.extractedPayerName}`
+                            : ''}
+                          {r.extractedPayeeName
+                            ? ` · ${getText(lang, 'ተከፋይ፡', 'Payee:')} ${r.extractedPayeeName}`
                             : ''}{' '}
                           · {r.paymentDate} ·{' '}
                           <span

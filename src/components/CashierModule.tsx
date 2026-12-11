@@ -433,6 +433,9 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                     {pendingReceipts[0].extractedPayerName
                       ? ` · ${getText(lang, 'ከፋይ፡', 'Payer:')} ${pendingReceipts[0].extractedPayerName}`
                       : ''}
+                    {pendingReceipts[0].extractedPayeeName
+                      ? ` · ${getText(lang, 'ተከፋይ፡', 'Payee:')} ${pendingReceipts[0].extractedPayeeName}`
+                      : ''}
                   </p>
                 </div>
                 <div className="flex gap-2 shrink-0">
@@ -491,6 +494,9 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                           · {r.channel} · Ref: {r.referenceNumber}
                           {r.extractedPayerName
                             ? ` · ${getText(lang, 'ከፋይ፡', 'Payer:')} ${r.extractedPayerName}`
+                            : ''}
+                          {r.extractedPayeeName
+                            ? ` · ${getText(lang, 'ተከፋይ፡', 'Payee:')} ${r.extractedPayeeName}`
                             : ''}{' '}
                           · {r.paymentDate} · {COPY[lang][r.status]}
                         </p>

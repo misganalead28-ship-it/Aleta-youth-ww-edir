@@ -568,6 +568,12 @@ export default function App() {
     const dup = findDuplicateReceipt(state.paymentReceipts, {
       fileHash: payload.fileHash,
       transactionId: payload.referenceNumber,
+      extractedTransactionId: payload.extractedTransactionId,
+      extractedReferenceNumber: payload.extractedReferenceNumber,
+      payerName: payload.extractedPayerName,
+      payeeName: payload.extractedPayeeName,
+      paymentDate: payload.extractedPaymentDate || payload.paymentDate,
+      amount: payload.extractedAmount ?? payload.amount,
     });
     if (dup.isDuplicate) {
       return dup.reason === 'file_hash'
@@ -578,10 +584,18 @@ export default function App() {
             errorEn:
               'Duplicate receipt detected: this exact receipt file was already submitted.',
           }
+        : dup.reason === 'receipt_fingerprint'
+        ? {
+            ok: false,
+            errorAm:
+              'ተመሳሳይ የደረሰኝ መረጃ (ከፋይ፣ ተከፋይ፣ ቀን እና መጠን) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።',
+            errorEn:
+              'Duplicate receipt detected (matching payer, payee, payment date, and amount already submitted).',
+          }
         : {
             ok: false,
-            errorAm: `ይህ ትራንዛክሽን ID (${payload.referenceNumber}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
-            errorEn: `Duplicate Transaction ID (${payload.referenceNumber}): this receipt reference has already been submitted.`,
+            errorAm: `ይህ ትራንዛክሽን ID (${dup.matchedValue || payload.referenceNumber}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
+            errorEn: `Duplicate Transaction ID (${dup.matchedValue || payload.referenceNumber}): this receipt reference has already been submitted.`,
           };
     }
 

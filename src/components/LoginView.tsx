@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Lock, ShieldCheck, User } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, Lock, ShieldCheck, User, X } from 'lucide-react';
 import {
   GoogleAuthProvider,
   getAdditionalUserInfo,
@@ -37,7 +37,20 @@ interface LoginViewProps {
 }
 
 function normalizeName(value: string): string {
-  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+  const ethMap: Record<string, string> = {
+    ሐ: 'ሀ', ሑ: 'ሁ', ሒ: 'ሂ', ሓ: 'ሃ', ሔ: 'ሄ', ሕ: 'ህ', ሖ: 'ሆ',
+    ኀ: 'ሀ', ኁ: 'ሁ', ኂ: 'ሂ', ኃ: 'ሃ', ኄ: 'ሄ', ኅ: 'ህ', ኆ: 'ሆ',
+    ሠ: 'ሰ', ሡ: 'ሱ', ሢ: 'ሲ', ሣ: 'ሳ', ሤ: 'ሴ', ሥ: 'ስ', ሦ: 'ሶ',
+    ዐ: 'አ', ዑ: 'ኡ', ዒ: 'ኢ', ዓ: 'ኣ', ዔ: 'ኤ', ዕ: 'እ', ዖ: 'ኦ',
+    ፀ: 'ጸ', ፁ: 'ጹ', ፂ: 'ጺ', ፃ: 'ጻ', ጼ: 'ጼ', ፅ: 'ጽ', ፆ: 'ጾ',
+  };
+  return value
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+    .split('')
+    .map((ch) => ethMap[ch] || ch)
+    .join('');
 }
 
 const SUGGESTED_FIRESTORE_RULES = `rules_version = '2';
@@ -61,6 +74,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   onGoogleSignIn,
 }) => {
   const [fullNameInput, setFullNameInput] = useState('');
+  const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [password, setPassword] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
@@ -70,32 +84,81 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [pendingCredentials, setPendingCredentials] = useState<{
     query: string;
     password: string;
+    memberId?: string | null;
   } | null>(null);
+  const attemptedSilentAnonRef = useRef(false);
+  const passwordInputRef = useRef<HTMLInputElement>(null);
 
-  // Only show name suggestions when the user actively types a query
+  const ensureMembersHydratedSilently = () => {
+    if (
+      auth.currentUser ||
+      members.length > 0 ||
+      attemptedSilentAnonRef.current
+    ) {
+      return;
+    }
+    attemptedSilentAnonRef.current = true;
+    void signInAnonymously(auth).catch(() => {
+      // Silent background attempt: if Anonymous Auth is disabled, submit handles guidance
+    });
+  };
+
+  // Instant 1-or-2-letter smart name autocomplete (prefix & word-start ranked first)
   const nameSuggestions = useMemo(() => {
     const q = normalizeName(fullNameInput);
     if (!q || !showSuggestions) return [];
-    return members
-      .filter(
-        (m) =>
-          normalizeName(m.fullNameAm).includes(q) ||
-          normalizeName(m.fullNameEn).includes(q) ||
-          m.memberCode.toLowerCase().includes(q)
-      )
-      .slice(0, 6);
+    const qCompact = q.replace(/\s+/g, '');
+
+    const scored: { member: MemberRecord; rank: number }[] = [];
+    for (const m of members) {
+      const am = normalizeName(m.fullNameAm || '');
+      const en = normalizeName(m.fullNameEn || '');
+      const code = (m.memberCode || '').toLowerCase();
+      const phone = (m.phone || '').replace(/\s+/g, '');
+      const words = [...am.split(' '), ...en.split(' ')].filter(Boolean);
+
+      let rank = -1;
+      if (am.startsWith(q) || en.startsWith(q)) {
+        rank = 0;
+      } else if (words.some((w) => w.startsWith(q))) {
+        rank = 1;
+      } else if (code.includes(q) || (qCompact && phone.includes(qCompact))) {
+        rank = 2;
+      } else if (am.includes(q) || en.includes(q)) {
+        rank = 3;
+      }
+
+      if (rank !== -1) {
+        scored.push({ member: m, rank });
+      }
+    }
+
+    scored.sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return (a.member.fullNameAm || '').localeCompare(b.member.fullNameAm || '');
+    });
+
+    return scored.slice(0, 12).map((s) => s.member);
   }, [fullNameInput, members, showSuggestions]);
 
-  const verifyMemberCredentials = async (query: string, rawPassword: string) => {
-    let matched = members.find(
-      (m) =>
-        normalizeName(m.fullNameAm) === query ||
-        normalizeName(m.fullNameEn) === query ||
-        m.memberCode.toLowerCase() === query ||
-        m.phone.replace(/\s+/g, '') === query.replace(/\s+/g, '') ||
-        m.email.toLowerCase() === query ||
-        (m.googleEmail && m.googleEmail.toLowerCase() === query)
-    );
+  const verifyMemberCredentials = async (
+    query: string,
+    rawPassword: string,
+    preferredMemberId?: string | null
+  ) => {
+    let matched =
+      (preferredMemberId
+        ? members.find((m) => m.id === preferredMemberId)
+        : undefined) ||
+      members.find(
+        (m) =>
+          normalizeName(m.fullNameAm) === query ||
+          normalizeName(m.fullNameEn) === query ||
+          m.memberCode.toLowerCase() === query ||
+          m.phone.replace(/\s+/g, '') === query.replace(/\s+/g, '') ||
+          m.email.toLowerCase() === query ||
+          (m.googleEmail && m.googleEmail.toLowerCase() === query)
+      );
 
     if (!matched) {
       const partialMatches = members.filter(
@@ -195,7 +258,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     const creds = pendingCredentials;
     setPendingCredentials(null);
-    void verifyMemberCredentials(creds.query, creds.password).finally(() => {
+    void verifyMemberCredentials(
+      creds.query,
+      creds.password,
+      creds.memberId
+    ).finally(() => {
       setLoading(false);
     });
   }, [pendingCredentials, isSyncingInitial, members, firestoreError]);
@@ -347,16 +414,24 @@ export const LoginView: React.FC<LoginViewProps> = ({
           setLoading(false);
           return;
         }
-        setPendingCredentials({ query, password: password.trim() });
+        setPendingCredentials({
+          query,
+          password: password.trim(),
+          memberId: selectedMemberId,
+        });
         return;
       }
 
       if (isSyncingInitial || members.length === 0) {
-        setPendingCredentials({ query, password: password.trim() });
+        setPendingCredentials({
+          query,
+          password: password.trim(),
+          memberId: selectedMemberId,
+        });
         return;
       }
 
-      await verifyMemberCredentials(query, password.trim());
+      await verifyMemberCredentials(query, password.trim(), selectedMemberId);
       setLoading(false);
     } catch {
       setLoading(false);
@@ -517,23 +592,53 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     type="text"
                     value={fullNameInput}
                     onChange={(e) => {
+                      ensureMembersHydratedSilently();
                       setFullNameInput(e.target.value);
+                      setSelectedMemberId(null);
                       setShowSuggestions(true);
                     }}
-                    onFocus={() => setShowSuggestions(true)}
+                    onFocus={() => {
+                      ensureMembersHydratedSilently();
+                      setShowSuggestions(true);
+                    }}
                     onBlur={() => setTimeout(() => setShowSuggestions(false), 180)}
                     placeholder={getText(
                       lang,
-                      'ምሳሌ፡ አሚን ነጋሽ / Amin Negash',
-                      'e.g., Amin Negash or አሚን ነጋሽ'
+                      '1 ወይም 2 ፊደል ይጻፉ (ምሳሌ፡ አሚ / Am)...',
+                      'Type 1–2 letters (e.g., Am / አሚ)...'
                     )}
-                    autoComplete="name"
-                    className="w-full pl-9 pr-3 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#064E3B]/20 focus:border-[#064E3B] bg-white"
+                    autoComplete="off"
+                    className="w-full pl-9 pr-9 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#064E3B]/20 focus:border-[#064E3B] bg-white"
                   />
+                  {fullNameInput && (
+                    <button
+                      type="button"
+                      aria-label={getText(lang, 'አጽዳ', 'Clear')}
+                      onMouseDown={(ev) => {
+                        ev.preventDefault();
+                        setFullNameInput('');
+                        setSelectedMemberId(null);
+                        setShowSuggestions(false);
+                      }}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
 
+                {selectedMemberId && (
+                  <p className="mt-1 text-[11px] font-semibold text-[#047857]">
+                    {getText(
+                      lang,
+                      '✓ ስምዎ ተመርጧል — አሁን የይለፍ ቃልዎን ያስገቡ።',
+                      '✓ Member selected — now enter your password.'
+                    )}
+                  </p>
+                )}
+
                 {nameSuggestions.length > 0 && (
-                  <div className="absolute left-0 right-0 mt-1 bg-white border border-[#064E3B]/25 rounded-xl shadow-lg z-20 divide-y divide-slate-100 overflow-hidden">
+                  <div className="absolute left-0 right-0 mt-1 max-h-64 overflow-y-auto bg-white border border-[#064E3B]/25 rounded-xl shadow-lg z-20 divide-y divide-slate-100">
                     {nameSuggestions.map((m) => (
                       <button
                         key={m.id}
@@ -541,15 +646,23 @@ export const LoginView: React.FC<LoginViewProps> = ({
                         onMouseDown={(ev) => {
                           ev.preventDefault();
                           setFullNameInput(getText(lang, m.fullNameAm, m.fullNameEn));
+                          setSelectedMemberId(m.id);
                           setShowSuggestions(false);
+                          setErrorMsg('');
+                          setTimeout(() => passwordInputRef.current?.focus(), 20);
                         }}
                         className="w-full px-3.5 py-2.5 text-left hover:bg-[#064E3B]/5 flex items-center justify-between gap-2 cursor-pointer"
                       >
-                        <span className="text-xs font-bold text-[#064E3B]">
-                          {m.fullNameAm}
-                        </span>
-                        <span className="text-[11px] text-slate-500">
-                          {m.fullNameEn}
+                        <div className="min-w-0">
+                          <span className="block text-xs font-bold text-[#064E3B] truncate">
+                            {m.fullNameAm}
+                          </span>
+                          <span className="block text-[11px] text-slate-500 truncate">
+                            {m.fullNameEn}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-50 text-[#064E3B] border border-emerald-200 shrink-0">
+                          {m.memberCode}
                         </span>
                       </button>
                     ))}
@@ -569,6 +682,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 <div className="relative">
                   <Lock className="w-4 h-4 text-[#047857] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
+                    ref={passwordInputRef}
                     type="password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}

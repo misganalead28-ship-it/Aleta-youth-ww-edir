@@ -141,7 +141,11 @@ export interface PaymentReceipt {
   fileHash?: string;
   extractedAmount?: number;
   extractedTransactionId?: string;
+  extractedReferenceNumber?: string;
   extractedPayerName?: string;
+  extractedPayeeName?: string;
+  extractedPayeeAccount?: string;
+  extractedPaymentDate?: string;
   status: 'pending' | 'verified' | 'rejected';
   reviewerNote?: string;
   reviewedBy?: string;

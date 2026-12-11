@@ -55,6 +55,7 @@ import {
 } from '../utils/billing';
 import { formatEthiopianDate } from '../utils/ethiopianCalendar';
 import {
+  checkReceiptFieldsConsistency,
   computeFileSha256,
   extractReceiptFields,
   findDuplicateReceipt,
@@ -160,15 +161,28 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
   const [receiptFileHash, setReceiptFileHash] = useState('');
   const [txIdInput, setTxIdInput] = useState('');
   const [payerNameInput, setPayerNameInput] = useState('');
+  const [payeeNameInput, setPayeeNameInput] = useState('');
   const [extractedAmount, setExtractedAmount] = useState<number | undefined>(
     undefined
   );
   const [extractedTxId, setExtractedTxId] = useState<string | undefined>(
     undefined
   );
+  const [extractedRefNo, setExtractedRefNo] = useState<string | undefined>(
+    undefined
+  );
   const [extractedName, setExtractedName] = useState<string | undefined>(
     undefined
   );
+  const [extractedPayeeName, setExtractedPayeeName] = useState<
+    string | undefined
+  >(undefined);
+  const [extractedPayeeAccount, setExtractedPayeeAccount] = useState<
+    string | undefined
+  >(undefined);
+  const [extractedPaymentDate, setExtractedPaymentDate] = useState<
+    string | undefined
+  >(undefined);
   const [uploadingReceipt, setUploadingReceipt] = useState(false);
   const [extractingReceipt, setExtractingReceipt] = useState(false);
   const [extractionStatus, setExtractionStatus] = useState<{
@@ -385,7 +399,28 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
   const liveDuplicate = findDuplicateReceipt(state.paymentReceipts, {
     fileHash: receiptFileHash || undefined,
     transactionId: txIdInput.trim() || undefined,
+    extractedTransactionId: extractedTxId,
+    extractedReferenceNumber: extractedRefNo,
+    payerName: payerNameInput.trim() || extractedName,
+    payeeName: payeeNameInput.trim() || extractedPayeeName,
+    paymentDate: extractedPaymentDate || payDate,
+    amount: extractedAmount ?? computedPayAmount,
   });
+
+  const receiptConsistency = receiptDataUrl
+    ? checkReceiptFieldsConsistency({
+        payerName: payerNameInput.trim() || extractedName,
+        payeeName: payeeNameInput.trim() || extractedPayeeName,
+        payeeAccountNumber: extractedPayeeAccount,
+        transactionId: txIdInput.trim() || extractedTxId || extractedRefNo,
+        paymentDate: extractedPaymentDate || payDate,
+        extractedAmount,
+        expectedAmount: computedPayAmount,
+        expectedPayeeName: cbeAccountName,
+        expectedCbeAccount: cbeAccount,
+        expectedCoopAccount: coopAccount,
+      })
+    : null;
 
   const handleReceiptFileChange = async (
     e: React.ChangeEvent<HTMLInputElement>
@@ -402,7 +437,12 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     setReceiptFileHash('');
     setExtractedAmount(undefined);
     setExtractedTxId(undefined);
+    setExtractedRefNo(undefined);
     setExtractedName(undefined);
+    setExtractedPayeeName(undefined);
+    setExtractedPayeeAccount(undefined);
+    setExtractedPaymentDate(undefined);
+    setPayeeNameInput('');
 
     try {
       const fileHash = await computeFileSha256(file);
@@ -446,7 +486,8 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
 
       if (extracted.ok) {
         const foundParts: string[] = [];
-        const detectedRef = extracted.transactionId || extracted.referenceNumber;
+        const detectedTx = extracted.transactionId || extracted.referenceNumber;
+        const detectedRef = extracted.referenceNumber || extracted.transactionId;
         if (extracted.amount && extracted.amount > 0) {
           setExtractedAmount(extracted.amount);
           if (
@@ -463,36 +504,58 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
             `${getText(lang, 'መጠን', 'Amount')}: ${formatETB(extracted.amount, lang)}`
           );
         }
-        if (detectedRef) {
-          setExtractedTxId(detectedRef);
-          setTxIdInput(detectedRef);
-          foundParts.push(`ID/Ref: ${detectedRef}`);
+        if (detectedTx) {
+          setExtractedTxId(detectedTx);
+          setExtractedRefNo(detectedRef);
+          setTxIdInput(detectedTx);
+          foundParts.push(`ID/Ref: ${detectedTx}`);
         }
         if (extracted.payerName) {
           setExtractedName(extracted.payerName);
           setPayerNameInput(extracted.payerName);
-          foundParts.push(`${getText(lang, 'ስም', 'Name')}: ${extracted.payerName}`);
+          foundParts.push(`${getText(lang, 'ከፋይ', 'Payer')}: ${extracted.payerName}`);
+        }
+        if (extracted.payeeName) {
+          setExtractedPayeeName(extracted.payeeName);
+          setPayeeNameInput(extracted.payeeName);
+          foundParts.push(`${getText(lang, 'ተከፋይ', 'Payee')}: ${extracted.payeeName}`);
+        }
+        if (extracted.payeeAccountNumber) {
+          setExtractedPayeeAccount(extracted.payeeAccountNumber);
         }
         if (extracted.bankChannel) {
           setChannel(extracted.bankChannel);
         }
         if (extracted.paymentDate) {
+          setExtractedPaymentDate(extracted.paymentDate);
           setPayDate(extracted.paymentDate);
+          foundParts.push(`${getText(lang, 'ቀን', 'Date')}: ${extracted.paymentDate}`);
         }
 
-        if (detectedRef) {
-          const txDup = findDuplicateReceipt(state.paymentReceipts, {
-            transactionId: detectedRef,
-          });
-          if (txDup.isDuplicate) {
-            setPayError(
-              getText(
-                lang,
-                `ማስጠንቀቂያ፡ በደረሰኙ ላይ የተገኘው ትራንዛክሽን ID / ሪፈረንስ (${detectedRef}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
-                `Duplicate Transaction ID detected: "${detectedRef}" has already been submitted.`
-              )
-            );
-          }
+        const autoDup = findDuplicateReceipt(state.paymentReceipts, {
+          fileHash,
+          transactionId: detectedTx,
+          extractedTransactionId: detectedTx,
+          extractedReferenceNumber: detectedRef,
+          payerName: extracted.payerName,
+          payeeName: extracted.payeeName,
+          paymentDate: extracted.paymentDate,
+          amount: extracted.amount,
+        });
+        if (autoDup.isDuplicate) {
+          setPayError(
+            autoDup.reason === 'receipt_fingerprint'
+              ? getText(
+                  lang,
+                  `ማስጠንቀቂያ፡ ይህ ደረሰኝ (ከፋይ፣ ተከፋይ፣ ቀን እና መጠን) ከቀደመ ገቢ ጋር ተመሳሳይ ነው (${autoDup.existingReceipt?.referenceNumber || ''})። በድጋሚ መላክ አይቻልም።`,
+                  `Duplicate receipt fingerprint detected (same payer, payee, date, and amount as Ref: ${autoDup.existingReceipt?.referenceNumber || ''}).`
+                )
+              : getText(
+                  lang,
+                  `ማስጠንቀቂያ፡ በደረሰኙ ላይ የተገኘው ትራንዛክሽን ID / ሪፈረንስ (${detectedTx || autoDup.matchedValue || ''}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
+                  `Duplicate Transaction ID detected: "${detectedTx || autoDup.matchedValue || ''}" has already been submitted.`
+                )
+          );
         }
 
         setExtractionStatus({
@@ -501,13 +564,13 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
             foundParts.length > 0
               ? getText(
                   lang,
-                  `ከደረሰኙ በራስ-ሰር የተነበቡ መረጃዎች — ${foundParts.join(' · ')} (ከመላክዎ በፊት ያረጋግጡ)።`,
-                  `Auto-extracted from receipt — ${foundParts.join(' · ')} (please verify before submitting).`
+                  `ከደረሰኙ በራስ-ሰር የተነበቡ መረጃዎች — ${foundParts.join(' · ')}።`,
+                  `Auto-extracted from receipt — ${foundParts.join(' · ')}.`
                 )
               : getText(
                   lang,
-                  'ደረሰኙ ተነቧል፤ እባክዎ የትራንዛክሽን ID፣ ስም እና የገንዘቡን መጠን ከታች ያረጋግጡ።',
-                  'Receipt scanned. Please verify or enter Transaction ID, Name, and Amount below.'
+                  'ደረሰኙ ተነቧል፤ እባክዎ የትራንዛክሽን ID፣ የከፋይ/ተከፋይ ስም፣ ቀን እና መጠን ከታች ያረጋግጡ።',
+                  'Receipt scanned. Please verify Transaction ID, Payer/Payee, Date, and Amount below.'
                 ),
         });
       } else {
@@ -605,10 +668,16 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
               'ተመሳሳይ የክፍያ ደረሰኝ ፋይል ቀደም ብሎ ተልኳል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።',
               'Duplicate receipt file detected. You cannot submit the same receipt twice.'
             )
+          : liveDuplicate.reason === 'receipt_fingerprint'
+          ? getText(
+              lang,
+              'ተመሳሳይ የደረሰኝ መረጃ (ከፋይ፣ ተከፋይ፣ ቀን እና መጠን) ቀደም ብሎ ገብቷል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።',
+              'Duplicate receipt detected (matching payer, payee, payment date, and amount already submitted).'
+            )
           : getText(
               lang,
-              `ይህ ትራንዛክሽን ID (${cleanTxId}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
-              `Duplicate Transaction ID (${cleanTxId}): this receipt reference was already submitted.`
+              `ይህ ትራንዛክሽን ID (${liveDuplicate.matchedValue || cleanTxId}) ቀደም ብሎ ተመዝግቧል። ተደጋጋሚ ደረሰኝ መላክ አይቻልም።`,
+              `Duplicate Transaction ID (${liveDuplicate.matchedValue || cleanTxId}): this receipt reference was already submitted.`
             )
       );
       return;
@@ -652,7 +721,11 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       fileHash: receiptFileHash || undefined,
       extractedAmount,
       extractedTransactionId: extractedTxId,
+      extractedReferenceNumber: extractedRefNo,
       extractedPayerName: payerNameInput.trim() || extractedName,
+      extractedPayeeName: payeeNameInput.trim() || extractedPayeeName,
+      extractedPayeeAccount,
+      extractedPaymentDate,
     });
 
     if (result && result.ok === false) {
@@ -671,9 +744,14 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     setReceiptFileHash('');
     setTxIdInput('');
     setPayerNameInput('');
+    setPayeeNameInput('');
     setExtractedAmount(undefined);
     setExtractedTxId(undefined);
+    setExtractedRefNo(undefined);
     setExtractedName(undefined);
+    setExtractedPayeeName(undefined);
+    setExtractedPayeeAccount(undefined);
+    setExtractedPaymentDate(undefined);
     setExtractionStatus(null);
     setItemCustomAmounts({});
     setPayStep('lov');
@@ -1712,7 +1790,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">
                     {getText(lang, 'ባንክ', 'Bank')}
@@ -1764,7 +1842,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
 
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    {getText(lang, 'ስም', 'Payer Name')}
+                    {getText(lang, 'የከፋይ ስም', 'Payer Name')}
                   </label>
                   <input
                     type="text"
@@ -1774,7 +1852,133 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                     className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
                   />
                 </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    {getText(lang, 'የተከፋይ ስም', 'Payee Name')}
+                  </label>
+                  <input
+                    type="text"
+                    value={payeeNameInput}
+                    onChange={(e) => setPayeeNameInput(e.target.value)}
+                    placeholder={cbeAccountName}
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
+                  />
+                </div>
               </div>
+
+              {receiptConsistency && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-xs">
+                  <p className="font-bold text-[#064E3B]">
+                    {getText(
+                      lang,
+                      'የደረሰኝ ራስ-ሰር ማረጋገጫ (5 ነጥቦች)',
+                      'Automatic 5-Point Receipt Check'
+                    )}
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px]">
+                    <div className="flex items-center gap-1.5">
+                      {receiptConsistency.hasPayerName ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {getText(lang, 'ከፋይ:', 'Payer:')}{' '}
+                        <strong>
+                          {payerNameInput.trim() ||
+                            extractedName ||
+                            getText(lang, 'አልተነበበም', 'Not detected')}
+                        </strong>
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {receiptConsistency.payeeMatchesEdir === false ? (
+                        <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                      ) : receiptConsistency.hasPayeeName ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {getText(lang, 'ተከፋይ:', 'Payee:')}{' '}
+                        <strong>
+                          {payeeNameInput.trim() ||
+                            extractedPayeeName ||
+                            extractedPayeeAccount ||
+                            getText(lang, 'አልተነበበም', 'Not detected')}
+                        </strong>
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {liveDuplicate.isDuplicate ? (
+                        <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                      ) : receiptConsistency.hasTransactionId ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      )}
+                      <span className="truncate font-mono">
+                        ID/Ref:{' '}
+                        <strong>
+                          {txIdInput.trim() ||
+                            extractedTxId ||
+                            getText(lang, 'ያስፈልጋል', 'Required')}
+                        </strong>
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {receiptConsistency.hasPaymentDate ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      )}
+                      <span className="font-mono">
+                        {getText(lang, 'ቀን:', 'Date:')}{' '}
+                        <strong>{extractedPaymentDate || payDate}</strong>
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 sm:col-span-2">
+                      {receiptConsistency.amountMatchesSelected === false ? (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      ) : receiptConsistency.amountMatchesSelected === true ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
+                      <span className="font-mono">
+                        {getText(lang, 'መጠን:', 'Amount:')}{' '}
+                        <strong>
+                          {extractedAmount
+                            ? `${formatETB(extractedAmount, lang)} (${
+                                receiptConsistency.amountMatchesSelected
+                                  ? getText(lang, 'ከተመረጠው ጋር ይስማማል', 'Matches total')
+                                  : getText(
+                                      lang,
+                                      `ከተመረጠው (${formatETB(computedPayAmount, lang)}) ይለያል`,
+                                      `Differs from ${formatETB(computedPayAmount, lang)}`
+                                    )
+                              })`
+                            : formatETB(computedPayAmount, lang)}
+                        </strong>
+                      </span>
+                    </div>
+                  </div>
+                  {receiptConsistency.payeeMatchesEdir === false && (
+                    <p className="text-[11px] font-semibold text-red-700">
+                      {getText(
+                        lang,
+                        'ማሳሰቢያ፡ በደረሰኙ ላይ የተነበበው የተከፋይ ስም/ሂሳብ ከዕድሩ ስም ወይም የባንክ ሂሳብ ጋር አይመሳሰልም፤ እባክዎ ትክክለኛ ደረሰኝ መሆኑን ያረጋግጡ።',
+                        'Warning: The extracted Payee name/account does not match the Edir account. Please verify this is the right receipt.'
+                      )}
+                    </p>
+                  )}
+                </div>
+              )}
 
               {liveDuplicate.isDuplicate && (
                 <div className="p-3 bg-red-50 border border-red-300 rounded-lg text-xs text-red-800 font-bold flex items-center gap-2">
@@ -1786,10 +1990,16 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                           'ተመሳሳይ የደረሰኝ ፋይል ቀደም ብሎ ገብቷል።',
                           'Duplicate receipt file detected.'
                         )
+                      : liveDuplicate.reason === 'receipt_fingerprint'
+                      ? getText(
+                          lang,
+                          'ተመሳሳይ የደረሰኝ መረጃ (ከፋይ፣ ተከፋይ፣ ቀን እና መጠን) ቀደም ብሎ ተመዝግቧል።',
+                          'Duplicate receipt detected (matching payer, payee, date, and amount).'
+                        )
                       : getText(
                           lang,
-                          `ይህ ትራንዛክሽን ID (${txIdInput.trim()}) ቀደም ብሎ ተመዝግቧል።`,
-                          `Duplicate Transaction ID (${txIdInput.trim()}) detected.`
+                          `ይህ ትራንዛክሽን ID (${liveDuplicate.matchedValue || txIdInput.trim()}) ቀደም ብሎ ተመዝግቧል።`,
+                          `Duplicate Transaction ID (${liveDuplicate.matchedValue || txIdInput.trim()}) detected.`
                         )}
                   </span>
                 </div>

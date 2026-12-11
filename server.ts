@@ -123,13 +123,15 @@ async function startServer() {
 
       const prompt = [
         'You are an accurate Ethiopian bank & mobile money receipt OCR parser (CBE, Coop Bank of Oromia / Coopay, CBE Birr, Telebirr, Bank of Abyssinia, Dashen, Awash, Nib, Zemen).',
-        'Carefully read the attached payment receipt image or PDF (including any QR code URL, English text, or Amharic text such as ትራንዛክሽን ID, ሪፈረንስ, የግብይት መለያ, ደረሰኝ ቁጥር) and extract:',
+        'Carefully read the attached payment receipt image or PDF (including any QR code URL, English text, or Amharic text such as ትራንዛክሽን ID, ሪፈረንስ, የግብይት መለያ, ደረሰኝ ቁጥር, ከፋይ, ተከፋይ) and extract:',
         '1. transactionId: the primary Transaction ID / FT number / Trx ID / Receipt No / Confirmation Code (for example FT25344K9L1M, B94K20112, COOP..., etc.). If a QR URL contains ?id=FT..., extract the FT transaction code cleanly. Empty string only if unreadable.',
         '2. referenceNumber: the Reference Number / Ref No / RRN / Payment Reference / VAT Invoice No printed on the receipt (if separate from transactionId, or same as transactionId if only one code exists). Empty string only if unreadable.',
         '3. amount: numeric payment amount in ETB / Birr (number only, no currency or commas; e.g. 250 or 1000). Use 0 if unreadable.',
-        '4. payerName: the payer / sender / source account holder name printed on the receipt (never the bank name or receiver Edir name). Empty string if unreadable.',
-        '5. paymentDate: ISO date YYYY-MM-DD if visible, else empty string.',
-        '6. bankChannel: "CBE" if Commercial Bank of Ethiopia / CBE Birr, "Coop" if Cooperative Bank of Oromia / Coopay, else empty string.',
+        '4. payerName: the payer / sender / source account holder name printed on the receipt (never the bank name). Empty string if unreadable.',
+        '5. payeeName: the payee / receiver / beneficiary / destination account holder name printed on the receipt (e.g. Aleta Wondo Youth Mutual Aid Edir, አለታ ወንዶ..., or destination person/organization). Empty string if unreadable.',
+        '6. payeeAccountNumber: destination / receiver bank account number if visible (digits only or masked digits). Empty string if unreadable.',
+        '7. paymentDate: ISO date YYYY-MM-DD normalized from whatever date format is printed on the receipt, else empty string.',
+        '8. bankChannel: "CBE" if Commercial Bank of Ethiopia / CBE Birr, "Coop" if Cooperative Bank of Oromia / Coopay, else empty string.',
         rawQrHint ? `Hint decoded from QR code on the receipt: ${rawQrHint}` : '',
         'Return strictly valid JSON matching the schema.',
       ]
@@ -171,6 +173,14 @@ async function startServer() {
                 type: Type.STRING,
                 description: 'Payer or sender name printed on the receipt.',
               },
+              payeeName: {
+                type: Type.STRING,
+                description: 'Payee, receiver, or beneficiary name printed on the receipt.',
+              },
+              payeeAccountNumber: {
+                type: Type.STRING,
+                description: 'Destination receiver account number printed on the receipt.',
+              },
               paymentDate: {
                 type: Type.STRING,
                 description: 'Payment date formatted as YYYY-MM-DD if visible, else empty string.',
@@ -208,6 +218,8 @@ async function startServer() {
       const transactionId = rawTxId || rawRefNo;
       const referenceNumber = rawRefNo || rawTxId;
       const payerName = cleanExtractedId(parsed.payerName);
+      const payeeName = cleanExtractedId(parsed.payeeName);
+      const payeeAccountNumber = cleanExtractedId(parsed.payeeAccountNumber);
       const paymentDate =
         typeof parsed.paymentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.paymentDate.trim())
           ? parsed.paymentDate.trim()
@@ -222,6 +234,8 @@ async function startServer() {
         transactionId,
         referenceNumber,
         payerName,
+        payeeName,
+        payeeAccountNumber,
         paymentDate,
         bankChannel,
       });
