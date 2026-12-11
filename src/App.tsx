@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BellRing,
   BookOpen,
@@ -18,7 +18,7 @@ import {
   UserCog,
   X,
 } from 'lucide-react';
-import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { onAuthStateChanged, signOut, type User as FirebaseUser } from 'firebase/auth';
 import {
   addDoc,
   arrayUnion,
@@ -130,9 +130,16 @@ function getNextMemberCode(members: MemberRecord[]): string {
 export default function App() {
   const lang: Language = 'am';
   const [state, setState] = useState<EdirState>(EMPTY_EDIR_STATE);
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [firestoreReady, setFirestoreReady] = useState(false);
   const [firestoreError, setFirestoreError] = useState<string | null>(null);
+  const [syncAttempt, setSyncAttempt] = useState(0);
   const [authEmail, setAuthEmail] = useState<string | null>(null);
+  const [pendingGoogleAuth, setPendingGoogleAuth] =
+    useState<GoogleAuthPayload | null>(null);
+  const [googleAuthNotice, setGoogleAuthNotice] = useState<string | null>(null);
+  const processedGoogleEmailRef = useRef<string | null>(null);
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [showPersonalPortal, setShowPersonalPortal] = useState(false);
   const [memberPortalTab, setMemberPortalTab] = useState<PortalTab>('status_id');
@@ -154,79 +161,82 @@ export default function App() {
     document.documentElement.lang = lang;
   }, [lang]);
 
+  // 1. Auth Readiness Gate
   useEffect(() => {
-    let disposed = false;
-
-    const unsubscribeFirestore = subscribeToEdirFirestore(
-      (patch, hydratedCollection) => {
-        if (disposed) return;
-        setState((prev) => ({ ...prev, ...patch }));
-        if (hydratedCollection === 'members') {
-          setFirestoreReady(true);
-        }
-      },
-      (connected, note) => {
-        if (disposed) return;
-        setFirebaseStatus({ connected, note });
-        if (!connected && note) {
-          setFirestoreError(note);
-        } else if (connected) {
-          setFirestoreError(null);
-        }
-      }
-    );
-
-    seedFirestoreIfEmpty()
-      .then((res) => {
-        if (disposed) return;
-        setFirebaseStatus({ connected: res.connected, note: res.error });
-        if (!res.connected && res.error) {
-          setFirestoreError(res.error);
-        }
-        setFirestoreReady(true);
-      })
-      .catch(() => {
-        if (!disposed) setFirestoreReady(true);
-      });
-
-    testFirebaseConnection()
-      .then((res) => {
-        if (disposed) return;
-        setFirebaseStatus((prev) => ({
-          connected: res.connected || prev.connected,
-          note: res.error || prev.note,
-        }));
-      })
-      .catch(() => {});
-
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
-      if (disposed) return;
-      setAuthEmail(fbUser?.email?.toLowerCase() || null);
+      setFirebaseUser(fbUser);
+      const nextEmail = fbUser?.email?.toLowerCase() || null;
+      setAuthEmail(nextEmail);
+      setAuthReady(true);
+      if (!fbUser) {
+        processedGoogleEmailRef.current = null;
+        setPendingGoogleAuth(null);
+        setGoogleAuthNotice(null);
+        setState(EMPTY_EDIR_STATE);
+        setFirestoreReady(false);
+        setFirestoreError(null);
+        setFirebaseStatus({ connected: false });
+      }
     });
+    return () => unsubAuth();
+  }, []);
+
+  // 2. Verify Firestore access & seed, then attach real-time Firestore listeners ONLY after Firebase Auth is authenticated
+  const firebaseUid = firebaseUser?.uid || null;
+  useEffect(() => {
+    if (!authReady || !firebaseUid) return;
+    let disposed = false;
+    let unsubscribeFirestore: (() => void) | null = null;
+
+    const startSync = async () => {
+      const connRes = await testFirebaseConnection().catch(() => ({
+        connected: true,
+        error: undefined as string | undefined,
+      }));
+      if (disposed) return;
+      if (!connRes.connected && connRes.error) {
+        setFirebaseStatus({ connected: false, note: connRes.error });
+        setFirestoreError(connRes.error);
+        return;
+      }
+
+      const seedRes = await seedFirestoreIfEmpty();
+      if (disposed) return;
+      if (!seedRes.connected) {
+        setFirebaseStatus({ connected: false, note: seedRes.error });
+        if (seedRes.error) {
+          setFirestoreError(seedRes.error);
+        }
+        return;
+      }
+
+      unsubscribeFirestore = subscribeToEdirFirestore(
+        (patch, hydratedCollection) => {
+          if (disposed) return;
+          setState((prev) => ({ ...prev, ...patch }));
+          if (hydratedCollection === 'members') {
+            setFirestoreReady(true);
+          }
+        },
+        (connected, note) => {
+          if (disposed) return;
+          setFirebaseStatus({ connected, note });
+          if (!connected && note) {
+            setFirestoreError(note);
+          } else if (connected) {
+            setFirestoreError(null);
+          }
+        }
+      );
+    };
+
+    void startSync();
 
     return () => {
       disposed = true;
-      unsubscribeFirestore();
-      unsubAuth();
+      unsubscribeFirestore?.();
     };
-  }, []);
-
-  useEffect(() => {
-    if (!authEmail || currentUserId || state.members.length === 0) return;
-    const matched = state.members.find(
-      (m) =>
-        m.email.toLowerCase() === authEmail ||
-        (m.googleEmail && m.googleEmail.toLowerCase() === authEmail)
-    );
-    if (
-      matched &&
-      matched.accessStatus === 'active' &&
-      matched.approvalStatus === 'approved' &&
-      !matched.locked
-    ) {
-      setCurrentUserId(matched.id);
-    }
-  }, [authEmail, state.members, currentUserId]);
+  }, [authReady, firebaseUid, syncAttempt]);
 
   const currentUser = useMemo(
     () => state.members.find((m) => m.id === currentUserId) || null,
@@ -302,8 +312,19 @@ export default function App() {
 
   const handleGoogleSignIn = (
     payload: GoogleAuthPayload
-  ): { ok: boolean; messageAm?: string; messageEn?: string } => {
+  ): {
+    ok: boolean;
+    pendingSync?: boolean;
+    messageAm?: string;
+    messageEn?: string;
+  } => {
     const emailLower = payload.email.trim().toLowerCase();
+    if (!firestoreReady) {
+      processedGoogleEmailRef.current = null;
+      setPendingGoogleAuth(payload);
+      setGoogleAuthNotice(null);
+      return { ok: false, pendingSync: true };
+    }
     const isOwnerAdmin = emailLower === 'misganalead28@gmail.com';
 
     const existing = state.members.find(
@@ -453,6 +474,7 @@ export default function App() {
       mustChangePassword: true,
       defaultTempPassword: DEFAULT_TEMP_PASSWORD,
     };
+    processedGoogleEmailRef.current = emailLower;
     void setCollectionDoc('members', pendingUser, reportSyncError);
     return {
       ok: false,
@@ -461,18 +483,58 @@ export default function App() {
     };
   };
 
-  const handleSignOut = async () => {
-    try {
-      await signOut(auth);
-    } catch {
-      // Ignore if session was member-credential login
+  useEffect(() => {
+    if (!authReady || !firestoreReady || !authEmail || currentUserId) return;
+    if (processedGoogleEmailRef.current === authEmail && !pendingGoogleAuth) {
+      return;
     }
+
+    const payload: GoogleAuthPayload = pendingGoogleAuth || {
+      email: firebaseUser?.email || authEmail,
+      displayName: firebaseUser?.displayName || authEmail.split('@')[0],
+      photoURL: firebaseUser?.photoURL || undefined,
+    };
+    processedGoogleEmailRef.current = authEmail;
+    setPendingGoogleAuth(null);
+
+    const res = handleGoogleSignIn(payload);
+    if (!res.ok && !res.pendingSync) {
+      setGoogleAuthNotice(
+        getText(lang, res.messageAm || '', res.messageEn || '')
+      );
+    } else if (res.ok) {
+      setGoogleAuthNotice(null);
+    }
+  }, [
+    authReady,
+    firestoreReady,
+    authEmail,
+    currentUserId,
+    pendingGoogleAuth,
+    firebaseUser,
+  ]);
+
+  const handleSignOut = async () => {
+    processedGoogleEmailRef.current = null;
+    setPendingGoogleAuth(null);
+    setGoogleAuthNotice(null);
     setCurrentUserId(null);
+    setFirebaseUser(null);
+    setAuthEmail(null);
+    setState(EMPTY_EDIR_STATE);
+    setFirestoreReady(false);
+    setFirestoreError(null);
+    setFirebaseStatus({ connected: false });
     setForcePasswordChange(false);
     setShowChangePassword(false);
     setShowPersonalPortal(false);
     setMemberPortalTab('status_id');
     setMobileMenuOpen(false);
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore if already signed out
+    }
   };
 
   // ============================================================================
@@ -2344,8 +2406,14 @@ export default function App() {
       <LoginView
         lang={lang}
         members={state.members}
-        isSyncingInitial={!firestoreReady && state.members.length === 0}
+        isSyncingInitial={Boolean(firebaseUser) && !firestoreReady && !firestoreError}
         firestoreError={firestoreError}
+        googleAuthNotice={googleAuthNotice}
+        onRetrySync={() => {
+          setFirestoreError(null);
+          setSyncAttempt((n) => n + 1);
+        }}
+        onResetAuth={handleSignOut}
         onLoginSuccess={handleLoginSuccess}
         onGoogleSignIn={handleGoogleSignIn}
       />

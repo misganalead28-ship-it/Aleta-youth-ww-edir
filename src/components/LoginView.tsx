@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, Lock, ShieldCheck, User } from 'lucide-react';
 import {
   GoogleAuthProvider,
   getAdditionalUserInfo,
+  signInAnonymously,
   signInWithEmailAndPassword,
   signInWithPopup,
 } from 'firebase/auth';
@@ -23,9 +24,13 @@ interface LoginViewProps {
   members: MemberRecord[];
   isSyncingInitial?: boolean;
   firestoreError?: string | null;
+  googleAuthNotice?: string | null;
+  onRetrySync?: () => void;
+  onResetAuth?: () => void;
   onLoginSuccess: (member: MemberRecord, usedDefaultTemp?: boolean) => void;
   onGoogleSignIn: (payload: GoogleAuthPayload) => {
     ok: boolean;
+    pendingSync?: boolean;
     messageAm?: string;
     messageEn?: string;
   };
@@ -35,11 +40,23 @@ function normalizeName(value: string): string {
   return value.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
+const SUGGESTED_FIRESTORE_RULES = `rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if request.auth != null;
+    }
+  }
+}`;
+
 export const LoginView: React.FC<LoginViewProps> = ({
   lang,
   members,
   isSyncingInitial = false,
   firestoreError = null,
+  googleAuthNotice = null,
+  onRetrySync,
+  onResetAuth,
   onLoginSuccess,
   onGoogleSignIn,
 }) => {
@@ -49,6 +66,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
   const [loading, setLoading] = useState(false);
+  const [copiedRules, setCopiedRules] = useState(false);
+  const [pendingCredentials, setPendingCredentials] = useState<{
+    query: string;
+    password: string;
+  } | null>(null);
 
   // Only show name suggestions when the user actively types a query
   const nameSuggestions = useMemo(() => {
@@ -63,6 +85,120 @@ export const LoginView: React.FC<LoginViewProps> = ({
       )
       .slice(0, 6);
   }, [fullNameInput, members, showSuggestions]);
+
+  const verifyMemberCredentials = async (query: string, rawPassword: string) => {
+    let matched = members.find(
+      (m) =>
+        normalizeName(m.fullNameAm) === query ||
+        normalizeName(m.fullNameEn) === query ||
+        m.memberCode.toLowerCase() === query ||
+        m.phone.replace(/\s+/g, '') === query.replace(/\s+/g, '') ||
+        m.email.toLowerCase() === query ||
+        (m.googleEmail && m.googleEmail.toLowerCase() === query)
+    );
+
+    if (!matched) {
+      const partialMatches = members.filter(
+        (m) =>
+          normalizeName(m.fullNameAm).includes(query) ||
+          normalizeName(m.fullNameEn).includes(query)
+      );
+      if (partialMatches.length === 1) {
+        matched = partialMatches[0];
+      } else if (partialMatches.length > 1) {
+        setShowSuggestions(true);
+        setErrorMsg(
+          getText(
+            lang,
+            'ተመሳሳይ ስም ያላቸው አባላት ተገኝተዋል። እባክዎ ከዝርዝሩ ውስጥ ሙሉ ስምዎን ይምረጡ።',
+            'Multiple matching names found. Please select your full name from the suggestions.'
+          )
+        );
+        return;
+      }
+    }
+
+    if (!matched) {
+      setErrorMsg(
+        getText(
+          lang,
+          'ይህ ስም በአባላት መዝገብ ውስጥ አልተገኘም። እባክዎ ትክክለኛ ሙሉ ስምዎን ያስገቡ።',
+          'Full name not found in member registry. Please check spelling and try again.'
+        )
+      );
+      return;
+    }
+
+    if (matched.accessStatus === 'suspended' || matched.locked) {
+      setErrorMsg(
+        getText(
+          lang,
+          'ይህ መለያ በሲስተም አስተዳዳሪ (ምስጋና ተስፋዬ) ታግዷል ወይም ተቆልፏል። እባክዎ የሲስተም አስተዳዳሪውን ያነጋግሩ።',
+          'This account is suspended or locked. Please contact Misgana Tesfaye (Auditor & IT System Admin).'
+        )
+      );
+      return;
+    }
+
+    if (matched.accessStatus === 'pending' || matched.approvalStatus !== 'approved') {
+      setErrorMsg(
+        getText(
+          lang,
+          'መለያዎ የዋና ሰብሳቢ ማጽደቂያ እና የሲስተም አስተዳዳሪ (ምስጋና ተስፋዬ) የመግቢያ ፈቃድ በመጠባበቅ ላይ ነው።',
+          'Your account is awaiting Chairman approval and IT System Admin (Misgana Tesfaye) access activation.'
+        )
+      );
+      return;
+    }
+
+    const validLocalPassword = await verifyPassword(
+      rawPassword,
+      matched.passwordHash
+    );
+
+    let validFirebasePassword = false;
+    if (!validLocalPassword && matched.email) {
+      try {
+        await signInWithEmailAndPassword(auth, matched.email, rawPassword);
+        validFirebasePassword = true;
+      } catch {
+        validFirebasePassword = false;
+      }
+    }
+
+    if (!validLocalPassword && !validFirebasePassword) {
+      setErrorMsg(
+        getText(
+          lang,
+          'የገባው የይለፍ ቃል ትክክል አይደለም። የመጀመሪያ ጊዜ ተጠቃሚ ከሆኑ ነባሪውን Edir@1234 ወይም ከአስተዳዳሪ የተሰጠዎትን ጊዜያዊ ቃል ይጠቀሙ።',
+          'Incorrect password. If logging in for the first time, enter Edir@1234 or the temporary password given by IT Admin.'
+        )
+      );
+      return;
+    }
+
+    const tempPwd = matched.defaultTempPassword || DEFAULT_TEMP_PASSWORD;
+    const usedDefaultTemp =
+      Boolean(matched.mustChangePassword) || rawPassword === tempPwd;
+
+    onLoginSuccess(matched, usedDefaultTemp);
+  };
+
+  useEffect(() => {
+    if (!pendingCredentials) return;
+    if (firestoreError) {
+      setPendingCredentials(null);
+      setLoading(false);
+      return;
+    }
+    if (isSyncingInitial || members.length === 0) return;
+
+    const creds = pendingCredentials;
+    setPendingCredentials(null);
+    void verifyMemberCredentials(creds.query, creds.password).finally(() => {
+      setLoading(false);
+    });
+  }, [pendingCredentials, isSyncingInitial, members, firestoreError]);
 
   const handleGoogleClick = async () => {
     setErrorMsg('');
@@ -110,7 +246,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         displayName: resolvedName,
         photoURL: resolvedPhoto,
       });
-      if (!res.ok) {
+      if (!res.ok && !res.pendingSync) {
         setInfoMsg(getText(lang, res.messageAm || '', res.messageEn || ''));
       }
     } catch (err: unknown) {
@@ -183,103 +319,46 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     setLoading(true);
     try {
-      // Exact full name match first (Amharic or English), then ID/phone/email fallback, then unique partial name match
-      let matched = members.find(
-        (m) =>
-          normalizeName(m.fullNameAm) === query ||
-          normalizeName(m.fullNameEn) === query ||
-          m.memberCode.toLowerCase() === query ||
-          m.phone.replace(/\s+/g, '') === query.replace(/\s+/g, '') ||
-          m.email.toLowerCase() === query ||
-          (m.googleEmail && m.googleEmail.toLowerCase() === query)
-      );
-
-      if (!matched) {
-        const partialMatches = members.filter(
-          (m) =>
-            normalizeName(m.fullNameAm).includes(query) ||
-            normalizeName(m.fullNameEn).includes(query)
-        );
-        if (partialMatches.length === 1) {
-          matched = partialMatches[0];
-        } else if (partialMatches.length > 1) {
-          setShowSuggestions(true);
-          setErrorMsg(
-            getText(
-              lang,
-              'ተመሳሳይ ስም ያላቸው አባላት ተገኝተዋል። እባክዎ ከዝርዝሩ ውስጥ ሙሉ ስምዎን ይምረጡ።',
-              'Multiple matching names found. Please select your full name from the suggestions.'
-            )
-          );
+      if (!auth.currentUser) {
+        try {
+          await signInAnonymously(auth);
+        } catch (anonErr: unknown) {
+          const code = (anonErr as { code?: string })?.code || '';
+          if (
+            code === 'auth/operation-not-allowed' ||
+            code === 'auth/admin-restricted-operation'
+          ) {
+            setErrorMsg(
+              getText(
+                lang,
+                'በስም እና የይለፍ ቃል ለመግባት በFirebase Console (Authentication → Sign-in method) ውስጥ Anonymous Sign-In መንቃት አለበት፤ ወይም ከታች "በGoogle ይግቡ" የሚለውን ይጠቀሙ።',
+                'Enable Anonymous Sign-In in Firebase Console (Authentication → Sign-in method) for name/password lookup, or sign in with Google below.'
+              )
+            );
+          } else {
+            setErrorMsg(
+              getText(
+                lang,
+                'ከFirebase ጋር መገናኘት አልተቻለም። እባክዎ "በGoogle ይግቡ" የሚለውን ይሞክሩ።',
+                'Unable to authenticate with Firebase. Please try "Sign in with Google".'
+              )
+            );
+          }
+          setLoading(false);
           return;
         }
-      }
-
-      if (!matched) {
-        setErrorMsg(
-          getText(
-            lang,
-            'ይህ ስም በአባላት መዝገብ ውስጥ አልተገኘም። እባክዎ ትክክለኛ ሙሉ ስምዎን ያስገቡ።',
-            'Full name not found in member registry. Please check spelling and try again.'
-          )
-        );
+        setPendingCredentials({ query, password: password.trim() });
         return;
       }
 
-      if (matched.accessStatus === 'suspended' || matched.locked) {
-        setErrorMsg(
-          getText(
-            lang,
-            'ይህ መለያ በሲስተም አስተዳዳሪ (ምስጋና ተስፋዬ) ታግዷል ወይም ተቆልፏል። እባክዎ የሲስተም አስተዳዳሪውን ያነጋግሩ።',
-            'This account is suspended or locked. Please contact Misgana Tesfaye (Auditor & IT System Admin).'
-          )
-        );
+      if (isSyncingInitial || members.length === 0) {
+        setPendingCredentials({ query, password: password.trim() });
         return;
       }
 
-      if (matched.accessStatus === 'pending' || matched.approvalStatus !== 'approved') {
-        setErrorMsg(
-          getText(
-            lang,
-            'መለያዎ የዋና ሰብሳቢ ማጽደቂያ እና የሲስተም አስተዳዳሪ (ምስጋና ተስፋዬ) የመግቢያ ፈቃድ በመጠባበቅ ላይ ነው።',
-            'Your account is awaiting Chairman approval and IT System Admin (Misgana Tesfaye) access activation.'
-          )
-        );
-        return;
-      }
-
-      const validLocalPassword = await verifyPassword(
-        password.trim(),
-        matched.passwordHash
-      );
-
-      let validFirebasePassword = false;
-      if (!validLocalPassword && matched.email) {
-        try {
-          await signInWithEmailAndPassword(auth, matched.email, password.trim());
-          validFirebasePassword = true;
-        } catch {
-          validFirebasePassword = false;
-        }
-      }
-
-      if (!validLocalPassword && !validFirebasePassword) {
-        setErrorMsg(
-          getText(
-            lang,
-            'የገባው የይለፍ ቃል ትክክል አይደለም። የመጀመሪያ ጊዜ ተጠቃሚ ከሆኑ ነባሪውን Edir@1234 ወይም ከአስተዳዳሪ የተሰጠዎትን ጊዜያዊ ቃል ይጠቀሙ።',
-            'Incorrect password. If logging in for the first time, enter Edir@1234 or the temporary password given by IT Admin.'
-          )
-        );
-        return;
-      }
-
-      const tempPwd = matched.defaultTempPassword || DEFAULT_TEMP_PASSWORD;
-      const usedDefaultTemp =
-        Boolean(matched.mustChangePassword) || password.trim() === tempPwd;
-
-      onLoginSuccess(matched, usedDefaultTemp);
-    } finally {
+      await verifyMemberCredentials(query, password.trim());
+      setLoading(false);
+    } catch {
       setLoading(false);
     }
   };
@@ -355,12 +434,75 @@ export const LoginView: React.FC<LoginViewProps> = ({
             )}
 
             {firestoreError && (
-              <div className="mb-4 p-3 text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded-xl">
-                {getText(
-                  lang,
-                  `የFirestore ግንኙነት ስህተት: ${firestoreError}`,
-                  `Firestore connection error: ${firestoreError}`
+              <div className="mb-4 p-3.5 text-xs text-amber-950 bg-amber-50 border border-amber-300 rounded-xl space-y-2">
+                <div className="font-bold">
+                  {getText(
+                    lang,
+                    `የFirestore ግንኙነት ስህተት: ${firestoreError}`,
+                    `Firestore connection error: ${firestoreError}`
+                  )}
+                </div>
+                {firestoreError.toLowerCase().includes('permission') && (
+                  <>
+                    <p className="text-[11px] text-amber-900 leading-relaxed">
+                      {getText(
+                        lang,
+                        'በFirebase Console (performance-tracker-fcd90 → Firestore Database → Rules) ውስጥ ከታች ያለውን ህግ አስገብተው Publish ይጫኑ፦',
+                        'Open Firebase Console (performance-tracker-fcd90 → Firestore Database → Rules), paste these rules, and click Publish:'
+                      )}
+                    </p>
+                    <pre className="p-2 rounded-lg bg-white/90 border border-amber-200 text-[10px] font-mono text-slate-800 overflow-x-auto select-all">
+                      {SUGGESTED_FIRESTORE_RULES}
+                    </pre>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <a
+                        href="https://console.firebase.google.com/project/performance-tracker-fcd90/firestore/databases/-default-/rules"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1.5 rounded-lg bg-[#D97706] hover:bg-[#B45309] text-white text-[11px] font-semibold"
+                      >
+                        {getText(lang, 'Firebase Rules ክፈት ↗', 'Open Firebase Rules ↗')}
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(SUGGESTED_FIRESTORE_RULES);
+                          setCopiedRules(true);
+                          setTimeout(() => setCopiedRules(false), 2000);
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#064E3B] text-white text-[11px] font-semibold cursor-pointer"
+                      >
+                        {copiedRules
+                          ? getText(lang, 'ተቀድቷል ✓', 'Copied ✓')
+                          : getText(lang, 'ህጉን ቅዳ (Copy)', 'Copy Rules')}
+                      </button>
+                      {onRetrySync && (
+                        <button
+                          type="button"
+                          onClick={onRetrySync}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-200 hover:bg-amber-300 text-amber-950 text-[11px] font-semibold cursor-pointer"
+                        >
+                          {getText(lang, 'እንደገና ሞክር', 'Retry')}
+                        </button>
+                      )}
+                      {onResetAuth && (
+                        <button
+                          type="button"
+                          onClick={onResetAuth}
+                          className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-white text-amber-900 text-[11px] font-semibold cursor-pointer"
+                        >
+                          {getText(lang, 'መለያ ቀይር', 'Sign Out')}
+                        </button>
+                      )}
+                    </div>
+                  </>
                 )}
+              </div>
+            )}
+
+            {googleAuthNotice && !infoMsg && (
+              <div className="mb-4 p-3 text-xs text-slate-900 bg-[#F59E0B]/15 border border-[#D97706]/40 rounded-xl">
+                {googleAuthNotice}
               </div>
             )}
 

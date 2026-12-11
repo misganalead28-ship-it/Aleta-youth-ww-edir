@@ -353,8 +353,12 @@ export async function testFirebaseConnection(): Promise<{
     await getDocFromServer(doc(db, 'test', 'connection'));
     return { connected: true };
   } catch (err) {
-    const msg = logFirestoreError(err, OperationType.GET, 'test/connection');
-    return { connected: false, error: msg };
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.', msg);
+      return { connected: false, error: msg };
+    }
+    return { connected: true };
   }
 }
 
@@ -362,6 +366,7 @@ export async function seedFirestoreIfEmpty(): Promise<{
   connected: boolean;
   error?: string;
 }> {
+  let currentOp: OperationType = OperationType.GET;
   try {
     const metaRef = doc(db, 'settings', 'systemMeta');
     const metaSnap = await getDoc(metaRef);
@@ -441,6 +446,7 @@ export async function seedFirestoreIfEmpty(): Promise<{
           lockedAt: new Date().toISOString(),
         })
       );
+      currentOp = OperationType.WRITE;
       await commitBatchOps(ops);
     } else {
       const purgeOps: ((batch: ReturnType<typeof writeBatch>) => void)[] = [];
@@ -486,12 +492,13 @@ export async function seedFirestoreIfEmpty(): Promise<{
       }
 
       if (purgeOps.length > 0) {
+        currentOp = OperationType.WRITE;
         await commitBatchOps(purgeOps);
       }
     }
     return { connected: true };
   } catch (err) {
-    const msg = logFirestoreError(err, OperationType.WRITE, 'settings/systemMeta');
+    const msg = logFirestoreError(err, currentOp, 'settings/systemMeta');
     return { connected: false, error: msg };
   }
 }
