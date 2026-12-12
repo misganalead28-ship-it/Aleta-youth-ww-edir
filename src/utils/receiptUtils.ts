@@ -538,22 +538,41 @@ export function checkReceiptFieldsConsistency(params: {
 
     const hasPayeeLetters = /[\p{L}]{2,}/u.test(rawPayeeName);
     const payeeTokens = new Set(payeeNorm.split(' ').filter((w) => w.length >= 2));
-    const hasEdirWord = ['edir', 'iddir', 'እድር', 'ዕድር'].some((w) =>
+    const hasEdirWord = ['edir', 'iddir', 'meredaja', 'meredaj', 'እድር', 'ዕድር', 'መረዳጃ'].some((w) =>
       payeeNorm.includes(w)
     );
-    const hasOrgContextWord = [
-      'aleta',
-      'wondo',
+    const hasLocationWord = ['aleta', 'yealeta', 'wondo', 'አለታ', 'ወንዶ'].some((w) =>
+      payeeNorm.includes(w)
+    );
+    const hasOrgNameToken = [
+      'wotatoch',
+      'wetatoch',
+      'behulu',
+      'bota',
+      'meredaja',
+      'meredaj',
       'youth',
       'youths',
       'mutual',
       'aid',
       'yma',
-      'አለታ',
-      'ወንዶ',
+      'edir',
+      'iddir',
       'ወጣቶች',
+      'በሁሉ',
+      'ቦታ',
       'መረዳጃ',
+      'እድር',
+      'ዕድር',
     ].some((w) => payeeNorm.includes(w));
+
+    const hasTranslitEdirMatch =
+      (hasLocationWord && hasOrgNameToken) ||
+      payeeNorm.includes('wotatoch behulu') ||
+      payeeNorm.includes('wetatoch behulu') ||
+      payeeNorm.includes('behulu bota');
+
+    const hasOrgContextWord = hasLocationWord || hasOrgNameToken;
 
     const expectedTokens = Array.from(
       new Set(
@@ -565,7 +584,7 @@ export function checkReceiptFieldsConsistency(params: {
     const matchedExpectedTokens = expectedTokens.filter(
       (tok) => payeeTokens.has(tok) || payeeNorm.includes(tok)
     );
-    const locationOnlyWords = new Set(['aleta', 'wondo', 'አለታ', 'ወንዶ']);
+    const locationOnlyWords = new Set(['aleta', 'yealeta', 'wondo', 'አለታ', 'ወንዶ']);
     const hasNonLocationMatchedToken = matchedExpectedTokens.some(
       (tok) => !locationOnlyWords.has(tok)
     );
@@ -577,7 +596,8 @@ export function checkReceiptFieldsConsistency(params: {
           (matchedExpectedTokens.length >= 3 ||
             (matchedExpectedTokens.length >= 2 && hasNonLocationMatchedToken));
 
-    const nameMatchesEdir = (hasEdirWord && hasOrgContextWord) || strongExpectedMatch;
+    const nameMatchesEdir =
+      (hasEdirWord && hasOrgContextWord) || hasTranslitEdirMatch || strongExpectedMatch;
 
     if (hasPayeeLetters) {
       // Paid To name is present: reading the Edir's name is sufficient (even without account number);
