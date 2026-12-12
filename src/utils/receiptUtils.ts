@@ -1,5 +1,5 @@
 import jsQR from 'jsqr';
-import { PaymentReceipt, ReceiptAttachmentItem } from '../types';
+import { EdirState, PaymentReceipt, ReceiptAttachmentItem } from '../types';
 
 export interface ReceiptExtractionResult {
   ok: boolean;
@@ -462,6 +462,30 @@ export function validateReceiptsCommissionRule(
   };
 }
 
+function doesAccountMatchTarget(rawAcct: string, targetDigits: string): boolean {
+  const trimmed = rawAcct.trim().replace(/[\s-]+/g, '');
+  if (!trimmed || !targetDigits) return false;
+  const masked = trimmed.match(/^(\d{2,6})[*xX#•]+(\d{3,6})$/);
+  if (masked) {
+    return targetDigits.startsWith(masked[1]) && targetDigits.endsWith(masked[2]);
+  }
+  const cleanDigits = trimmed.replace(/\D+/g, '');
+  if (cleanDigits.length < 4) return false;
+  if (cleanDigits.length >= 8) {
+    return targetDigits === cleanDigits || targetDigits.endsWith(cleanDigits);
+  }
+  return targetDigits.endsWith(cleanDigits);
+}
+
+function extractEmbeddedAccountCandidates(text: string): string[] {
+  const candidates: string[] = [];
+  const maskedMatches = text.match(/\b\d{2,6}[*xX#•]+\d{3,6}\b/g) || [];
+  candidates.push(...maskedMatches);
+  const longDigitMatches = text.match(/\b\d{8,16}\b/g) || [];
+  candidates.push(...longDigitMatches);
+  return candidates;
+}
+
 export function checkReceiptFieldsConsistency(params: {
   payerName?: string;
   payeeName?: string;
@@ -488,35 +512,71 @@ export function checkReceiptFieldsConsistency(params: {
 
   let payeeMatchesEdir: boolean | null = null;
   if (hasPayeeName) {
-    const payeeNorm = normalizeReceiptName(params.payeeName || '');
+    const rawPayeeName = (params.payeeName || '').trim();
+    const payeeNorm = normalizeReceiptName(rawPayeeName);
     const rawAcct = (params.payeeAccountNumber || '').trim();
-    const payeeDigits = rawAcct.replace(/\D+/g, '');
-    const trailingDigits = rawAcct.match(/(\d{4,})$/)?.[1] || payeeDigits;
     const cbeDigits = (params.expectedCbeAccount || '1000772333898').replace(/\D+/g, '');
     const coopDigits = (params.expectedCoopAccount || '1062700129895').replace(/\D+/g, '');
-    const accountMatches =
-      trailingDigits.length >= 4 &&
-      (cbeDigits.endsWith(trailingDigits) ||
-        coopDigits.endsWith(trailingDigits) ||
-        payeeDigits === cbeDigits ||
-        payeeDigits === coopDigits);
 
-    const expectedKeywords = [
-      'aleta',
-      'wondo',
-      'edir',
-      'iddir',
-      'mutual',
-      'youth',
-      'አለታ',
-      'ወንዶ',
-      'እድር',
-      'ዕድር',
-      'ወጣቶች',
-      ...normalizeReceiptName(params.expectedPayeeName || '').split(' ').filter((w) => w.length >= 3),
-    ];
-    const nameMatches = expectedKeywords.some((kw) => payeeNorm.includes(kw));
-    payeeMatchesEdir = accountMatches || nameMatches;
+    const explicitAcctDigits = rawAcct.replace(/\D+/g, '');
+    const hasExplicitAcct = explicitAcctDigits.length >= 4;
+    const embeddedAccts = extractEmbeddedAccountCandidates(rawPayeeName);
+
+    const anyAcctMatches =
+      (hasExplicitAcct &&
+        (doesAccountMatchTarget(rawAcct, cbeDigits) ||
+          doesAccountMatchTarget(rawAcct, coopDigits))) ||
+      embeddedAccts.some(
+        (cand) =>
+          doesAccountMatchTarget(cand, cbeDigits) ||
+          doesAccountMatchTarget(cand, coopDigits)
+      );
+
+    if (hasExplicitAcct || embeddedAccts.length > 0) {
+      // If a destination account number was extracted, it MUST match Edir's official CBE or Coop account;
+      // name similarities cannot override a different bank account number.
+      payeeMatchesEdir = anyAcctMatches;
+    } else {
+      const payeeTokens = new Set(payeeNorm.split(' ').filter((w) => w.length >= 2));
+      const hasEdirWord = ['edir', 'iddir', 'እድር', 'ዕድር'].some((w) =>
+        payeeNorm.includes(w)
+      );
+      const hasOrgContextWord = [
+        'aleta',
+        'wondo',
+        'youth',
+        'mutual',
+        'aid',
+        'አለታ',
+        'ወንዶ',
+        'ወጣቶች',
+        'መረዳጃ',
+      ].some((w) => payeeNorm.includes(w));
+
+      const expectedTokens = Array.from(
+        new Set(
+          normalizeReceiptName(params.expectedPayeeName || '')
+            .split(' ')
+            .filter((w) => w.length >= 3)
+        )
+      );
+      const matchedExpectedTokens = expectedTokens.filter(
+        (tok) => payeeTokens.has(tok) || payeeNorm.includes(tok)
+      );
+      const locationOnlyWords = new Set(['aleta', 'wondo', 'አለታ', 'ወንዶ']);
+      const hasNonLocationMatchedToken = matchedExpectedTokens.some(
+        (tok) => !locationOnlyWords.has(tok)
+      );
+
+      const strongExpectedMatch =
+        expectedTokens.length === 1
+          ? matchedExpectedTokens.length === 1
+          : expectedTokens.length >= 2 &&
+            (matchedExpectedTokens.length >= 3 ||
+              (matchedExpectedTokens.length >= 2 && hasNonLocationMatchedToken));
+
+      payeeMatchesEdir = (hasEdirWord && hasOrgContextWord) || strongExpectedMatch;
+    }
   }
 
   let amountMatchesSelected: boolean | null = null;
@@ -722,6 +782,99 @@ export function verifyReceiptAttachment(params: {
     overallStatus: hasError ? 'error' : hasWarning ? 'warning' : 'verified',
     issuesAm,
     issuesEn,
+  };
+}
+
+export interface PaidToAuthorizationCheck {
+  canAuthorize: boolean;
+  hasMismatch: boolean;
+  hasMissing: boolean;
+  mismatchedValues: string[];
+  reasonAm: string;
+  reasonEn: string;
+}
+
+export function evaluateReceiptPaidToAuthorization(
+  receipt: PaymentReceipt,
+  state: EdirState
+): PaidToAuthorizationCheck {
+  const expectedPayeeName =
+    state.billingConfig?.cbeAccountName || 'Aleta Wondo Youth Mutual Aid Edir';
+  const expectedCbeAccount =
+    state.billingConfig?.cbeAccountNumber || '1000772333898';
+  const expectedCoopAccount =
+    state.billingConfig?.coopAccountNumber || '1062700129895';
+
+  const attachments = getReceiptAttachments(receipt);
+  const targets =
+    attachments.length > 0
+      ? attachments
+      : [
+          {
+            extractedTransactionId: receipt.extractedTransactionId,
+            extractedReferenceNumber: receipt.extractedReferenceNumber,
+            referenceNumber: receipt.referenceNumber,
+            extractedPayerName: receipt.extractedPayerName,
+            extractedPayeeName: receipt.extractedPayeeName,
+            extractedPayeeAccount: receipt.extractedPayeeAccount,
+            paymentDate: receipt.paymentDate,
+            extractedPaymentDate: receipt.extractedPaymentDate,
+            receiptTotalAmount: receipt.receiptTotalAmount ?? receipt.extractedAmount,
+          },
+        ];
+
+  const results = targets.map((att) =>
+    verifyReceiptAttachment({
+      attachment: att,
+      memberNameAm: receipt.memberNameAm,
+      memberNameEn: receipt.memberNameEn,
+      expectedPayeeName,
+      expectedCbeAccount,
+      expectedCoopAccount,
+    })
+  );
+
+  const mismatchedValues = targets
+    .filter((_, idx) => results[idx]?.paidToStatus === 'mismatch')
+    .map((att) => att.extractedPayeeName || att.extractedPayeeAccount || '')
+    .filter(Boolean);
+
+  const hasMismatch = results.some((r) => r.paidToStatus === 'mismatch');
+  const hasMissing = results.some((r) => r.paidToStatus === 'missing');
+  const canAuthorize = results.length > 0 && !hasMismatch && !hasMissing;
+
+  if (hasMismatch) {
+    const label = mismatchedValues.length > 0 ? ` (${mismatchedValues.join(', ')})` : '';
+    return {
+      canAuthorize: false,
+      hasMismatch: true,
+      hasMissing,
+      mismatchedValues,
+      reasonAm: `ተከፋይ (Paid To)${label} የዕድሩ የባንክ ሂሳብ አይደለም! የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ሊጸድቅ አይችልም — እባክዎ ደረሰኙን ውድቅ (Reject) ያድርጉ።`,
+      reasonEn: `Paid To${label} is NOT the Edir bank account! Matching the amount alone cannot authorize this transaction — please Reject this receipt.`,
+    };
+  }
+
+  if (hasMissing) {
+    return {
+      canAuthorize: false,
+      hasMismatch: false,
+      hasMissing: true,
+      mismatchedValues: [],
+      reasonAm:
+        'ተከፋይ (Paid To) በዕድሩ ሂሳብ መግባቱ ገና አልተረጋገጠም። የገንዘብ መጠን ብቻ ስለተመሳሰለ ሊጸድቅ አይችልም — መጀመሪያ «በHD አንብብ እና አረጋግጥ» ይጫኑ ወይም ውድቅ ያድርጉ።',
+      reasonEn:
+        'Paid To has not been verified as the Edir bank account. Matching the amount alone cannot authorize this transaction — run "HD Scan & Verify" first or Reject.',
+    };
+  }
+
+  return {
+    canAuthorize,
+    hasMismatch: false,
+    hasMissing: false,
+    mismatchedValues: [],
+    reasonAm: '',
+    reasonEn: '',
   };
 }
 

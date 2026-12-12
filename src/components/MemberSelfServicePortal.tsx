@@ -433,7 +433,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
         extractedTransactionId: att.extractedTxId,
         extractedReferenceNumber: att.extractedRefNo,
         payerName: att.payerNameInput.trim() || att.extractedName,
-        payeeName: att.payeeNameInput.trim() || att.extractedPayeeName,
+        payeeName: att.extractedPayeeName || att.payeeNameInput.trim(),
         paymentDate: att.extractedPaymentDate || att.payDate,
         amount: att.receiptTotalAmount ?? att.transferredAmount ?? computedPayAmount,
       });
@@ -450,7 +450,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
         extractedTransactionId: att.extractedTxId,
         extractedReferenceNumber: att.extractedRefNo,
         extractedPayerName: att.payerNameInput.trim() || att.extractedName,
-        extractedPayeeName: att.payeeNameInput.trim() || att.extractedPayeeName,
+        extractedPayeeName: att.extractedPayeeName,
         extractedPayeeAccount: att.extractedPayeeAccount,
         paymentDate: att.payDate,
         extractedPaymentDate: att.extractedPaymentDate,
@@ -467,6 +467,12 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
 
   const hasPaidToMismatch = liveReceiptVerifications.some(
     (v) => v.paidToStatus === 'mismatch'
+  );
+  const hasUnverifiedPaidTo = attachedReceipts.some(
+    (att, idx) =>
+      Boolean(att.dataUrl) &&
+      !att.extracting &&
+      liveReceiptVerifications[idx]?.paidToStatus !== 'matched'
   );
 
   const commissionValidation = validateReceiptsCommissionRule(
@@ -1021,8 +1027,19 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       setPayError(
         getText(
           lang,
-          'የተከፋይ (Paid To) ስም ወይም አካውንት ከዕድሩ አካውንት ጋር አይዛመድም። እባክዎ ትክክለኛውን የዕድር ደረሰኝ ያያይዙ ወይም በHD በድጋሚ ያንብቡ።',
-          'Paid To account/name on the receipt does not match the Edir bank account. Please attach a valid Edir receipt or re-scan in HD.'
+          'ተከፋይ (Paid To) የዕድሩ የባንክ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም።',
+          'Receipt rejected: Paid To is not the Edir bank account. Matching the amount alone cannot let the transaction pass.'
+        )
+      );
+      return;
+    }
+
+    if (hasUnverifiedPaidTo) {
+      setPayError(
+        getText(
+          lang,
+          'ተከፋይ (Paid To) የዕድሩ የባንክ ሂሳብ መሆኑ በHD ንባብ አልተረጋገጠም — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም። እባክዎ «በHD በድጋሚ አንብብ» ይጫኑ ወይም ግልጽ የዕድር ደረሰኝ ያያይዙ።',
+          'Paid To has not been verified as the Edir bank account — matching the amount alone cannot let the transaction pass. Click "Re-read in HD" or attach a clear Edir receipt.'
         )
       );
       return;
@@ -1069,7 +1086,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       extractedTransactionId: att.extractedTxId,
       extractedReferenceNumber: att.extractedRefNo,
       extractedPayerName: att.payerNameInput.trim() || att.extractedName,
-      extractedPayeeName: att.payeeNameInput.trim() || att.extractedPayeeName,
+      extractedPayeeName: att.extractedPayeeName,
       extractedPayeeAccount: att.extractedPayeeAccount,
       extractedPaymentDate: att.extractedPaymentDate,
     }));
@@ -2328,7 +2345,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                                   {getText(lang, 'ተከፋይ (Paid To)', 'Paid To')}
                                 </span>
                                 <span className="font-semibold text-slate-900 truncate block">
-                                  {att.payeeNameInput.trim() ||
+                                  {att.extractedPayeeName ||
                                     att.extractedPayeeAccount ||
                                     '-'}
                                 </span>
@@ -2513,24 +2530,13 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                             </div>
                             <div>
                               <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
-                                {getText(lang, 'ተከፋይ (Paid To)', 'Paid To')}
+                                {getText(lang, 'ተከፋይ (በHD የተነበበ)', 'Paid To (HD Scanned)')}
                               </label>
-                              <input
-                                type="text"
-                                value={att.payeeNameInput}
-                                onChange={(e) => {
-                                  setPayError('');
-                                  setAttachedReceipts((prev) =>
-                                    prev.map((d) =>
-                                      d.id === att.id
-                                        ? { ...d, payeeNameInput: e.target.value }
-                                        : d
-                                    )
-                                  );
-                                }}
-                                placeholder={cbeAccountName}
-                                className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
-                              />
+                              <div className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-100 text-slate-700 truncate">
+                                {att.extractedPayeeName ||
+                                  att.extractedPayeeAccount ||
+                                  getText(lang, 'በHD አልተነበበም', 'Not scanned yet')}
+                              </div>
                             </div>
                           </div>
                         )}
@@ -2565,15 +2571,21 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                   </div>
                 )}
 
-                {attachedReceipts.length > 0 && hasPaidToMismatch && (
+                {attachedReceipts.length > 0 && (hasPaidToMismatch || (!anyExtracting && hasUnverifiedPaidTo)) && (
                   <div className="p-3 bg-red-50 border border-red-300 rounded-lg text-xs text-red-800 font-bold flex items-center gap-2">
                     <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
                     <span>
-                      {getText(
-                        lang,
-                        'የተከፋይ (Paid To) ስም ወይም አካውንት ከዕድሩ የባንክ አካውንት ጋር አይዛመድም።',
-                        'Paid To account/name does not match the official Edir bank account.'
-                      )}
+                      {hasPaidToMismatch
+                        ? getText(
+                            lang,
+                            'ተከፋይ (Paid To) የዕድሩ የባንክ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም።',
+                            'Receipt rejected: Paid To is NOT the Edir bank account. Matching the amount alone cannot let this transaction pass.'
+                          )
+                        : getText(
+                            lang,
+                            'ተከፋይ (Paid To) በዕድሩ ሂሳብ መግባቱ ገና አልተረጋገጠም — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም። እባክዎ «በHD በድጋሚ አንብብ» ይጫኑ።',
+                            'Paid To has not been verified as the Edir bank account — matching the amount alone cannot pass. Click "Re-read in HD" or attach a clear Edir receipt.'
+                          )}
                     </span>
                   </div>
                 )}
@@ -2601,6 +2613,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                       anyExtracting ||
                       liveDuplicate.isDuplicate ||
                       hasPaidToMismatch ||
+                      hasUnverifiedPaidTo ||
                       !commissionValidation.ok
                     }
                     className="inline-flex items-center justify-center gap-2 px-6 py-2.5 bg-[#064E3B] hover:bg-[#047857] text-white text-sm font-bold rounded-lg cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"

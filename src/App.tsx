@@ -100,9 +100,11 @@ import {
   showBrowserPushNotification,
 } from './utils/pushNotifications';
 import {
+  evaluateReceiptPaidToAuthorization,
   findDuplicateReceipt,
   normalizeTransactionId,
   validateReceiptsCommissionRule,
+  verifyReceiptAttachment,
 } from './utils/receiptUtils';
 import { GoogleAuthPayload, LoginView } from './components/LoginView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
@@ -571,6 +573,61 @@ export default function App() {
     payload: Omit<PaymentReceipt, 'id' | 'status' | 'submittedAt'>
   ): { ok: boolean; errorAm?: string; errorEn?: string } => {
     const attachments = payload.attachments || [];
+
+    const expectedPayeeName =
+      state.billingConfig?.cbeAccountName || 'Aleta Wondo Youth Mutual Aid Edir';
+    const expectedCbeAccount =
+      state.billingConfig?.cbeAccountNumber || '1000772333898';
+    const expectedCoopAccount =
+      state.billingConfig?.coopAccountNumber || '1062700129895';
+
+    // Strictly reject receipts where Paid To is not verified as the Edir bank account
+    const paidToTargets =
+      attachments.length > 0
+        ? attachments
+        : [
+            {
+              fileHash: payload.fileHash,
+              referenceNumber: payload.referenceNumber,
+              extractedTransactionId: payload.extractedTransactionId,
+              extractedReferenceNumber: payload.extractedReferenceNumber,
+              extractedPayerName: payload.extractedPayerName,
+              extractedPayeeName: payload.extractedPayeeName,
+              extractedPayeeAccount: payload.extractedPayeeAccount,
+              paymentDate: payload.paymentDate,
+              extractedPaymentDate: payload.extractedPaymentDate,
+              receiptTotalAmount: payload.receiptTotalAmount ?? payload.extractedAmount,
+            },
+          ];
+
+    for (const att of paidToTargets) {
+      const paidToVer = verifyReceiptAttachment({
+        attachment: att,
+        memberNameAm: payload.memberNameAm,
+        memberNameEn: payload.memberNameEn,
+        expectedPayeeName,
+        expectedCbeAccount,
+        expectedCoopAccount,
+      });
+      if (paidToVer.paidToStatus === 'mismatch') {
+        return {
+          ok: false,
+          errorAm:
+            'ተከፋይ (Paid To) የዕድሩ የባንክ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም።',
+          errorEn:
+            'Receipt rejected: Paid To is NOT the Edir bank account. Matching the amount alone cannot let this transaction pass.',
+        };
+      }
+      if (paidToVer.paidToStatus !== 'matched') {
+        return {
+          ok: false,
+          errorAm:
+            'ተከፋይ (Paid To) በዕድሩ የባንክ ሂሳብ መግባቱ አልተረጋገጠም — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም።',
+          errorEn:
+            'Receipt blocked: Paid To has not been verified as the Edir bank account. Matching the amount alone cannot let this transaction pass.',
+        };
+      }
+    }
 
     // Validate bank commission difference rule on submitted attachments vs Edir payment amount
     if (attachments.length > 0) {
@@ -1269,6 +1326,14 @@ export default function App() {
     const isVc = currentUser?.role === 'vice_chairman';
     const target = state.paymentReceipts.find((r) => r.id === receiptId);
     if (!target) return;
+
+    if (decision === 'verified') {
+      const paidToAuth = evaluateReceiptPaidToAuthorization(target, state);
+      if (!paidToAuth.canAuthorize) {
+        reportSyncError(lang === 'am' ? paidToAuth.reasonAm : paidToAuth.reasonEn);
+        return;
+      }
+    }
 
     const batch = writeBatch(db);
     batch.update(

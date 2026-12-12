@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   Banknote,
   BellRing,
   CheckCircle2,
@@ -26,7 +27,7 @@ import {
 } from '../types';
 import { COPY, formatETB, formatReceiptTypeSummary, getText } from '../i18n';
 import { computeTreasurySummary } from '../utils/billing';
-import { getReceiptAttachments } from '../utils/receiptUtils';
+import { evaluateReceiptPaidToAuthorization, getReceiptAttachments } from '../utils/receiptUtils';
 import { ContributionBulkGrid } from './ContributionBulkGrid';
 import { EditMemberModal } from './EditMemberModal';
 import { ReceiptAttachmentsViewer } from './ReceiptAttachmentsViewer';
@@ -469,7 +470,9 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                 </p>
               )}
 
-              {openSingleReceipt && pendingReceipts[0] && (
+              {openSingleReceipt && pendingReceipts[0] && (() => {
+                const singlePaidToAuth = evaluateReceiptPaidToAuthorization(pendingReceipts[0], state);
+                return (
                 <div className="p-5 border border-[#064E3B]/20 rounded-xl space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div>
@@ -494,7 +497,9 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                     <div className="flex gap-2 shrink-0">
                       <button
                         type="button"
+                        disabled={!singlePaidToAuth.canAuthorize}
                         onClick={() => {
+                          if (!singlePaidToAuth.canAuthorize) return;
                           onVerifyReceipt(pendingReceipts[0].id, 'verified');
                           setFeedback(
                             getText(
@@ -504,7 +509,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                             )
                           );
                         }}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer"
+                        className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-bold rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>{getText(lang, 'አረጋግጥ እና ፍቀድ', 'Verify & Authorize')}</span>
@@ -512,7 +517,13 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          onVerifyReceipt(pendingReceipts[0].id, 'rejected');
+                          onVerifyReceipt(
+                            pendingReceipts[0].id,
+                            'rejected',
+                            singlePaidToAuth.hasMismatch
+                              ? getText(lang, singlePaidToAuth.reasonAm, singlePaidToAuth.reasonEn)
+                              : undefined
+                          );
                           setFeedback(
                             getText(
                               lang,
@@ -528,6 +539,12 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                       </button>
                     </div>
                   </div>
+                  {!singlePaidToAuth.canAuthorize && (
+                    <div className="p-3 bg-red-50 border border-red-300 rounded-lg text-xs text-red-800 font-bold flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+                      <span>{getText(lang, singlePaidToAuth.reasonAm, singlePaidToAuth.reasonEn)}</span>
+                    </div>
+                  )}
                   <ReceiptAttachmentsViewer
                     lang={lang}
                     receipt={pendingReceipts[0]}
@@ -535,7 +552,8 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                     onUpdateReceiptExtraction={onUpdateReceiptExtraction}
                   />
                 </div>
-              )}
+                );
+              })()}
 
               {(showReceiptsList || receiptSearch.trim().length > 0) && (
                 <div className="divide-y divide-slate-100 pt-2">
@@ -545,6 +563,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                     searchedReceipts.map((r) => {
                       const attCount = getReceiptAttachments(r).length;
                       const isExpanded = expandedListReceiptId === r.id;
+                      const rowPaidToAuth = evaluateReceiptPaidToAuthorization(r, state);
                       return (
                         <div key={r.id} className="py-3 space-y-3">
                           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -588,7 +607,9 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                               </button>
                               <button
                                 type="button"
+                                disabled={!rowPaidToAuth.canAuthorize}
                                 onClick={() => {
+                                  if (!rowPaidToAuth.canAuthorize) return;
                                   onVerifyReceipt(r.id, 'verified');
                                   setExpandedListReceiptId(null);
                                   setFeedback(
@@ -599,14 +620,20 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                                     )
                                   );
                                 }}
-                                className="px-3.5 py-1.5 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-semibold rounded-lg cursor-pointer"
+                                className="px-3.5 py-1.5 bg-[#064E3B] hover:bg-[#047857] text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 {getText(lang, 'አረጋግጥ እና ፍቀድ', 'Verify & Authorize')}
                               </button>
                               <button
                                 type="button"
                                 onClick={() => {
-                                  onVerifyReceipt(r.id, 'rejected');
+                                  onVerifyReceipt(
+                                    r.id,
+                                    'rejected',
+                                    rowPaidToAuth.hasMismatch
+                                      ? getText(lang, rowPaidToAuth.reasonAm, rowPaidToAuth.reasonEn)
+                                      : undefined
+                                  );
                                   setExpandedListReceiptId(null);
                                   setFeedback(
                                     getText(
@@ -622,6 +649,12 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                               </button>
                             </div>
                           </div>
+                          {!rowPaidToAuth.canAuthorize && (
+                            <div className="p-2.5 bg-red-50 border border-red-300 rounded-lg text-[11px] text-red-800 font-bold flex items-center gap-2">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-red-600" />
+                              <span>{getText(lang, rowPaidToAuth.reasonAm, rowPaidToAuth.reasonEn)}</span>
+                            </div>
+                          )}
                           {isExpanded && (
                             <div className="p-3.5 bg-slate-50/70 border border-slate-200 rounded-xl">
                               <ReceiptAttachmentsViewer
