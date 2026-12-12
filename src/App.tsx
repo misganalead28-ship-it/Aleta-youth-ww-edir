@@ -1318,8 +1318,19 @@ export default function App() {
     decision: 'verified' | 'rejected',
     note?: string
   ) => {
+    if (currentUser?.role !== 'vice_chairman') {
+      reportSyncError(
+        getText(
+          lang,
+          'የክፍያ ደረሰኝ ማረጋገጥ እና ማፅደቅ የሚችለው ምክትል ሰብሳቢ ብቻ ነው።',
+          'Only the Vice Chairman is authorized to verify and approve payment receipts.'
+        )
+      );
+      return;
+    }
+
     const today = new Date().toISOString().slice(0, 10);
-    const isVc = currentUser?.role === 'vice_chairman';
+    const isVc = true;
     const target = state.paymentReceipts.find((r) => r.id === receiptId);
     if (!target) return;
 
@@ -2864,8 +2875,6 @@ export default function App() {
             lang={lang}
             currentUser={currentUser}
             state={state}
-            onVerifyReceipt={handleVerifyReceipt}
-            onUpdateReceiptExtraction={handleUpdateReceiptExtraction}
             onCreateSpecialContribution={handleCreateSpecialContribution}
             onCreateDisbursement={handleCreateDisbursement}
             onExecuteDisbursement={handleExecuteDisbursement}
