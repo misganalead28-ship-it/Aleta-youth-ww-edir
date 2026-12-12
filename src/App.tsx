@@ -612,8 +612,8 @@ export default function App() {
       if (paidToVer.paidToStatus === 'mismatch') {
         return {
           ok: false,
-          errorAm: 'ተከፋይ የዕድሩ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል።',
-          errorEn: 'Rejected: Paid To is not the Edir account.',
+          errorAm: 'የተሳሳተ ደረሰኝ — ተከፋይ የዕድሩ ስም አይደለም።',
+          errorEn: 'Wrong receipt — Paid To is not the Edir name.',
         };
       }
       if (paidToVer.paidToStatus !== 'matched') {

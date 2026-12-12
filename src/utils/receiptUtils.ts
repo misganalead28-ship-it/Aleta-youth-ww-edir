@@ -536,50 +536,57 @@ export function checkReceiptFieldsConsistency(params: {
           doesAccountMatchTarget(cand, coopDigits)
       );
 
-    if (hasExplicitAcct || embeddedAccts.length > 0) {
-      // If a destination account number was extracted, it MUST match Edir's official CBE or Coop account;
-      // name similarities cannot override a different bank account number.
+    const hasPayeeLetters = /[\p{L}]{2,}/u.test(rawPayeeName);
+    const payeeTokens = new Set(payeeNorm.split(' ').filter((w) => w.length >= 2));
+    const hasEdirWord = ['edir', 'iddir', 'እድር', 'ዕድር'].some((w) =>
+      payeeNorm.includes(w)
+    );
+    const hasOrgContextWord = [
+      'aleta',
+      'wondo',
+      'youth',
+      'youths',
+      'mutual',
+      'aid',
+      'yma',
+      'አለታ',
+      'ወንዶ',
+      'ወጣቶች',
+      'መረዳጃ',
+    ].some((w) => payeeNorm.includes(w));
+
+    const expectedTokens = Array.from(
+      new Set(
+        normalizeReceiptName(params.expectedPayeeName || '')
+          .split(' ')
+          .filter((w) => w.length >= 3)
+      )
+    );
+    const matchedExpectedTokens = expectedTokens.filter(
+      (tok) => payeeTokens.has(tok) || payeeNorm.includes(tok)
+    );
+    const locationOnlyWords = new Set(['aleta', 'wondo', 'አለታ', 'ወንዶ']);
+    const hasNonLocationMatchedToken = matchedExpectedTokens.some(
+      (tok) => !locationOnlyWords.has(tok)
+    );
+
+    const strongExpectedMatch =
+      expectedTokens.length === 1
+        ? matchedExpectedTokens.length === 1
+        : expectedTokens.length >= 2 &&
+          (matchedExpectedTokens.length >= 3 ||
+            (matchedExpectedTokens.length >= 2 && hasNonLocationMatchedToken));
+
+    const nameMatchesEdir = (hasEdirWord && hasOrgContextWord) || strongExpectedMatch;
+
+    if (hasPayeeLetters) {
+      // Paid To name is present: reading the Edir's name is sufficient (even without account number);
+      // if Paid To is another name, reject immediately as a wrong receipt.
+      payeeMatchesEdir = nameMatchesEdir;
+    } else if (hasExplicitAcct || embeddedAccts.length > 0) {
       payeeMatchesEdir = anyAcctMatches;
     } else {
-      const payeeTokens = new Set(payeeNorm.split(' ').filter((w) => w.length >= 2));
-      const hasEdirWord = ['edir', 'iddir', 'እድር', 'ዕድር'].some((w) =>
-        payeeNorm.includes(w)
-      );
-      const hasOrgContextWord = [
-        'aleta',
-        'wondo',
-        'youth',
-        'mutual',
-        'aid',
-        'አለታ',
-        'ወንዶ',
-        'ወጣቶች',
-        'መረዳጃ',
-      ].some((w) => payeeNorm.includes(w));
-
-      const expectedTokens = Array.from(
-        new Set(
-          normalizeReceiptName(params.expectedPayeeName || '')
-            .split(' ')
-            .filter((w) => w.length >= 3)
-        )
-      );
-      const matchedExpectedTokens = expectedTokens.filter(
-        (tok) => payeeTokens.has(tok) || payeeNorm.includes(tok)
-      );
-      const locationOnlyWords = new Set(['aleta', 'wondo', 'አለታ', 'ወንዶ']);
-      const hasNonLocationMatchedToken = matchedExpectedTokens.some(
-        (tok) => !locationOnlyWords.has(tok)
-      );
-
-      const strongExpectedMatch =
-        expectedTokens.length === 1
-          ? matchedExpectedTokens.length === 1
-          : expectedTokens.length >= 2 &&
-            (matchedExpectedTokens.length >= 3 ||
-              (matchedExpectedTokens.length >= 2 && hasNonLocationMatchedToken));
-
-      payeeMatchesEdir = (hasEdirWord && hasOrgContextWord) || strongExpectedMatch;
+      payeeMatchesEdir = false;
     }
   }
 
@@ -736,12 +743,8 @@ export function verifyReceiptAttachment(params: {
     paidToStatus = 'matched';
   } else if (consistency.payeeMatchesEdir === false) {
     paidToStatus = 'mismatch';
-    issuesAm.push(
-      `ተከፋይ (Paid To) ከዕድሩ አካውንት/ስም ጋር አይዛመድም (${payeeVal || payeeAcct})`
-    );
-    issuesEn.push(
-      `Paid To does not match Edir account/name (${payeeVal || payeeAcct})`
-    );
+    issuesAm.push(`የተሳሳተ ደረሰኝ — ተከፋይ ሌላ ስም ነው (${payeeVal || payeeAcct})`);
+    issuesEn.push(`Wrong receipt — Paid To is a different account (${payeeVal || payeeAcct})`);
   } else {
     issuesAm.push('የተከፋይ (Paid To) ስም/አካውንት አልተነበበም');
     issuesEn.push('Paid To / Payee details not detected');
@@ -854,8 +857,8 @@ export function evaluateReceiptPaidToAuthorization(
       hasMismatch: true,
       hasMissing,
       mismatchedValues,
-      reasonAm: `ተከፋይ የዕድሩ ሂሳብ ስላልሆነ ውድቅ ተደርጓል${label}።`,
-      reasonEn: `Rejected: Paid To is not the Edir account${label}.`,
+      reasonAm: `የተሳሳተ ደረሰኝ${label} — ተከፋይ የዕድሩ ስም አይደለም፤ ውድቅ ያድርጉ።`,
+      reasonEn: `Wrong receipt${label} — Paid To is not Edir; please Reject.`,
     };
   }
 
@@ -865,8 +868,8 @@ export function evaluateReceiptPaidToAuthorization(
       hasMismatch: false,
       hasMissing: true,
       mismatchedValues: [],
-      reasonAm: 'ተከፋይ (Paid To) አልተነበበም — በHD በድጋሚ ያንብቡ ወይም ውድቅ ያድርጉ።',
-      reasonEn: 'Paid To not detected — re-scan in HD or Reject.',
+      reasonAm: 'ተከፋይ (Paid To) አልተነበበም — በHD በድጋሚ ያንብቡ።',
+      reasonEn: 'Paid To not detected — please re-scan in HD.',
     };
   }
 

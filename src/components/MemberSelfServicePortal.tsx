@@ -1036,8 +1036,8 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       setPayError(
         getText(
           lang,
-          'ተከፋይ የዕድሩ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል።',
-          'Rejected: Paid To is not the Edir account.'
+          'የተሳሳተ ደረሰኝ — ተከፋይ የዕድሩ ስም አይደለም።',
+          'Wrong receipt — Paid To is not the Edir name.'
         )
       );
       return;
@@ -2411,7 +2411,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                                   {attVer.paidToStatus === 'matched'
                                     ? `✓ ${getText(lang, 'ዕድሩ', 'Edir')}`
                                     : attVer.paidToStatus === 'mismatch'
-                                    ? getText(lang, 'አይዛመድም!', 'Mismatch!')
+                                    ? getText(lang, 'የተሳሳተ ደረሰኝ!', 'Wrong receipt!')
                                     : '-'}
                                 </span>
                                 <span
@@ -2587,8 +2587,8 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                       {hasPaidToMismatch
                         ? getText(
                             lang,
-                            'ተከፋይ የዕድሩ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል።',
-                            'Rejected: Paid To is not the Edir account.'
+                            'የተሳሳተ ደረሰኝ — ተከፋይ የዕድሩ ስም አይደለም።',
+                            'Wrong receipt — Paid To is not the Edir name.'
                           )
                         : getText(
                             lang,

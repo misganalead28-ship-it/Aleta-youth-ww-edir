@@ -367,7 +367,7 @@ export const ReceiptAttachmentsViewer: React.FC<ReceiptAttachmentsViewerProps> =
                     {ver.paidToStatus === 'matched'
                       ? `✓ ${getText(lang, 'ዕድሩ', 'Edir')}`
                       : ver.paidToStatus === 'mismatch'
-                      ? getText(lang, 'አይዛመድም!', 'Mismatch!')
+                      ? getText(lang, 'የተሳሳተ ደረሰኝ!', 'Wrong receipt!')
                       : '-'}
                   </span>
 
