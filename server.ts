@@ -5,7 +5,14 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import zlib from 'zlib';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  GoogleGenAI,
+  MediaResolution,
+  PartMediaResolutionLevel,
+  ThinkingLevel,
+  Type,
+  createPartFromBase64,
+} from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,7 +64,7 @@ function normalizeExtractedDate(val: unknown): string | undefined {
   if (!trimmed) return undefined;
 
   // Already YYYY-MM-DD or ISO timestamp starting with YYYY-MM-DD
-  const isoMatch = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  const isoMatch = trimmed.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
   if (isoMatch) {
     const [, y, m, d] = isoMatch;
     const mm = m.padStart(2, '0');
@@ -67,8 +74,8 @@ function normalizeExtractedDate(val: unknown): string | undefined {
     }
   }
 
-  // DD/MM/YYYY or DD-MM-YYYY common on Ethiopian bank receipts
-  const dmyMatch = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  // DD/MM/YYYY, DD-MM-YYYY, or DD.MM.YYYY (with optional trailing time) common on Ethiopian bank receipts
+  const dmyMatch = trimmed.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
   if (dmyMatch) {
     const [, first, second, y] = dmyMatch;
     const n1 = Number(first);
@@ -294,17 +301,23 @@ function parseReceiptFallbackFromText(
 
   // 5. Payer / Payee / Account
   const payerMatch = combined.match(
-    /(?:Payer|Sender|From\s*Account\s*Name|Debited\s*Customer|Paid\s*By)\s*[:#-][ \t]*([A-Za-z][A-Za-z \t.'-]{2,60})/i
+    /(?:Payer(?:\s*Name)?|Sender(?:\s*Name)?|From\s*Account\s*Name|Source\s*Account\s*Name|Debited\s*Customer|Paid\s*By|Remitter)\s*[:#-][ \t]*([^\r\n]+?)(?=\s{2,}|(?:\s+(?:Account|Acc|Branch|Date|Amount|Receiver|Payee|Paid\s*To|Transaction|Reference|Status)\b)|$)/i
   );
-  if (payerMatch) out.payerName = payerMatch[1].trim();
+  if (payerMatch) {
+    const clean = payerMatch[1].trim();
+    if (clean.length >= 2) out.payerName = clean;
+  }
 
   const payeeMatch = combined.match(
-    /(?:Payee|Receiver|Beneficiary|Credited\s*Customer|To\s*Account\s*Name|Paid\s*To)\s*[:#-][ \t]*([A-Za-z][A-Za-z \t.'-]{2,60})/i
+    /(?:Paid\s*To|Payee(?:\s*Name)?|Receiver(?:\s*Name)?|Beneficiary(?:\s*Name)?|Credited\s*(?:Customer|Account\s*Name)|To\s*Account\s*Name)\s*[:#-][ \t]*([^\r\n]+?)(?=\s{2,}|(?:\s+(?:Account|Acc|Branch|Date|Amount|Transaction|Reference|Status)\b)|$)/i
   );
-  if (payeeMatch) out.payeeName = payeeMatch[1].trim();
+  if (payeeMatch) {
+    const clean = payeeMatch[1].trim();
+    if (clean.length >= 2) out.payeeName = clean;
+  }
 
   const acctMatch = combined.match(
-    /(?:Receiver\s*Account|Beneficiary\s*Account|Account\s*No\.?|Acc(?:ount)?)\s*[:#-]\s*(10\d{10,14}|\*{2,}[0-9]{4})/i
+    /(?:Receiver\s*Account(?:\s*No\.?)?|Beneficiary\s*Account(?:\s*No\.?)?|Credited\s*Account(?:\s*No\.?)?|To\s*Account(?:\s*No\.?)?|Account\s*No\.?|Acc(?:ount)?)\s*[:#-]\s*(10\d{10,14}|\*{2,}[0-9]{4}|10\d{2}\*+\d{4})/i
   );
   if (acctMatch) out.payeeAccountNumber = acctMatch[1].trim();
 
@@ -357,6 +370,7 @@ async function startServer() {
       const rawFileName = typeof body.fileName === 'string' ? body.fileName : '';
       const rawBase64 = typeof body.base64Data === 'string' ? body.base64Data.trim() : '';
       const rawQrHint = typeof body.qrHint === 'string' ? body.qrHint.trim() : '';
+      const hdMode = body.hdMode !== false;
 
       const candidateMime = ALLOWED_MIME_TYPES.has(rawMime)
         ? rawMime
@@ -393,7 +407,7 @@ async function startServer() {
       const ai = getGeminiClient();
       if (!ai) {
         if (fallback.transactionId || fallback.amount) {
-          res.json(fallback);
+          res.json({ ...fallback, scanMode: 'fallback' });
           return;
         }
         res.status(503).json({
@@ -404,23 +418,23 @@ async function startServer() {
       }
 
       const prompt = [
-        'You are an accurate Ethiopian bank & mobile money receipt OCR parser (CBE, Coop Bank of Oromia / Coopay, CBE Birr, Telebirr, Bank of Abyssinia, Dashen, Awash, Nib, Zemen).',
-        'Carefully read the attached payment receipt image or PDF (including any QR code URL, English text, or Amharic text such as ትራንዛክሽን ID, ሪፈረንስ, የግብይት መለያ, ደረሰኝ ቁጥር, ከፋይ, ተከፋይ, ኮሚሽን) and extract:',
-        '1. transactionId: the primary Transaction ID / FT number / Trx ID / Receipt No / Confirmation Code (for example FT25344K9L1M, B94K20112, COOP..., etc.). If a QR URL contains ?id=FT..., extract the FT transaction code cleanly. Empty string only if unreadable.',
-        '2. referenceNumber: the Reference Number / Ref No / RRN / Payment Reference / VAT Invoice No printed on the receipt (if separate from transactionId, or same as transactionId if only one code exists). Empty string only if unreadable.',
-        '3. amount: total numeric amount debited / shown on the receipt in ETB / Birr INCLUDING bank commission/service charge/VAT (number only, no currency or commas; e.g. 255.75 or 250). Use 0 if unreadable.',
-        '4. transferredAmount: numeric principal amount transferred to the beneficiary EXCLUDING bank commission / service charge / VAT (if separately shown on the receipt; else 0).',
-        '5. bankCommission: numeric sum of bank service charge / commission + VAT charged on top of the transfer (e.g. if Commission = 5.00 and VAT = 0.75, return 5.75). Use 0 if none or not shown.',
-        '6. payerName: the payer / sender / source account holder name printed on the receipt (never the bank name). Empty string if unreadable.',
-        '7. payeeName: the payee / receiver / beneficiary / destination account holder name printed on the receipt (e.g. Aleta Wondo Youth Mutual Aid Edir, አለታ ወንዶ..., or destination person/organization). Empty string if unreadable.',
-        '8. payeeAccountNumber: destination / receiver bank account number if visible (digits only or masked digits). Empty string if unreadable.',
-        '9. paymentDate: ISO date YYYY-MM-DD normalized from whatever date format is printed on the receipt, else empty string.',
+        'You are a high-precision HD Ethiopian bank & mobile money receipt OCR and verification parser (Commercial Bank of Ethiopia / CBE, Cooperative Bank of Oromia / Coopay, CBE Birr, Telebirr, Bank of Abyssinia, Dashen, Awash, Nib, Zemen, Wegagen, Hibret).',
+        'Inspect the entire high-resolution receipt image or PDF carefully—every header, table cell, stamp, QR code text, English label, and Amharic label (ትራንዛክሽን ID, ሪፈረንስ, የግብይት መለያ, ደረሰኝ ቁጥር, ከፋይ, ተከፋይ, ቀን, ኮሚሽን)—and extract EXACT values without guessing or swapping fields:',
+        '1. transactionId: Primary Transaction ID / FT number / Trx ID / Reference Code / Confirmation No (for example FT25344K9L1M, FT26..., COOP..., etc.). Prefer the FT... transaction code when both FT and another invoice/ref exist. Never return a bank account number (e.g. 1000...) or phone number as transactionId. If a QR URL contains ?id=FT..., extract that exact FT code.',
+        '2. referenceNumber: Reference Number / Ref No / RRN / Payment Reference / VAT Invoice No printed on the receipt (or copy transactionId if only one transaction code is printed).',
+        '3. amount: Total numeric amount debited from the payer account in ETB / Birr INCLUDING bank commission/service charge/VAT (number only, no commas; e.g. 505.75 or 500). Use 0 only if completely unreadable.',
+        '4. transferredAmount: Numeric principal amount transferred to the beneficiary EXCLUDING bank commission/service charge/VAT (if itemized separately; else 0).',
+        '5. bankCommission: Exact numeric sum of bank service fee / commission + VAT charged on top of the transfer (e.g. Commission 5.00 + VAT 0.75 = 5.75). Use 0 if none or not itemized.',
+        '6. payerName: Exact Payer / Sender / From Account Holder / Debited Customer / Paid By full name printed on the receipt (NEVER the bank name and NEVER the receiver/Paid To).',
+        '7. payeeName: Exact Paid To / Payee / Receiver / Beneficiary / Credited Customer / To Account Holder name printed on the receipt (for example "Aleta Wondo Youth Mutual Aid Edir", "ALETA WONDO...", or exact person/organization printed in the Receiver/Paid To row). Never copy payerName into payeeName.',
+        '8. payeeAccountNumber: Exact destination / receiver / Paid To bank account number printed on the receipt (keep digits or masked format like 1000****3898 or 1000772333898).',
+        '9. paymentDate: Exact payment/transaction date normalized strictly to YYYY-MM-DD (never swap day and month: Ethiopian receipts commonly use DD/MM/YYYY or DD-MMM-YYYY). Empty string if unreadable.',
         '10. bankChannel: "CBE" if Commercial Bank of Ethiopia / CBE Birr, "Coop" if Cooperative Bank of Oromia / Coopay, else empty string.',
         rawQrHint ? `Hint decoded from QR code on the receipt: ${rawQrHint}` : '',
         pdfExtractedText
-          ? `Text extracted from PDF stream:\n${pdfExtractedText.slice(0, 3500)}`
+          ? `Text extracted from PDF stream:\n${pdfExtractedText.slice(0, 4500)}`
           : '',
-        'Return strictly valid JSON object (not an array) matching the schema.',
+        'Return a strictly valid JSON object matching the schema.',
       ]
         .filter(Boolean)
         .join('\n');
@@ -430,7 +444,7 @@ async function startServer() {
         properties: {
           transactionId: {
             type: Type.STRING,
-            description: 'Transaction ID, FT number, or Trx No printed on the receipt.',
+            description: 'Exact Transaction ID, FT number, or Trx No printed on the receipt.',
           },
           referenceNumber: {
             type: Type.STRING,
@@ -450,19 +464,19 @@ async function startServer() {
           },
           payerName: {
             type: Type.STRING,
-            description: 'Payer or sender name printed on the receipt.',
+            description: 'Exact Payer / Sender / Debited Customer name printed on the receipt.',
           },
           payeeName: {
             type: Type.STRING,
-            description: 'Payee, receiver, or beneficiary name printed on the receipt.',
+            description: 'Exact Paid To / Payee / Receiver / Beneficiary name printed on the receipt.',
           },
           payeeAccountNumber: {
             type: Type.STRING,
-            description: 'Destination receiver account number printed on the receipt.',
+            description: 'Destination / Paid To receiver account number printed on the receipt.',
           },
           paymentDate: {
             type: Type.STRING,
-            description: 'Payment date formatted as YYYY-MM-DD if visible, else empty string.',
+            description: 'Payment date strictly formatted as YYYY-MM-DD, or empty string.',
           },
           bankChannel: {
             type: Type.STRING,
@@ -471,50 +485,78 @@ async function startServer() {
         },
       };
 
-      const attempts: { model: string; thinkingLevel: ThinkingLevel }[] = [
-        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
-        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
-        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
-        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
-        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
-      ];
+      const attempts: {
+        model: string;
+        thinkingLevel: ThinkingLevel;
+        useHdPart: boolean;
+      }[] = hdMode
+        ? [
+            { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.MEDIUM, useHdPart: true },
+            { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, useHdPart: true },
+            { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, useHdPart: false },
+            { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, useHdPart: false },
+          ]
+        : [
+            { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, useHdPart: false },
+            { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, useHdPart: false },
+          ];
 
       let responseText: string | undefined;
       let lastError: unknown;
+      let usedHdScan = false;
+
       for (let i = 0; i < attempts.length; i++) {
         const attempt = attempts[i];
         try {
+          const mediaPart = attempt.useHdPart
+            ? createPartFromBase64(
+                cleanBase64,
+                normalizedMime,
+                PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH
+              )
+            : {
+                inlineData: {
+                  mimeType: normalizedMime,
+                  data: cleanBase64,
+                },
+              };
+
           const response = await ai.models.generateContent({
             model: attempt.model,
             contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: normalizedMime,
-                    data: cleanBase64,
-                  },
-                },
-                { text: prompt },
-              ],
+              parts: [mediaPart, { text: prompt }],
             },
             config: {
               thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
+              ...(attempt.useHdPart
+                ? { mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH }
+                : {}),
               responseMimeType: 'application/json',
               responseSchema: extractionSchema,
             },
           });
           responseText = response.text;
+          usedHdScan = attempt.useHdPart;
           break;
         } catch (err) {
           lastError = err;
-          if (!isTransientGeminiError(err) || i === attempts.length - 1) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const isUnsupportedResParam =
+            attempt.useHdPart &&
+            (errMsg.includes('400') ||
+              errMsg.toLowerCase().includes('media_resolution') ||
+              errMsg.toLowerCase().includes('mediaresolution'));
+
+          if ((!isTransientGeminiError(err) && !isUnsupportedResParam) || i === attempts.length - 1) {
             if (fallback.transactionId || fallback.amount) {
-              res.json(fallback);
+              res.json({ ...fallback, scanMode: 'fallback' });
               return;
             }
             throw err;
           }
-          await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+          if (!isUnsupportedResParam) {
+            await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+          }
         }
       }
 
@@ -536,7 +578,7 @@ async function startServer() {
         }
       } catch {
         if (fallback.transactionId || fallback.amount) {
-          res.json(fallback);
+          res.json({ ...fallback, scanMode: 'fallback' });
           return;
         }
         if (lastError) throw lastError;
@@ -561,6 +603,8 @@ async function startServer() {
         // Ensure total receipt amount reflects principal + commission when OCR only echoed principal into amount
         if (fallback.amount && fallback.amount > rawTransferred) {
           amount = fallback.amount;
+        } else {
+          amount = Math.round((rawTransferred + bankCommission) * 100) / 100;
         }
       }
       if (
@@ -603,6 +647,7 @@ async function startServer() {
         payeeAccountNumber,
         paymentDate,
         bankChannel,
+        scanMode: usedHdScan ? 'hd' : 'standard',
       });
     } catch (err) {
       const message =

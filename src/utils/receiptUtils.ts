@@ -13,6 +13,7 @@ export interface ReceiptExtractionResult {
   payeeAccountNumber?: string;
   paymentDate?: string;
   bankChannel?: 'CBE' | 'Coop';
+  scanMode?: 'hd' | 'standard' | 'fallback';
   error?: string;
 }
 
@@ -61,6 +62,17 @@ export interface ReceiptConsistencyReport {
   hasTransactionId: boolean;
   hasPaymentDate: boolean;
   amountMatchesSelected: boolean | null; // null if not extracted; false if amount differs
+}
+
+export interface AttachmentVerificationResult {
+  ftStatus: 'verified' | 'missing' | 'duplicate';
+  payerStatus: 'matched' | 'other_payer' | 'missing';
+  paidToStatus: 'matched' | 'mismatch' | 'missing';
+  dateStatus: 'valid' | 'invalid' | 'missing';
+  duplicateMatch?: DuplicateReceiptMatch;
+  overallStatus: 'verified' | 'warning' | 'error';
+  issuesAm: string[];
+  issuesEn: string[];
 }
 
 export function normalizeTransactionId(value: string): string {
@@ -477,13 +489,15 @@ export function checkReceiptFieldsConsistency(params: {
   let payeeMatchesEdir: boolean | null = null;
   if (hasPayeeName) {
     const payeeNorm = normalizeReceiptName(params.payeeName || '');
-    const payeeDigits = (params.payeeAccountNumber || '').replace(/\D+/g, '');
+    const rawAcct = (params.payeeAccountNumber || '').trim();
+    const payeeDigits = rawAcct.replace(/\D+/g, '');
+    const trailingDigits = rawAcct.match(/(\d{4,})$/)?.[1] || payeeDigits;
     const cbeDigits = (params.expectedCbeAccount || '1000772333898').replace(/\D+/g, '');
     const coopDigits = (params.expectedCoopAccount || '1062700129895').replace(/\D+/g, '');
     const accountMatches =
-      payeeDigits.length >= 4 &&
-      (cbeDigits.endsWith(payeeDigits) ||
-        coopDigits.endsWith(payeeDigits) ||
+      trailingDigits.length >= 4 &&
+      (cbeDigits.endsWith(trailingDigits) ||
+        coopDigits.endsWith(trailingDigits) ||
         payeeDigits === cbeDigits ||
         payeeDigits === coopDigits);
 
@@ -522,6 +536,192 @@ export function checkReceiptFieldsConsistency(params: {
     hasTransactionId,
     hasPaymentDate,
     amountMatchesSelected,
+  };
+}
+
+function doesNameMatchMember(
+  extractedPayer: string,
+  memberNameEn?: string,
+  memberNameAm?: string
+): boolean {
+  const payerTokens = normalizeReceiptName(extractedPayer)
+    .split(' ')
+    .filter((t) => t.length >= 2);
+  if (payerTokens.length === 0) return false;
+
+  const refNames = [memberNameEn || '', memberNameAm || ''].filter(Boolean);
+  for (const ref of refNames) {
+    const refTokens = normalizeReceiptName(ref)
+      .split(' ')
+      .filter((t) => t.length >= 2);
+    if (refTokens.length === 0) continue;
+    const overlap = payerTokens.filter((pt) =>
+      refTokens.some((rt) => rt === pt || (pt.length >= 4 && rt.startsWith(pt)) || (rt.length >= 4 && pt.startsWith(rt)))
+    );
+    if (overlap.length >= 2 || (payerTokens.length === 1 && overlap.length === 1 && payerTokens[0].length >= 4)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function verifyReceiptAttachment(params: {
+  attachment: {
+    fileHash?: string;
+    referenceNumber?: string;
+    extractedTransactionId?: string;
+    extractedReferenceNumber?: string;
+    extractedPayerName?: string;
+    extractedPayeeName?: string;
+    extractedPayeeAccount?: string;
+    paymentDate?: string;
+    extractedPaymentDate?: string;
+    receiptTotalAmount?: number;
+    transferredAmount?: number;
+  };
+  memberNameAm?: string;
+  memberNameEn?: string;
+  expectedPayeeName?: string;
+  expectedCbeAccount?: string;
+  expectedCoopAccount?: string;
+  existingReceipts?: PaymentReceipt[];
+  excludeReceiptId?: string;
+}): AttachmentVerificationResult {
+  const att = params.attachment;
+  const txVal = (
+    att.referenceNumber ||
+    att.extractedTransactionId ||
+    att.extractedReferenceNumber ||
+    ''
+  ).trim();
+  const normTx = normalizeTransactionId(txVal);
+
+  const payerVal = (att.extractedPayerName || '').trim();
+  const payeeVal = (att.extractedPayeeName || '').trim();
+  const payeeAcct = (att.extractedPayeeAccount || '').trim();
+  const dateRaw = (att.extractedPaymentDate || att.paymentDate || '').trim();
+  const dateNorm = normalizeReceiptDate(dateRaw);
+
+  const issuesAm: string[] = [];
+  const issuesEn: string[] = [];
+
+  // 1. FT / Transaction ID & Duplicate Check
+  let ftStatus: AttachmentVerificationResult['ftStatus'] =
+    normTx.length >= 4 ? 'verified' : 'missing';
+  let duplicateMatch: DuplicateReceiptMatch | undefined;
+
+  if (ftStatus === 'missing') {
+    issuesAm.push('የFT / ትራንዛክሽን መለያ አልተነበበም');
+    issuesEn.push('FT / Transaction ID not detected');
+  } else if (params.existingReceipts && params.existingReceipts.length > 0) {
+    const pool = params.excludeReceiptId
+      ? params.existingReceipts.filter((r) => r.id !== params.excludeReceiptId)
+      : params.existingReceipts;
+    const dup = findDuplicateReceipt(pool, {
+      fileHash: att.fileHash,
+      transactionId: txVal,
+      extractedTransactionId: att.extractedTransactionId,
+      extractedReferenceNumber: att.extractedReferenceNumber,
+      payerName: payerVal || undefined,
+      payeeName: payeeVal || undefined,
+      paymentDate: dateNorm || undefined,
+      amount: att.receiptTotalAmount ?? att.transferredAmount,
+    });
+    if (dup.isDuplicate) {
+      ftStatus = 'duplicate';
+      duplicateMatch = dup;
+      issuesAm.push(
+        `ተደጋጋሚ ደረሰኝ ተገኝቷል (${dup.matchedValue || txVal})`
+      );
+      issuesEn.push(
+        `Duplicate receipt detected (${dup.matchedValue || txVal})`
+      );
+    }
+  }
+
+  // 2. Payer Verification
+  let payerStatus: AttachmentVerificationResult['payerStatus'] = 'missing';
+  if (payerVal.length >= 2) {
+    payerStatus = doesNameMatchMember(
+      payerVal,
+      params.memberNameEn,
+      params.memberNameAm
+    )
+      ? 'matched'
+      : 'other_payer';
+  } else {
+    issuesAm.push('የከፋይ (Payer) ስም አልተነበበም');
+    issuesEn.push('Payer name not detected');
+  }
+
+  // 3. Paid To / Payee Verification (Account or Name against Edir)
+  let paidToStatus: AttachmentVerificationResult['paidToStatus'] = 'missing';
+  const consistency = checkReceiptFieldsConsistency({
+    payerName: payerVal,
+    payeeName: payeeVal,
+    payeeAccountNumber: payeeAcct,
+    transactionId: txVal,
+    paymentDate: dateNorm,
+    expectedAmount: 0,
+    expectedPayeeName: params.expectedPayeeName,
+    expectedCbeAccount: params.expectedCbeAccount,
+    expectedCoopAccount: params.expectedCoopAccount,
+  });
+
+  if (consistency.payeeMatchesEdir === true) {
+    paidToStatus = 'matched';
+  } else if (consistency.payeeMatchesEdir === false) {
+    paidToStatus = 'mismatch';
+    issuesAm.push(
+      `ተከፋይ (Paid To) ከዕድሩ አካውንት/ስም ጋር አይዛመድም (${payeeVal || payeeAcct})`
+    );
+    issuesEn.push(
+      `Paid To does not match Edir account/name (${payeeVal || payeeAcct})`
+    );
+  } else {
+    issuesAm.push('የተከፋይ (Paid To) ስም/አካውንት አልተነበበም');
+    issuesEn.push('Paid To / Payee details not detected');
+  }
+
+  // 4. Date Verification
+  let dateStatus: AttachmentVerificationResult['dateStatus'] = 'missing';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateNorm)) {
+    const [yStr, mStr, dStr] = dateNorm.split('-');
+    const y = Number(yStr);
+    const m = Number(mStr);
+    const d = Number(dStr);
+    const maxYear = new Date().getFullYear() + 1;
+    if (y >= 2016 && y <= maxYear && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      dateStatus = 'valid';
+    } else {
+      dateStatus = 'invalid';
+      issuesAm.push(`የክፍያ ቀን ትክክል አይደለም (${dateNorm})`);
+      issuesEn.push(`Invalid payment date (${dateNorm})`);
+    }
+  } else {
+    issuesAm.push('የክፍያ ቀን አልተነበበም');
+    issuesEn.push('Payment date not detected');
+  }
+
+  const hasError =
+    ftStatus === 'duplicate' ||
+    paidToStatus === 'mismatch' ||
+    dateStatus === 'invalid';
+  const hasWarning =
+    ftStatus === 'missing' ||
+    payerStatus === 'missing' ||
+    paidToStatus === 'missing' ||
+    dateStatus === 'missing';
+
+  return {
+    ftStatus,
+    payerStatus,
+    paidToStatus,
+    dateStatus,
+    duplicateMatch,
+    overallStatus: hasError ? 'error' : hasWarning ? 'warning' : 'verified',
+    issuesAm,
+    issuesEn,
   };
 }
 
@@ -598,10 +798,11 @@ function extractTransactionIdFromQrText(qrText: string): string | undefined {
   return undefined;
 }
 
-function scanQrMultiRegion(
+function scanQrCanvas(
   ctx: CanvasRenderingContext2D,
   width: number,
-  height: number
+  height: number,
+  boostContrast: boolean
 ): string | undefined {
   const regions: [number, number, number, number][] = [
     [0, 0, width, height], // Full image
@@ -616,6 +817,16 @@ function scanQrMultiRegion(
     if (w < 32 || h < 32) continue;
     try {
       const imgData = ctx.getImageData(x, y, w, h);
+      if (boostContrast) {
+        const d = imgData.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          const v = lum < 140 ? 0 : 255;
+          d[i] = v;
+          d[i + 1] = v;
+          d[i + 2] = v;
+        }
+      }
       const decoded = jsQR(imgData.data, w, h, {
         inversionAttempts: 'attemptBoth',
       });
@@ -627,6 +838,17 @@ function scanQrMultiRegion(
     }
   }
   return undefined;
+}
+
+function scanQrMultiRegion(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number
+): string | undefined {
+  return (
+    scanQrCanvas(ctx, width, height, false) ||
+    scanQrCanvas(ctx, width, height, true)
+  );
 }
 
 function extractFallbackDetailsFromQrText(qrText?: string): FallbackReceiptDetails {
@@ -782,7 +1004,7 @@ async function prepareReceiptPayload(file: File): Promise<{
         image.src = rawDataUrl;
       });
 
-      const maxDim = 2400;
+      const maxDim = 3600;
       const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
       const width = Math.max(1, Math.round(img.width * scale));
       const height = Math.max(1, Math.round(img.height * scale));
@@ -799,8 +1021,8 @@ async function prepareReceiptPayload(file: File): Promise<{
           qrDetails = extractFallbackDetailsFromQrText(qrHint);
         }
 
-        // Keep original high-clarity pixels if file is reasonably sized; only compress oversized camera photos
-        const isSmallEnough = rawBase64.length <= 3_500_000;
+        // Preserve original HD clarity up to ~4.8 MB; only re-encode oversized camera photos at 0.96 quality
+        const isSmallEnough = rawBase64.length <= 6_500_000;
         const canSendRaw =
           isSmallEnough &&
           (detectedMime === 'image/png' ||
@@ -808,7 +1030,7 @@ async function prepareReceiptPayload(file: File): Promise<{
             detectedMime === 'image/webp');
 
         if (!canSendRaw) {
-          const compressed = canvas.toDataURL('image/jpeg', 0.93);
+          const compressed = canvas.toDataURL('image/jpeg', 0.96);
           const cIdx = compressed.indexOf(',');
           if (cIdx !== -1) {
             return {
@@ -889,6 +1111,7 @@ export async function extractReceiptFields(
         mimeType: payload.mimeType,
         base64Data: payload.base64Data,
         fileName: file.name,
+        hdMode: true,
         ...(qrHint ? { qrHint } : {}),
       }),
     });
@@ -896,7 +1119,7 @@ export async function extractReceiptFields(
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {
       const fallback = buildFallbackResult(qrDetails, pdfDetails);
-      if (fallback) return fallback;
+      if (fallback) return { ...fallback, scanMode: 'fallback' };
       return {
         ok: false,
         error:
@@ -953,6 +1176,11 @@ export async function extractReceiptFields(
         ? data.bankChannel
         : qrDetails?.bankChannel || pdfDetails?.bankChannel;
 
+    const scanMode: ReceiptExtractionResult['scanMode'] =
+      data.scanMode === 'hd' || data.scanMode === 'standard' || data.scanMode === 'fallback'
+        ? data.scanMode
+        : 'hd';
+
     return {
       ok: true,
       amount: resolvedAmount,
@@ -968,13 +1196,103 @@ export async function extractReceiptFields(
           : undefined,
       paymentDate: resolvedDateRaw,
       bankChannel: resolvedChannel,
+      scanMode,
     };
   } catch (err) {
     const fallback = buildFallbackResult(qrDetails, pdfDetails);
-    if (fallback) return fallback;
+    if (fallback) return { ...fallback, scanMode: 'fallback' };
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Network error extracting receipt.',
+    };
+  }
+}
+
+export async function extractReceiptFromDataUrl(
+  dataUrl: string,
+  fileName = 'receipt'
+): Promise<ReceiptExtractionResult> {
+  if (!dataUrl) {
+    return { ok: false, error: 'Missing receipt attachment source.' };
+  }
+  try {
+    const res = await fetch(dataUrl);
+    const blob = await res.blob();
+    const mime =
+      blob.type && blob.type !== 'application/octet-stream'
+        ? blob.type
+        : dataUrl.startsWith('data:application/pdf') || fileName.toLowerCase().endsWith('.pdf')
+        ? 'application/pdf'
+        : 'image/png';
+    const file = new File([blob], fileName, { type: mime });
+    return await extractReceiptFields(file);
+  } catch (err) {
+    // Fallback for inline base64 data URLs if fetch fails
+    const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/i);
+    if (match) {
+      try {
+        const mimeType = match[1].toLowerCase();
+        const base64Data = match[2];
+        const apiRes = await fetch('/api/extract-receipt', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mimeType, base64Data, fileName, hdMode: true }),
+        });
+        const data = (await apiRes.json().catch(() => ({}))) as Record<string, unknown>;
+        if (!apiRes.ok) {
+          return {
+            ok: false,
+            error: typeof data.error === 'string' ? data.error : 'HD extraction failed.',
+          };
+        }
+        return {
+          ok: true,
+          amount: typeof data.amount === 'number' && data.amount > 0 ? data.amount : undefined,
+          transferredAmount:
+            typeof data.transferredAmount === 'number' && data.transferredAmount > 0
+              ? data.transferredAmount
+              : undefined,
+          bankCommission:
+            typeof data.bankCommission === 'number' && data.bankCommission >= 0
+              ? data.bankCommission
+              : undefined,
+          transactionId:
+            typeof data.transactionId === 'string' && data.transactionId.trim()
+              ? data.transactionId.trim()
+              : undefined,
+          referenceNumber:
+            typeof data.referenceNumber === 'string' && data.referenceNumber.trim()
+              ? data.referenceNumber.trim()
+              : undefined,
+          payerName:
+            typeof data.payerName === 'string' && data.payerName.trim()
+              ? data.payerName.trim()
+              : undefined,
+          payeeName:
+            typeof data.payeeName === 'string' && data.payeeName.trim()
+              ? data.payeeName.trim()
+              : undefined,
+          payeeAccountNumber:
+            typeof data.payeeAccountNumber === 'string' && data.payeeAccountNumber.trim()
+              ? data.payeeAccountNumber.trim()
+              : undefined,
+          paymentDate:
+            typeof data.paymentDate === 'string' && data.paymentDate.trim()
+              ? normalizeReceiptDate(data.paymentDate)
+              : undefined,
+          bankChannel:
+            data.bankChannel === 'CBE' || data.bankChannel === 'Coop'
+              ? data.bankChannel
+              : undefined,
+          scanMode: 'hd',
+        };
+      } catch {
+        // ignore and return error below
+      }
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to load receipt for HD scanning.',
     };
   }
 }

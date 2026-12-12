@@ -21,6 +21,7 @@ import {
   EdirState,
   Language,
   MemberRecord,
+  ReceiptAttachmentItem,
   SpecialContribution,
 } from '../types';
 import { COPY, formatETB, formatReceiptTypeSummary, getText } from '../i18n';
@@ -46,6 +47,10 @@ interface CashierModuleProps {
     decision: 'verified' | 'rejected',
     note?: string
   ) => void;
+  onUpdateReceiptExtraction?: (
+    receiptId: string,
+    updatedAttachments: ReceiptAttachmentItem[]
+  ) => void;
   onCreateSpecialContribution: (
     sc: Omit<SpecialContribution, 'id' | 'createdAt' | 'paidMemberIds'>
   ) => void;
@@ -64,6 +69,7 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
   currentUser,
   state,
   onVerifyReceipt,
+  onUpdateReceiptExtraction,
   onCreateSpecialContribution,
   onCreateDisbursement,
   onExecuteDisbursement,
@@ -522,7 +528,12 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                       </button>
                     </div>
                   </div>
-                  <ReceiptAttachmentsViewer lang={lang} receipt={pendingReceipts[0]} />
+                  <ReceiptAttachmentsViewer
+                    lang={lang}
+                    receipt={pendingReceipts[0]}
+                    state={state}
+                    onUpdateReceiptExtraction={onUpdateReceiptExtraction}
+                  />
                 </div>
               )}
 
@@ -613,7 +624,13 @@ export const CashierModule: React.FC<CashierModuleProps> = ({
                           </div>
                           {isExpanded && (
                             <div className="p-3.5 bg-slate-50/70 border border-slate-200 rounded-xl">
-                              <ReceiptAttachmentsViewer lang={lang} receipt={r} compact />
+                              <ReceiptAttachmentsViewer
+                                lang={lang}
+                                receipt={r}
+                                compact
+                                state={state}
+                                onUpdateReceiptExtraction={onUpdateReceiptExtraction}
+                              />
                             </div>
                           )}
                         </div>

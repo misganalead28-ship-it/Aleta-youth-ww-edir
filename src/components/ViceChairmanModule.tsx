@@ -21,6 +21,7 @@ import {
   EdirState,
   Language,
   MemberRecord,
+  ReceiptAttachmentItem,
 } from '../types';
 import { COPY, formatETB, formatMonthLabel, formatReceiptTypeSummary, getText } from '../i18n';
 import { computeMemberFinancials, computeTreasurySummary } from '../utils/billing';
@@ -54,6 +55,10 @@ interface ViceChairmanModuleProps {
     decision: 'verified' | 'rejected',
     note?: string
   ) => void;
+  onUpdateReceiptExtraction?: (
+    receiptId: string,
+    updatedAttachments: ReceiptAttachmentItem[]
+  ) => void;
   onAdvanceRequest: (
     reqId: string,
     nextStatus: EdirRequest['status'],
@@ -68,6 +73,7 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
   onCreateDisbursement,
   onAuthorizeDisbursement,
   onVerifyMemberReceipt,
+  onUpdateReceiptExtraction,
   onAdvanceRequest,
 }) => {
   const [tab, setTab] = useState<ViceChairmanTab>('authorize_payments');
@@ -1070,7 +1076,12 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
                       </button>
                     </div>
                   </div>
-                  <ReceiptAttachmentsViewer lang={lang} receipt={pendingReceipts[0]} />
+                  <ReceiptAttachmentsViewer
+                    lang={lang}
+                    receipt={pendingReceipts[0]}
+                    state={state}
+                    onUpdateReceiptExtraction={onUpdateReceiptExtraction}
+                  />
                 </div>
               )}
 
@@ -1161,7 +1172,13 @@ export const ViceChairmanModule: React.FC<ViceChairmanModuleProps> = ({
                           </div>
                           {isExpanded && (
                             <div className="p-3.5 bg-slate-50/70 border border-slate-200 rounded-xl">
-                              <ReceiptAttachmentsViewer lang={lang} receipt={r} compact />
+                              <ReceiptAttachmentsViewer
+                                lang={lang}
+                                receipt={r}
+                                compact
+                                state={state}
+                                onUpdateReceiptExtraction={onUpdateReceiptExtraction}
+                              />
                             </div>
                           )}
                         </div>

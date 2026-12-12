@@ -56,6 +56,7 @@ import {
   MemberRecord,
   PaymentLineItem,
   PaymentReceipt,
+  ReceiptAttachmentItem,
   ResidenceZone,
   Role,
   SpecialContribution,
@@ -1447,6 +1448,52 @@ export default function App() {
     });
   };
 
+  const handleUpdateReceiptExtraction = (
+    receiptId: string,
+    updatedAttachments: ReceiptAttachmentItem[]
+  ) => {
+    const target = state.paymentReceipts.find((r) => r.id === receiptId);
+    if (!target || updatedAttachments.length === 0) return;
+    const primary = updatedAttachments[0];
+    const joinedRefs = updatedAttachments
+      .map((a) => a.referenceNumber || a.extractedTransactionId || '')
+      .filter(Boolean)
+      .join(' / ');
+    const commCheck = validateReceiptsCommissionRule(
+      updatedAttachments.map((a) => ({
+        receiptTotalAmount: a.receiptTotalAmount,
+        transferredAmount: a.transferredAmount,
+        bankCommission: a.bankCommission,
+      })),
+      target.amount
+    );
+
+    void updateCollectionDoc(
+      'paymentReceipts',
+      receiptId,
+      {
+        attachments: updatedAttachments,
+        channel: primary.channel || target.channel,
+        referenceNumber: joinedRefs || target.referenceNumber,
+        paymentDate: primary.extractedPaymentDate || primary.paymentDate || target.paymentDate,
+        extractedTransactionId: primary.extractedTransactionId || target.extractedTransactionId,
+        extractedReferenceNumber: primary.extractedReferenceNumber || target.extractedReferenceNumber,
+        extractedPayerName: primary.extractedPayerName || target.extractedPayerName,
+        extractedPayeeName: primary.extractedPayeeName || target.extractedPayeeName,
+        extractedPayeeAccount: primary.extractedPayeeAccount || target.extractedPayeeAccount,
+        extractedPaymentDate: primary.extractedPaymentDate || target.extractedPaymentDate,
+        ...(commCheck.receiptTotal > 0
+          ? {
+              receiptTotalAmount: commCheck.receiptTotal,
+              extractedAmount: commCheck.receiptTotal,
+              bankCommissionAmount: commCheck.effectiveCommission,
+            }
+          : {}),
+      },
+      reportSyncError
+    );
+  };
+
   const handleCreateSpecialContribution = (
     payload: Omit<SpecialContribution, 'id' | 'createdAt' | 'paidMemberIds'>
   ) => {
@@ -2729,6 +2776,7 @@ export default function App() {
             onCreateDisbursement={handleCreateDisbursement}
             onAuthorizeDisbursement={handleAuthorizeDisbursement}
             onVerifyMemberReceipt={handleVerifyReceipt}
+            onUpdateReceiptExtraction={handleUpdateReceiptExtraction}
             onAdvanceRequest={handleAdvanceRequest}
           />
         );
@@ -2756,6 +2804,7 @@ export default function App() {
             currentUser={currentUser}
             state={state}
             onVerifyReceipt={handleVerifyReceipt}
+            onUpdateReceiptExtraction={handleUpdateReceiptExtraction}
             onCreateSpecialContribution={handleCreateSpecialContribution}
             onCreateDisbursement={handleCreateDisbursement}
             onExecuteDisbursement={handleExecuteDisbursement}
