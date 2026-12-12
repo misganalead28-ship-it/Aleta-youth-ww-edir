@@ -742,24 +742,33 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
         }
         const firstErr = next.find((d) => !d.extractionOk && d.extractionError)?.extractionError;
         const missingFt = next.some((d) => d.txIdInput.trim().length < 3);
+        const missingPayee = next.some(
+          (d) => !d.extractedPayeeName?.trim() && !d.extractedPayeeAccount?.trim()
+        );
         setExtractionStatus({
-          type: missingFt || firstErr ? 'info' : 'success',
+          type: missingFt || missingPayee || firstErr ? 'info' : 'success',
           text: firstErr && missingFt
             ? getText(
                 lang,
-                `የHD ንባብ ችግር አጋጥሟል (${firstErr})። «በHD በድጋሚ አንብብ» ይጫኑ ወይም FT በእጅ ያስገቡ።`,
-                `HD scan error (${firstErr}). Click "Re-scan HD" or enter FT manually.`
+                `የHD ንባብ ችግር (${firstErr})። «በHD በድጋሚ አንብብ» ይጫኑ።`,
+                `HD scan error (${firstErr}). Click "Re-scan HD".`
               )
             : missingFt
             ? getText(
                 lang,
-                `${next.length} ደረሰኝ(ኞች) በHD ተያይዘዋል፤ FT ያልተነበበበትን «በHD በድጋሚ አንብብ» ይጫኑ ወይም በእጅ ያስገቡ።`,
-                `${next.length} receipt(s) scanned in HD; click "Re-scan HD" or enter FT for any missing one.`
+                'FT አልተነበበም፤ «በHD በድጋሚ አንብብ» ይጫኑ ወይም በእጅ ያስገቡ።',
+                'FT not detected; click "Re-scan HD" or enter FT.'
+              )
+            : missingPayee
+            ? getText(
+                lang,
+                'ተከፋይ (Paid To) አልተነበበም፤ «በHD በድጋሚ አንብብ» ይጫኑ።',
+                'Paid To not detected; click "Re-scan HD".'
               )
             : getText(
                 lang,
-                `${next.length} ደረሰኝ(ኞች) በHD Scanning Mode ተነበው FT፣ ከፋይ፣ ተከፋይ እና ቀን ተረጋግጠዋል።`,
-                `${next.length} receipt(s) verified in HD Scanning Mode (FT, Payer, Paid To & Date).`
+                `${next.length} ደረሰኝ(ኞች) በHD ተረጋግጠዋል (FT፣ ከፋይ፣ ተከፋይ እና ቀን)።`,
+                `${next.length} receipt(s) verified in HD (FT, Payer, Paid To & Date).`
               ),
         });
       }
@@ -1027,8 +1036,8 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       setPayError(
         getText(
           lang,
-          'ተከፋይ (Paid To) የዕድሩ የባንክ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም።',
-          'Receipt rejected: Paid To is not the Edir bank account. Matching the amount alone cannot let the transaction pass.'
+          'ተከፋይ የዕድሩ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል።',
+          'Rejected: Paid To is not the Edir account.'
         )
       );
       return;
@@ -1038,8 +1047,8 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
       setPayError(
         getText(
           lang,
-          'ተከፋይ (Paid To) የዕድሩ የባንክ ሂሳብ መሆኑ በHD ንባብ አልተረጋገጠም — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም። እባክዎ «በHD በድጋሚ አንብብ» ይጫኑ ወይም ግልጽ የዕድር ደረሰኝ ያያይዙ።',
-          'Paid To has not been verified as the Edir bank account — matching the amount alone cannot let the transaction pass. Click "Re-read in HD" or attach a clear Edir receipt.'
+          'ተከፋይ (Paid To) አልተነበበም፤ በHD በድጋሚ ያንብቡ።',
+          'Paid To not detected; please re-scan in HD.'
         )
       );
       return;
@@ -2578,13 +2587,13 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                       {hasPaidToMismatch
                         ? getText(
                             lang,
-                            'ተከፋይ (Paid To) የዕድሩ የባንክ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም።',
-                            'Receipt rejected: Paid To is NOT the Edir bank account. Matching the amount alone cannot let this transaction pass.'
+                            'ተከፋይ የዕድሩ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል።',
+                            'Rejected: Paid To is not the Edir account.'
                           )
                         : getText(
                             lang,
-                            'ተከፋይ (Paid To) በዕድሩ ሂሳብ መግባቱ ገና አልተረጋገጠም — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም። እባክዎ «በHD በድጋሚ አንብብ» ይጫኑ።',
-                            'Paid To has not been verified as the Edir bank account — matching the amount alone cannot pass. Click "Re-read in HD" or attach a clear Edir receipt.'
+                            'ተከፋይ (Paid To) አልተነበበም፤ በHD በድጋሚ ያንብቡ።',
+                            'Paid To not detected; please re-scan in HD.'
                           )}
                     </span>
                   </div>

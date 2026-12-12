@@ -465,9 +465,13 @@ export function validateReceiptsCommissionRule(
 function doesAccountMatchTarget(rawAcct: string, targetDigits: string): boolean {
   const trimmed = rawAcct.trim().replace(/[\s-]+/g, '');
   if (!trimmed || !targetDigits) return false;
-  const masked = trimmed.match(/^(\d{2,6})[*xX#•]+(\d{3,6})$/);
+  const masked = trimmed.match(/^(\d{1,6})[*xX#•]+(\d{3,6})$/);
   if (masked) {
     return targetDigits.startsWith(masked[1]) && targetDigits.endsWith(masked[2]);
+  }
+  const suffixMasked = trimmed.match(/^[*xX#•]+(\d{4,6})$/);
+  if (suffixMasked) {
+    return targetDigits.endsWith(suffixMasked[1]);
   }
   const cleanDigits = trimmed.replace(/\D+/g, '');
   if (cleanDigits.length < 4) return false;
@@ -479,7 +483,7 @@ function doesAccountMatchTarget(rawAcct: string, targetDigits: string): boolean 
 
 function extractEmbeddedAccountCandidates(text: string): string[] {
   const candidates: string[] = [];
-  const maskedMatches = text.match(/\b\d{2,6}[*xX#•]+\d{3,6}\b/g) || [];
+  const maskedMatches = text.match(/\b\d{1,6}[*xX#•]+\d{3,6}\b/g) || [];
   candidates.push(...maskedMatches);
   const longDigitMatches = text.match(/\b\d{8,16}\b/g) || [];
   candidates.push(...longDigitMatches);
@@ -850,8 +854,8 @@ export function evaluateReceiptPaidToAuthorization(
       hasMismatch: true,
       hasMissing,
       mismatchedValues,
-      reasonAm: `ተከፋይ (Paid To)${label} የዕድሩ የባንክ ሂሳብ አይደለም! የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ሊጸድቅ አይችልም — እባክዎ ደረሰኙን ውድቅ (Reject) ያድርጉ።`,
-      reasonEn: `Paid To${label} is NOT the Edir bank account! Matching the amount alone cannot authorize this transaction — please Reject this receipt.`,
+      reasonAm: `ተከፋይ የዕድሩ ሂሳብ ስላልሆነ ውድቅ ተደርጓል${label}።`,
+      reasonEn: `Rejected: Paid To is not the Edir account${label}.`,
     };
   }
 
@@ -861,10 +865,8 @@ export function evaluateReceiptPaidToAuthorization(
       hasMismatch: false,
       hasMissing: true,
       mismatchedValues: [],
-      reasonAm:
-        'ተከፋይ (Paid To) በዕድሩ ሂሳብ መግባቱ ገና አልተረጋገጠም። የገንዘብ መጠን ብቻ ስለተመሳሰለ ሊጸድቅ አይችልም — መጀመሪያ «በHD አንብብ እና አረጋግጥ» ይጫኑ ወይም ውድቅ ያድርጉ።',
-      reasonEn:
-        'Paid To has not been verified as the Edir bank account. Matching the amount alone cannot authorize this transaction — run "HD Scan & Verify" first or Reject.',
+      reasonAm: 'ተከፋይ (Paid To) አልተነበበም — በHD በድጋሚ ያንብቡ ወይም ውድቅ ያድርጉ።',
+      reasonEn: 'Paid To not detected — re-scan in HD or Reject.',
     };
   }
 
@@ -1166,38 +1168,115 @@ function parseEthiopianReceiptTextToDetails(
     }
   }
 
+  const labelStop =
+    '(?=\\s{2,}|\\s*\\n|\\s+(?:Account(?:\\s*No\\.?)?|Acc(?:ount)?|Branch|Payment\\s*Date|Transaction\\s*(?:Date|ID|Reference)|Reference\\s*No|Ref\\.?\\s*No|Date|Transferred\\s*Amount|Total\\s*Amount|Amount|Reason|Remark|Narration|Status|Commission|Receiver|Paid\\s*To|Payee|Beneficiary)\\b|$)';
+
   if (!details.payerName) {
     const payerMatch = text.match(
-      /(?:Payer(?:\s*Name)?|Sender(?:\s*Name)?|From\s*Account\s*Name|Debited\s*Customer|Paid\s*By)\s*[:#-][ \t]*([^\r\n]+)/i
+      new RegExp(
+        `(?:Payer(?:\\s*Name)?|Sender(?:\\s*Name)?|From\\s*Account\\s*Name|Source\\s*Account\\s*Name|Debited\\s*Customer|Paid\\s*By|Remitter|ከፋይ(?:\\s*ስም)?)\\s*(?:[:#-]|\\r?\\n|[ \\t]{1,})[ \\t]*([^\\r\\n]+?)${labelStop}`,
+        'i'
+      )
     );
     if (payerMatch) {
-      const clean = payerMatch[1]
-        .split(/\s{2,}|(?:\s+(?:Account|Acc|Date|Amount|Receiver|Payee|Paid\s*To|Transaction|Reference)\b)/i)[0]
-        .trim();
-      if (clean.length >= 2) details.payerName = clean;
+      const clean = payerMatch[1].replace(/^[:#\-\s]+/, '').trim();
+      if (clean.length >= 2 && !/^1\*{2,}\d+$/.test(clean)) details.payerName = clean;
     }
   }
 
   if (!details.payeeName) {
     const payeeMatch = text.match(
-      /(?:Paid\s*To|Payee(?:\s*Name)?|Receiver(?:\s*Name)?|Beneficiary(?:\s*Name)?|Credited\s*Customer)\s*[:#-][ \t]*([^\r\n]+)/i
+      new RegExp(
+        `(?:Paid\\s*To|Payee(?:\\s*Name)?|Receiver(?:\\s*Name)?|Recipient(?:\\s*Name)?|Beneficiary(?:\\s*Name)?|Credited\\s*(?:Customer|Party(?:\\s*Name)?|Account\\s*Name)|Transfer\\s*To|To\\s*Account\\s*Name|Account\\s*Holder(?:\\s*Name)?|ተከፋይ(?:\\s*ስም)?|የተቀባይ\\s*ስም|ተቀባይ)\\s*(?:[:#-]|\\r?\\n|[ \\t]{1,})[ \\t]*([^\\r\\n]+?)${labelStop}`,
+        'i'
+      )
     );
     if (payeeMatch) {
-      const clean = payeeMatch[1]
-        .split(/\s{2,}|(?:\s+(?:Account|Acc|Date|Amount|Transaction|Reference)\b)/i)[0]
-        .trim();
+      const clean = payeeMatch[1].replace(/^[:#\-\s]+/, '').trim();
+      if (
+        clean.length >= 2 &&
+        !/^1\*{2,}\d+$/.test(clean) &&
+        !/^commercial\s+bank\s+of\s+ethiopia$/i.test(clean)
+      ) {
+        details.payeeName = clean;
+      }
+    }
+  }
+
+  if (!details.payeeName) {
+    const narrationMatch = text.match(
+      /(?:debited\s+from\s+.+?\s+for|transferred\s+(?:ETB|Birr)?[\d,.\s]+\s+to)\s+([A-Z\p{L}][^\r\n,;]{2,80}?)(?=\s+(?:on\s+\d|with\s+transaction|Account|ETB|\(|-\s*ETB)|$)/iu
+    );
+    if (narrationMatch) {
+      const clean = narrationMatch[1].replace(/[-–]\s*$/, '').trim();
       if (clean.length >= 2) details.payeeName = clean;
     }
   }
 
   if (!details.payeeAccountNumber) {
-    const acctMatch = text.match(
-      /(?:Receiver\s*Account(?:\s*No\.?)?|Beneficiary\s*Account(?:\s*No\.?)?|To\s*Account(?:\s*No\.?)?|Account\s*No\.?)\s*[:#-]\s*(10\d{10,14}|\*{2,}\d{4}|10\d{2}\*+\d{4})/i
+    const acctTokenPattern = '(\\d{1,6}\\*{2,}\\d{3,6}|\\*{2,}\\d{4,6}|10\\d{10,14}|\\d{10,16})';
+    const explicitReceiverAcctMatch = text.match(
+      new RegExp(
+        `(?:Receiver\\s*Account(?:\\s*No\\.?)?|Beneficiary\\s*Account(?:\\s*No\\.?)?|Credited\\s*Account(?:\\s*No\\.?)?|To\\s*Account(?:\\s*No\\.?)?|Paid\\s*To\\s*Account(?:\\s*No\\.?)?|Bank\\s*Account\\s*Number)\\s*(?:[:#-]|\\r?\\n|\\s)+${acctTokenPattern}`,
+        'i'
+      )
     );
-    if (acctMatch) details.payeeAccountNumber = acctMatch[1].trim();
+    if (explicitReceiverAcctMatch) {
+      details.payeeAccountNumber = explicitReceiverAcctMatch[1].trim();
+    } else {
+      const receiverSectionMatch = text.match(
+        /(?:Paid\s*To|Payee|Receiver|Recipient|Beneficiary|Credited|Transfer\s*To|ተከፋይ|ተቀባይ)[\s\S]{0,220}/i
+      );
+      if (receiverSectionMatch) {
+        const sectionAcctMatch = receiverSectionMatch[0].match(
+          new RegExp(`(?:Account(?:\\s*No\\.?)?|Acc(?:ount)?\\s*(?:No\\.?)?)\\s*(?:[:#-]|\\r?\\n|\\s)+${acctTokenPattern}`, 'i')
+        );
+        if (sectionAcctMatch) {
+          details.payeeAccountNumber = sectionAcctMatch[1].trim();
+        }
+      }
+    }
   }
 
   return details;
+}
+
+async function createContrastUpscaledDataUrl(imageDataUrl: string): Promise<string | null> {
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const i = new Image();
+      i.crossOrigin = 'anonymous';
+      i.onload = () => resolve(i);
+      i.onerror = reject;
+      i.src = imageDataUrl;
+    });
+    const maxDim = 2200;
+    const scale = Math.min(2.2, maxDim / Math.max(img.width || 1, img.height || 1));
+    const w = Math.max(1, Math.round(img.width * Math.max(1, scale)));
+    const h = Math.max(1, Math.round(img.height * Math.max(1, scale)));
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+    for (let idx = 0; idx < d.length; idx += 4) {
+      const lum = 0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2];
+      // Boost mid-tone contrast cleanly for gray CBE labels without crushing anti-aliased fonts
+      const boosted = Math.max(0, Math.min(255, Math.round((lum - 128) * 1.45 + 128)));
+      d[idx] = boosted;
+      d[idx + 1] = boosted;
+      d[idx + 2] = boosted;
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return c.toDataURL('image/png');
+  } catch {
+    return null;
+  }
 }
 
 async function runClientOcrFallback(
@@ -1210,7 +1289,15 @@ async function runClientOcrFallback(
     try {
       const result = await worker.recognize(imageDataUrl);
       const ocrText = result?.data?.text || '';
-      return parseEthiopianReceiptTextToDetails(ocrText, qrDetails);
+      let merged = parseEthiopianReceiptTextToDetails(ocrText, qrDetails);
+      if (!merged.payeeName || !merged.transactionId) {
+        const enhancedUrl = await createContrastUpscaledDataUrl(imageDataUrl);
+        if (enhancedUrl) {
+          const pass2 = await worker.recognize(enhancedUrl);
+          merged = parseEthiopianReceiptTextToDetails(pass2?.data?.text || '', merged);
+        }
+      }
+      return merged;
     } finally {
       await worker.terminate().catch(() => {});
     }
@@ -1276,11 +1363,73 @@ function extractFallbackDetailsFromQrText(qrText?: string): FallbackReceiptDetai
   return details;
 }
 
-function extractFallbackDetailsFromPdfBytes(buffer: ArrayBuffer): FallbackReceiptDetails {
+async function inflatePdfStreamInBrowser(bytes: Uint8Array): Promise<string | null> {
+  if (typeof DecompressionStream === 'undefined') return null;
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  for (const format of ['deflate', 'deflate-raw'] as const) {
+    try {
+      const ds = new DecompressionStream(format);
+      const stream = new Blob([copy.buffer]).stream().pipeThrough(ds);
+      const outBuf = await new Response(stream).arrayBuffer();
+      return new TextDecoder('latin1').decode(outBuf);
+    } catch {
+      // Try next deflate framing
+    }
+  }
+  return null;
+}
+
+async function extractFallbackDetailsFromPdfBytes(
+  buffer: ArrayBuffer
+): Promise<FallbackReceiptDetails> {
   try {
-    const decoder = new TextDecoder('latin1');
-    const text = decoder.decode(buffer.slice(0, 512 * 1024));
-    return parseEthiopianReceiptTextToDetails(text);
+    const rawBytes = new Uint8Array(buffer.slice(0, 1024 * 1024));
+    const latin = new TextDecoder('latin1').decode(rawBytes);
+    const decodedChunks: string[] = [];
+
+    if (typeof DecompressionStream !== 'undefined') {
+      const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+      let match: RegExpExecArray | null;
+      while ((match = streamRegex.exec(latin)) !== null) {
+        const startOffset = match.index + match[0].indexOf(match[1]);
+        const endOffset = startOffset + match[1].length;
+        const inflated = await inflatePdfStreamInBrowser(rawBytes.slice(startOffset, endOffset));
+        if (inflated) {
+          const tjArrays = inflated.match(/\[(?:[^[\]]|\([^()\\]*(?:\\.[^()\\]*)*\))*\]\s*TJ/g);
+          if (tjArrays && tjArrays.length > 0) {
+            for (const tj of tjArrays) {
+              const parts = tj.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g);
+              if (parts && parts.length > 0) {
+                const joined = parts
+                  .map((p) => p.slice(1, -1).replace(/\\([()\\])/g, '$1').replace(/[^\x20-\x7E]/g, ' '))
+                  .join('');
+                if (joined.trim()) decodedChunks.push(joined.trim());
+              }
+            }
+          }
+          const literals = inflated.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*(?:Tj|'|")/g);
+          if (literals && literals.length > 0) {
+            decodedChunks.push(
+              literals
+                .map((m) =>
+                  m
+                    .replace(/\)\s*(?:Tj|'|")$/, ')')
+                    .slice(1, -1)
+                    .replace(/\\([()\\])/g, '$1')
+                    .replace(/[^\x20-\x7E]/g, ' ')
+                )
+                .join(' ')
+            );
+          }
+        }
+        if (decodedChunks.join('\n').length > 24000) break;
+      }
+    }
+
+    const combinedText =
+      decodedChunks.length > 0 ? decodedChunks.join('\n') : latin;
+    return parseEthiopianReceiptTextToDetails(combinedText);
   } catch {
     return {};
   }
@@ -1320,7 +1469,7 @@ async function prepareReceiptPayload(file: File): Promise<{
 
   if (detectedMime === 'application/pdf') {
     const buffer = await file.arrayBuffer().catch(() => null);
-    const pdfDetails = buffer ? extractFallbackDetailsFromPdfBytes(buffer) : undefined;
+    const pdfDetails = buffer ? await extractFallbackDetailsFromPdfBytes(buffer) : undefined;
     return {
       mimeType: detectedMime,
       base64Data: rawBase64,
@@ -1533,6 +1682,11 @@ export async function extractReceiptFields(
         ? data.scanMode
         : 'hd';
 
+    const resolvedPayeeAccount =
+      typeof data.payeeAccountNumber === 'string' && data.payeeAccountNumber.trim()
+        ? data.payeeAccountNumber.trim()
+        : qrDetails?.payeeAccountNumber || pdfDetails?.payeeAccountNumber;
+
     return {
       ok: true,
       amount: resolvedAmount,
@@ -1542,10 +1696,7 @@ export async function extractReceiptFields(
       referenceNumber: resolvedRefNo,
       payerName: resolvedPayer,
       payeeName: resolvedPayee,
-      payeeAccountNumber:
-        typeof data.payeeAccountNumber === 'string'
-          ? data.payeeAccountNumber
-          : undefined,
+      payeeAccountNumber: resolvedPayeeAccount,
       paymentDate: resolvedDateRaw,
       bankChannel: resolvedChannel,
       scanMode,

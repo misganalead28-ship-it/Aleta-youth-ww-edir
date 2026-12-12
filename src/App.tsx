@@ -612,19 +612,15 @@ export default function App() {
       if (paidToVer.paidToStatus === 'mismatch') {
         return {
           ok: false,
-          errorAm:
-            'ተከፋይ (Paid To) የዕድሩ የባንክ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም።',
-          errorEn:
-            'Receipt rejected: Paid To is NOT the Edir bank account. Matching the amount alone cannot let this transaction pass.',
+          errorAm: 'ተከፋይ የዕድሩ ሂሳብ ስላልሆነ ደረሰኙ ውድቅ ተደርጓል።',
+          errorEn: 'Rejected: Paid To is not the Edir account.',
         };
       }
       if (paidToVer.paidToStatus !== 'matched') {
         return {
           ok: false,
-          errorAm:
-            'ተከፋይ (Paid To) በዕድሩ የባንክ ሂሳብ መግባቱ አልተረጋገጠም — የገንዘብ መጠን ብቻ ስለተመሳሰለ ትራንዛክሽኑ ማለፍ አይችልም።',
-          errorEn:
-            'Receipt blocked: Paid To has not been verified as the Edir bank account. Matching the amount alone cannot let this transaction pass.',
+          errorAm: 'ተከፋይ (Paid To) አልተነበበም፤ በHD በድጋሚ ያንብቡ።',
+          errorEn: 'Paid To not detected; please re-scan in HD.',
         };
       }
     }

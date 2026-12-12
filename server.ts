@@ -416,27 +416,71 @@ function parseReceiptFallbackFromText(
     }
   }
 
-  // 5. Payer / Payee / Account
+  // 5. Payer / Payee / Receiver Account (supports colon OR table/newline layout without colon, plus CBE narration)
+  const labelStop =
+    '(?=\\s{2,}|\\s*\\n|\\s+(?:Account(?:\\s*No\\.?)?|Acc(?:ount)?|Branch|Payment\\s*Date|Transaction\\s*(?:Date|ID|Reference)|Reference\\s*No|Ref\\.?\\s*No|Date|Transferred\\s*Amount|Total\\s*Amount|Amount|Reason|Remark|Narration|Status|Commission|Receiver|Paid\\s*To|Payee|Beneficiary)\\b|$)';
+
   const payerMatch = combined.match(
-    /(?:Payer(?:\s*Name)?|Sender(?:\s*Name)?|From\s*Account\s*Name|Source\s*Account\s*Name|Debited\s*Customer|Paid\s*By|Remitter)\s*[:#-][ \t]*([^\r\n]+?)(?=\s{2,}|(?:\s+(?:Account|Acc|Branch|Date|Amount|Receiver|Payee|Paid\s*To|Transaction|Reference|Status)\b)|$)/i
+    new RegExp(
+      `(?:Payer(?:\\s*Name)?|Sender(?:\\s*Name)?|From\\s*Account\\s*Name|Source\\s*Account\\s*Name|Debited\\s*Customer|Paid\\s*By|Remitter|ከፋይ(?:\\s*ስም)?)\\s*(?:[:#-]|\\r?\\n|[ \\t]{1,})[ \\t]*([^\\r\\n]+?)${labelStop}`,
+      'i'
+    )
   );
   if (payerMatch) {
-    const clean = payerMatch[1].trim();
-    if (clean.length >= 2) out.payerName = clean;
+    const clean = payerMatch[1].replace(/^[:#\-\s]+/, '').trim();
+    if (clean.length >= 2 && !/^1\*{2,}\d+$/.test(clean)) out.payerName = clean;
   }
 
   const payeeMatch = combined.match(
-    /(?:Paid\s*To|Payee(?:\s*Name)?|Receiver(?:\s*Name)?|Beneficiary(?:\s*Name)?|Credited\s*(?:Customer|Account\s*Name)|To\s*Account\s*Name)\s*[:#-][ \t]*([^\r\n]+?)(?=\s{2,}|(?:\s+(?:Account|Acc|Branch|Date|Amount|Transaction|Reference|Status)\b)|$)/i
+    new RegExp(
+      `(?:Paid\\s*To|Payee(?:\\s*Name)?|Receiver(?:\\s*Name)?|Recipient(?:\\s*Name)?|Beneficiary(?:\\s*Name)?|Credited\\s*(?:Customer|Party(?:\\s*Name)?|Account\\s*Name)|Transfer\\s*To|To\\s*Account\\s*Name|Account\\s*Holder(?:\\s*Name)?|ተከፋይ(?:\\s*ስም)?|የተቀባይ\\s*ስም|ተቀባይ)\\s*(?:[:#-]|\\r?\\n|[ \\t]{1,})[ \\t]*([^\\r\\n]+?)${labelStop}`,
+      'i'
+    )
   );
   if (payeeMatch) {
-    const clean = payeeMatch[1].trim();
-    if (clean.length >= 2) out.payeeName = clean;
+    const clean = payeeMatch[1].replace(/^[:#\-\s]+/, '').trim();
+    if (
+      clean.length >= 2 &&
+      !/^1\*{2,}\d+$/.test(clean) &&
+      !/^commercial\s+bank\s+of\s+ethiopia$/i.test(clean)
+    ) {
+      out.payeeName = clean;
+    }
   }
 
-  const acctMatch = combined.match(
-    /(?:Receiver\s*Account(?:\s*No\.?)?|Beneficiary\s*Account(?:\s*No\.?)?|Credited\s*Account(?:\s*No\.?)?|To\s*Account(?:\s*No\.?)?|Account\s*No\.?|Acc(?:ount)?)\s*[:#-]\s*(10\d{10,14}|\*{2,}[0-9]{4}|10\d{2}\*+\d{4})/i
+  if (!out.payeeName) {
+    const narrationMatch = combined.match(
+      /(?:debited\s+from\s+.+?\s+for|transferred\s+(?:ETB|Birr)?[\d,.\s]+\s+to)\s+([A-Z\p{L}][^\r\n,;]{2,80}?)(?=\s+(?:on\s+\d|with\s+transaction|Account|ETB|\(|-\s*ETB)|$)/iu
+    );
+    if (narrationMatch) {
+      const clean = narrationMatch[1].replace(/[-–]\s*$/, '').trim();
+      if (clean.length >= 2) out.payeeName = clean;
+    }
+  }
+
+  // Extract destination account ONLY from explicit receiver-account labels OR after a Receiver/Paid To section
+  const acctTokenPattern = '(\\d{1,6}\\*{2,}\\d{3,6}|\\*{2,}\\d{4,6}|10\\d{10,14}|\\d{10,16})';
+  const explicitReceiverAcctMatch = combined.match(
+    new RegExp(
+      `(?:Receiver\\s*Account(?:\\s*No\\.?)?|Beneficiary\\s*Account(?:\\s*No\\.?)?|Credited\\s*Account(?:\\s*No\\.?)?|To\\s*Account(?:\\s*No\\.?)?|Paid\\s*To\\s*Account(?:\\s*No\\.?)?|Bank\\s*Account\\s*Number)\\s*(?:[:#-]|\\r?\\n|\\s)+${acctTokenPattern}`,
+      'i'
+    )
   );
-  if (acctMatch) out.payeeAccountNumber = acctMatch[1].trim();
+  if (explicitReceiverAcctMatch) {
+    out.payeeAccountNumber = explicitReceiverAcctMatch[1].trim();
+  } else {
+    const receiverSectionMatch = combined.match(
+      /(?:Paid\s*To|Payee|Receiver|Recipient|Beneficiary|Credited|Transfer\s*To|ተከፋይ|ተቀባይ)[\s\S]{0,220}/i
+    );
+    if (receiverSectionMatch) {
+      const sectionAcctMatch = receiverSectionMatch[0].match(
+        new RegExp(`(?:Account(?:\\s*No\\.?)?|Acc(?:ount)?\\s*(?:No\\.?)?)\\s*(?:[:#-]|\\r?\\n|\\s)+${acctTokenPattern}`, 'i')
+      );
+      if (sectionAcctMatch) {
+        out.payeeAccountNumber = sectionAcctMatch[1].trim();
+      }
+    }
+  }
 
   return out;
 }
@@ -623,8 +667,8 @@ async function startServer() {
         '4. transferredAmount: Numeric principal amount transferred to the beneficiary EXCLUDING bank commission/service charge/VAT (if itemized separately; else 0).',
         '5. bankCommission: Exact numeric sum of bank service fee / commission + VAT charged on top of the transfer (e.g. Commission 5.00 + VAT 0.75 = 5.75). Use 0 if none or not itemized.',
         '6. payerName: Exact Payer / Sender / From Account Holder / Debited Customer / Paid By full name printed on the receipt (NEVER the bank name and NEVER the receiver/Paid To).',
-        '7. payeeName: Exact Paid To / Payee / Receiver / Beneficiary / Credited Customer / To Account Holder name printed on the receipt (for example "Aleta Wondo Youth Mutual Aid Edir", "ALETA WONDO...", or exact person/organization printed in the Receiver/Paid To row). Never copy payerName into payeeName.',
-        '8. payeeAccountNumber: Exact destination / receiver / Paid To bank account number printed on the receipt (keep digits or masked format like 1000****3898 or 1000772333898).',
+        '7. payeeName: Exact Paid To / Receiver / Payee / Recipient / Beneficiary / Credited Customer / To Account Holder name printed on the receipt (on CBE receipts look carefully at the "Receiver" row, "Paid To" row, or "... debited from [Payer] for [Payee]"; on Telebirr look at "Account Holder Name" / "Receiver Name" / "To"). Never return the bank name ("Commercial Bank of Ethiopia") as payeeName and never copy payerName into payeeName.',
+        '8. payeeAccountNumber: Exact destination / Receiver / Paid To bank account number printed below Receiver or Paid To (keep exact digits or masked format like 1****3898, 1000****3898, or 1000772333898; do NOT return the Payer account).',
         '9. paymentDate: Exact payment/transaction date normalized strictly to YYYY-MM-DD (never swap day and month: Ethiopian receipts commonly use DD/MM/YYYY or DD-MMM-YYYY). Empty string if unreadable.',
         '10. bankChannel: "CBE" if Commercial Bank of Ethiopia / CBE Birr, "Coop" if Cooperative Bank of Oromia / Coopay, else empty string.',
         rawQrHint ? `Hint decoded from QR code on the receipt: ${rawQrHint}` : '',
@@ -797,15 +841,26 @@ async function startServer() {
         return;
       }
 
-      const payeeAccountNumber =
+      let payeeAccountNumber =
         cleanExtractedId(parsed.payeeAccountNumber) || fallback.payeeAccountNumber;
+      let rawPayeeName = cleanExtractedId(parsed.payeeName);
+      if (
+        rawPayeeName &&
+        /^(?:commercial\s+bank\s+of\s+ethiopia|cooperative\s+bank\s+of\s+oromia|telebirr|cbe\s+birr)$/i.test(
+          rawPayeeName
+        )
+      ) {
+        rawPayeeName = undefined;
+      }
       let rawTxId = cleanTransactionCandidate(parsed.transactionId, payeeAccountNumber);
       let rawRefNo = cleanTransactionCandidate(parsed.referenceNumber, payeeAccountNumber);
 
-      // Focused 2nd-Pass FT Hunt: if Pass 1 succeeded cleanly on amount/names/date
-      // but missed the FT / Transaction ID, run a dedicated high-detail OCR pass strictly for the transaction ID.
-      if (!rawTxId && !rawRefNo && !fallback.transactionId && hdMode) {
-        const ftHuntModels: {
+      // Focused 2nd-Pass Hunt: if Pass 1 missed FT/Transaction ID OR missed Paid To / Receiver name,
+      // run a dedicated high-detail OCR pass strictly targeting whichever critical fields are missing.
+      const needsFtHunt = !rawTxId && !rawRefNo && !fallback.transactionId;
+      const needsPayeeHunt = !rawPayeeName && !fallback.payeeName;
+      if ((needsFtHunt || needsPayeeHunt) && hdMode) {
+        const huntModels: {
           model: string;
           thinkingLevel: ThinkingLevel;
           partResolution: PartMediaResolutionLevel;
@@ -836,7 +891,7 @@ async function startServer() {
                 },
               ];
 
-        const ftSchema = {
+        const huntSchema = {
           type: Type.OBJECT,
           properties: {
             transactionId: {
@@ -848,62 +903,105 @@ async function startServer() {
               type: Type.STRING,
               description: 'Exact secondary reference/invoice code if different.',
             },
+            payeeName: {
+              type: Type.STRING,
+              description:
+                'Exact Receiver / Paid To / Beneficiary / To Account Holder name (NOT the Payer and NOT the bank name).',
+            },
+            payeeAccountNumber: {
+              type: Type.STRING,
+              description:
+                'Exact destination / Receiver / Paid To bank account number (e.g. 1****3898, 1000****3898, or 1000772333898).',
+            },
             rawCodeLines: {
               type: Type.STRING,
               description: 'Exact verbatim line(s) containing Reference No / Transaction ID / FT code.',
             },
+            rawPayeeLines: {
+              type: Type.STRING,
+              description: 'Exact verbatim line(s) containing Receiver / Paid To / Beneficiary name and account.',
+            },
           },
         };
 
-        const ftPrompt = [
-          'FOCUS ONLY ON FINDING THE TRANSACTION ID / FT / REFERENCE NUMBER ON THIS RECEIPT.',
-          'Read EVERY small line, table cell, header, footer, watermark, QR URL text, and label on this Ethiopian bank/mobile-money receipt:',
-          '- CBE Mobile / Internet / Advice: look next to "Reference No.", "Reference No. (VAT Invoice No)", "Transaction Reference", or codes starting with FT... (e.g. FT25344K9L1M).',
-          '- Telebirr: look next to "Transaction Number", "Transaction ID", "Receipt No" (e.g. BJE..., CJK..., etc.).',
-          '- CBE Birr: look next to "Txn ID", "Transaction ID", "Receipt Number".',
-          '- Coopay / Cooperative Bank of Oromia / Abyssinia / Dashen / Awash / Hibret: look next to "Ref No", "FT", "Trx ID", "RRN", "Confirmation Code".',
-          '- Amharic labels: የግብይት መለያ, ትራንዛክሽን መለያ, ትራንዛክሽን ቁጥር, ሪፈረንስ ቁጥር, ደረሰኝ ቁጥር.',
-          '- NEVER return the bank account number (1000...) or phone number (09...). Transcribe every letter and digit of the FT / Transaction code accurately.',
+        const huntPrompt = [
+          'FOCUS ON EXTRACTING THE EXACT MISSING RECEIPT FIELDS WITHOUT GUESSING:',
+          needsFtHunt
+            ? '- TRANSACTION ID / FT / REFERENCE NO: Look next to "Reference No.", "Reference No. (VAT Invoice No)", "Transaction Reference", "Transaction Number", "Txn ID", "RRN", "FT...", or "የግብይት መለያ / ሪፈረንስ ቁጥር". Never return an account or phone number.'
+            : '',
+          needsPayeeHunt
+            ? '- PAID TO / RECEIVER NAME & ACCOUNT: Look at the "Receiver", "Paid To", "Payee", "Recipient", "Beneficiary", "Transfer To", "Credited Party", "To", or "ተከፋይ / ተቀባይ" row, OR the "... debited from [Payer] for [Payee]" narration text. Transcribe the exact recipient name and receiver account number (e.g. 1****3898 or 1000772333898). Do NOT copy the Payer name or the bank name.'
+            : '',
           rawQrHint ? `QR hint: ${rawQrHint}` : '',
           pdfExtractedText ? `PDF text:\n${pdfExtractedText.slice(0, 3500)}` : '',
         ]
           .filter(Boolean)
           .join('\n');
 
-        for (const hunt of ftHuntModels) {
+        for (const hunt of huntModels) {
           try {
             const mediaPart = createPartFromBase64(
               cleanBase64,
               normalizedMime,
               hunt.partResolution
             );
-            const ftResp = await ai.models.generateContent({
+            const huntResp = await ai.models.generateContent({
               model: hunt.model,
               contents: {
-                parts: [mediaPart, { text: ftPrompt }],
+                parts: [mediaPart, { text: huntPrompt }],
               },
               config: {
                 thinkingConfig: { thinkingLevel: hunt.thinkingLevel },
                 responseMimeType: 'application/json',
-                responseSchema: ftSchema,
+                responseSchema: huntSchema,
               },
             });
-            const ftJson = JSON.parse(
-              (ftResp.text || '{}')
+            const huntJson = JSON.parse(
+              (huntResp.text || '{}')
                 .trim()
                 .replace(/^```(?:json)?\s*/i, '')
                 .replace(/```\s*$/i, '')
                 .trim()
             ) as Record<string, unknown>;
-            const foundTx = cleanTransactionCandidate(ftJson.transactionId, payeeAccountNumber);
-            const foundRef = cleanTransactionCandidate(ftJson.referenceNumber, payeeAccountNumber);
-            const rawLineParsed =
-              typeof ftJson.rawCodeLines === 'string'
-                ? parseReceiptFallbackFromText(ftJson.rawCodeLines)
+
+            const huntedPayeeAcct = cleanExtractedId(huntJson.payeeAccountNumber);
+            if (!payeeAccountNumber && huntedPayeeAcct) {
+              payeeAccountNumber = huntedPayeeAcct;
+            }
+            const rawPayeeParsed =
+              typeof huntJson.rawPayeeLines === 'string'
+                ? parseReceiptFallbackFromText(huntJson.rawPayeeLines)
                 : {};
-            rawTxId = foundTx || rawLineParsed.transactionId;
-            rawRefNo = foundRef || rawLineParsed.referenceNumber;
-            if (rawTxId || rawRefNo) break;
+            let huntedPayee = cleanExtractedId(huntJson.payeeName);
+            if (
+              huntedPayee &&
+              /^(?:commercial\s+bank\s+of\s+ethiopia|cooperative\s+bank\s+of\s+oromia|telebirr|cbe\s+birr)$/i.test(
+                huntedPayee
+              )
+            ) {
+              huntedPayee = undefined;
+            }
+            if (!rawPayeeName) {
+              rawPayeeName = huntedPayee || rawPayeeParsed.payeeName;
+            }
+            if (!payeeAccountNumber && rawPayeeParsed.payeeAccountNumber) {
+              payeeAccountNumber = rawPayeeParsed.payeeAccountNumber;
+            }
+
+            if (needsFtHunt) {
+              const foundTx = cleanTransactionCandidate(huntJson.transactionId, payeeAccountNumber);
+              const foundRef = cleanTransactionCandidate(huntJson.referenceNumber, payeeAccountNumber);
+              const rawLineParsed =
+                typeof huntJson.rawCodeLines === 'string'
+                  ? parseReceiptFallbackFromText(huntJson.rawCodeLines)
+                  : {};
+              rawTxId = foundTx || rawLineParsed.transactionId || rawTxId;
+              rawRefNo = foundRef || rawLineParsed.referenceNumber || rawRefNo;
+            }
+
+            const gotFt = !needsFtHunt || Boolean(rawTxId || rawRefNo);
+            const gotPayee = !needsPayeeHunt || Boolean(rawPayeeName);
+            if (gotFt && gotPayee) break;
           } catch {
             // Try next hunt model cleanly
           }
@@ -945,7 +1043,7 @@ async function startServer() {
       const transactionId = rawTxId || rawRefNo || fallback.transactionId;
       const referenceNumber = rawRefNo || rawTxId || fallback.referenceNumber;
       const payerName = cleanExtractedId(parsed.payerName) || fallback.payerName;
-      const payeeName = cleanExtractedId(parsed.payeeName) || fallback.payeeName;
+      const payeeName = rawPayeeName || fallback.payeeName;
       const paymentDate =
         normalizeExtractedDate(parsed.paymentDate) || fallback.paymentDate;
       const bankChannel =
