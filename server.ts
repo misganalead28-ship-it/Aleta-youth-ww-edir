@@ -521,7 +521,7 @@ async function startServer() {
 
   app.use(express.json({ limit: '20mb' }));
 
-  app.post('/api/extract-receipt', async (req, res) => {
+  app.post(['/api/extract-receipt', '/api/extract-receipt/'], async (req, res) => {
     try {
       const body = req.body as Record<string, unknown> | undefined;
       if (!body || typeof body !== 'object') {
@@ -975,7 +975,12 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
 
-  if (process.env.NODE_ENV !== 'production') {
+  const distDir = path.resolve(__dirname, 'dist');
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    (process.env.npm_lifecycle_event !== 'dev' && fs.existsSync(distDir));
+
+  if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
@@ -1007,10 +1012,22 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      app.use(
+        express.static(distDir, {
+          setHeaders(res, filePath) {
+            if (
+              filePath.endsWith(`${path.sep}index.html`) ||
+              filePath.endsWith(`${path.sep}sw.js`) ||
+              filePath.endsWith(`${path.sep}manifest.json`)
+            ) {
+              res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            }
+          },
+        })
+      );
       app.get('/{*splat}', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         res.sendFile(path.join(distDir, 'index.html'));
       });
     }

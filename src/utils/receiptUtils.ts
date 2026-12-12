@@ -803,57 +803,267 @@ function extractTransactionIdFromQrText(qrText: string): string | undefined {
   return undefined;
 }
 
-function scanQrCanvas(
-  ctx: CanvasRenderingContext2D,
-  width: number,
-  height: number,
-  boostContrast: boolean
+function tryJsQrOnCrop(
+  srcCanvas: HTMLCanvasElement,
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number,
+  threshold: number | null
 ): string | undefined {
-  const regions: [number, number, number, number][] = [
-    [0, 0, width, height], // Full image
-    [0, Math.floor(height * 0.45), width, Math.ceil(height * 0.55)], // Bottom half
-    [Math.floor(width * 0.1), Math.floor(height * 0.2), Math.ceil(width * 0.8), Math.ceil(height * 0.6)], // Center
-    [Math.floor(width * 0.45), Math.floor(height * 0.45), Math.ceil(width * 0.55), Math.ceil(height * 0.55)], // Bottom-right
-    [Math.floor(width * 0.45), 0, Math.ceil(width * 0.55), Math.ceil(height * 0.5)], // Top-right
-    [0, Math.floor(height * 0.5), Math.ceil(width * 0.55), Math.ceil(height * 0.5)], // Bottom-left
-  ];
+  if (sw < 24 || sh < 24) return undefined;
+  const pad = 24;
+  const work = document.createElement('canvas');
+  work.width = sw + pad * 2;
+  work.height = sh + pad * 2;
+  const wCtx = work.getContext('2d');
+  if (!wCtx) return undefined;
 
-  for (const [x, y, w, h] of regions) {
-    if (w < 32 || h < 32) continue;
-    try {
-      const imgData = ctx.getImageData(x, y, w, h);
-      if (boostContrast) {
-        const d = imgData.data;
-        for (let i = 0; i < d.length; i += 4) {
-          const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-          const v = lum < 140 ? 0 : 255;
-          d[i] = v;
-          d[i + 1] = v;
-          d[i + 2] = v;
+  wCtx.fillStyle = '#FFFFFF';
+  wCtx.fillRect(0, 0, work.width, work.height);
+  wCtx.drawImage(srcCanvas, sx, sy, sw, sh, pad, pad, sw, sh);
+
+  const imgData = wCtx.getImageData(0, 0, work.width, work.height);
+  if (threshold !== null) {
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      const v = lum < threshold ? 0 : 255;
+      d[i] = v;
+      d[i + 1] = v;
+      d[i + 2] = v;
+    }
+  }
+  const decoded = jsQR(imgData.data, work.width, work.height, {
+    inversionAttempts: 'attemptBoth',
+  });
+  return decoded?.data?.trim() || undefined;
+}
+
+function scanJsQrMultiScale(
+  sourceCanvas: HTMLCanvasElement,
+  origWidth: number,
+  origHeight: number
+): string | undefined {
+  const targetMaxDims = [1000, 1500, Math.max(origWidth, origHeight)];
+  const triedDims = new Set<number>();
+
+  for (const maxDim of targetMaxDims) {
+    const clampedDim = Math.min(maxDim, Math.max(origWidth, origHeight));
+    if (triedDims.has(clampedDim) && triedDims.size > 0) continue;
+    triedDims.add(clampedDim);
+
+    const scale = clampedDim / Math.max(origWidth || 1, origHeight || 1);
+    const w = Math.max(1, Math.round(origWidth * scale));
+    const h = Math.max(1, Math.round(origHeight * scale));
+
+    let scaledCanvas = sourceCanvas;
+    if (w !== origWidth || h !== origHeight) {
+      scaledCanvas = document.createElement('canvas');
+      scaledCanvas.width = w;
+      scaledCanvas.height = h;
+      const sCtx = scaledCanvas.getContext('2d');
+      if (!sCtx) continue;
+      sCtx.drawImage(sourceCanvas, 0, 0, w, h);
+    }
+
+    const regions: [number, number, number, number][] = [
+      [0, 0, w, h],
+      [Math.floor(w * 0.1), Math.floor(h * 0.45), Math.ceil(w * 0.8), Math.ceil(h * 0.55)],
+      [0, Math.floor(h * 0.45), w, Math.ceil(h * 0.55)],
+      [Math.floor(w * 0.1), Math.floor(h * 0.6), Math.ceil(w * 0.8), Math.ceil(h * 0.4)],
+      [Math.floor(w * 0.1), Math.floor(h * 0.2), Math.ceil(w * 0.8), Math.ceil(h * 0.6)],
+      [Math.floor(w * 0.45), Math.floor(h * 0.45), Math.ceil(w * 0.55), Math.ceil(h * 0.55)],
+      [Math.floor(w * 0.45), 0, Math.ceil(w * 0.55), Math.ceil(h * 0.5)],
+      [0, Math.floor(h * 0.5), Math.ceil(w * 0.55), Math.ceil(h * 0.5)],
+    ];
+
+    for (const threshold of [null, 140, 110, 175] as (number | null)[]) {
+      for (const [rx, ry, rw, rh] of regions) {
+        try {
+          const hit = tryJsQrOnCrop(scaledCanvas, rx, ry, rw, rh, threshold);
+          if (hit) return hit;
+        } catch {
+          // Continue scanning next region
         }
       }
-      const decoded = jsQR(imgData.data, w, h, {
-        inversionAttempts: 'attemptBoth',
-      });
-      if (decoded?.data && decoded.data.trim()) {
-        return decoded.data.trim();
-      }
-    } catch {
-      // Continue trying remaining regions
     }
   }
   return undefined;
 }
 
-function scanQrMultiRegion(
-  ctx: CanvasRenderingContext2D,
+async function scanQrMultiEngine(
+  img: HTMLImageElement,
+  canvas: HTMLCanvasElement,
   width: number,
   height: number
-): string | undefined {
-  return (
-    scanQrCanvas(ctx, width, height, false) ||
-    scanQrCanvas(ctx, width, height, true)
+): Promise<string | undefined> {
+  // 1. Native Chrome/Android BarcodeDetector (ML Kit hardware QR scanner)
+  try {
+    const DetectorCtor = (
+      window as unknown as {
+        BarcodeDetector?: new (opts?: { formats?: string[] }) => {
+          detect: (src: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
+        };
+      }
+    ).BarcodeDetector;
+    if (DetectorCtor) {
+      const detector = new DetectorCtor({ formats: ['qr_code'] });
+      for (const src of [img, canvas] as ImageBitmapSource[]) {
+        try {
+          const found = await detector.detect(src);
+          const raw = found.find((b) => b.rawValue && b.rawValue.trim())?.rawValue?.trim();
+          if (raw) return raw;
+        } catch {
+          // Try next source
+        }
+      }
+    }
+  } catch {
+    // Fall back to jsQR below
+  }
+
+  // 2. Multi-scale padded jsQR fallback
+  return scanJsQrMultiScale(canvas, width, height);
+}
+
+function parseEthiopianReceiptTextToDetails(
+  text: string,
+  qrDetails?: FallbackReceiptDetails
+): FallbackReceiptDetails {
+  const details: FallbackReceiptDetails = { ...(qrDetails || {}) };
+  if (!text || !text.trim()) return details;
+
+  if (!details.bankChannel) {
+    if (/commercial\s+bank\s+of\s+ethiopia|cbe\s+birr|apps\.cbe\.com\.et/i.test(text)) {
+      details.bankChannel = 'CBE';
+    } else if (/cooperative\s+bank\s+of\s+oromia|coopay/i.test(text)) {
+      details.bankChannel = 'Coop';
+    }
+  }
+
+  if (!details.transactionId) {
+    const ftMatch = text.match(/\b(FT[A-Z0-9]{6,22})\b/i);
+    if (ftMatch) {
+      details.transactionId = ftMatch[1].toUpperCase();
+    } else {
+      const refMatch = text.match(
+        /(?:Transaction\s*(?:ID|No\.?|Number|Code)|Trx\s*(?:ID|No\.?)|Txn\s*ID|Reference\s*(?:No\.?|Number|ID)?(?:\s*\([^)]*\))?|Ref\.?\s*No\.?|Receipt\s*No\.?)\s*[:=#-]?\s*([A-Z0-9-]{6,26})/i
+      );
+      if (
+        refMatch &&
+        !/^10\d{10,14}$/.test(refMatch[1]) &&
+        !/^(?:\+?251|0)?9\d{8}$/.test(refMatch[1])
+      ) {
+        details.transactionId = refMatch[1].trim();
+      }
+    }
+  }
+
+  const transferredMatch = text.match(
+    /(?:Transferred\s*Amount|Principal\s*Amount|Net\s*Amount)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
   );
+  if (transferredMatch && !details.transferredAmount) {
+    details.transferredAmount = parseAmountCandidate(transferredMatch[1]);
+  }
+
+  const commMatch = text.match(
+    /(?:Commission(?:\s*\+\s*VAT)?|Service\s*(?:Charge|Fee)|Bank\s*Charge|Transfer\s*Fee)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
+  );
+  const vatMatch = text.match(
+    /(?:15%\s*VAT|VAT\s*(?:\(\d+%\))?|VAT\s*on\s*Commission)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
+  );
+  if ((commMatch || vatMatch) && details.bankCommission === undefined) {
+    const commVal = commMatch ? parseAmountCandidate(commMatch[1]) ?? 0 : 0;
+    const vatVal = vatMatch ? parseAmountCandidate(vatMatch[1]) ?? 0 : 0;
+    details.bankCommission = Math.round((commVal + vatVal) * 100) / 100;
+  }
+
+  const totalMatch = text.match(
+    /(?:Total\s*(?:Amount\s*Debited(?:\s*from\s*customer(?:'?s)?\s*account)?|Debited|Paid|Amount)|Debited\s*Amount)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
+  );
+  if (totalMatch) {
+    details.amount = parseAmountCandidate(totalMatch[1]) ?? details.amount;
+  } else if (!details.amount) {
+    const amtMatch = text.match(
+      /(?:Transferred\s*Amount|Paid\s*Amount|Amount|ETB|Birr)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
+    );
+    if (amtMatch) {
+      details.amount = parseAmountCandidate(amtMatch[1]);
+    }
+  }
+
+  if (
+    details.transferredAmount &&
+    details.bankCommission !== undefined &&
+    details.bankCommission > 0 &&
+    (!details.amount || details.amount <= details.transferredAmount)
+  ) {
+    details.amount =
+      Math.round((details.transferredAmount + details.bankCommission) * 100) / 100;
+  }
+
+  if (!details.paymentDate) {
+    const dateMatch = text.match(
+      /(?:Payment\s*Date|Transaction\s*(?:Date|Time)|Date\s*&\s*Time|Date)\s*[:#-]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})/i
+    );
+    if (dateMatch) {
+      const norm = normalizeReceiptDate(dateMatch[1]);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(norm)) details.paymentDate = norm;
+    }
+  }
+
+  if (!details.payerName) {
+    const payerMatch = text.match(
+      /(?:Payer(?:\s*Name)?|Sender(?:\s*Name)?|From\s*Account\s*Name|Debited\s*Customer|Paid\s*By)\s*[:#-][ \t]*([^\r\n]+)/i
+    );
+    if (payerMatch) {
+      const clean = payerMatch[1]
+        .split(/\s{2,}|(?:\s+(?:Account|Acc|Date|Amount|Receiver|Payee|Paid\s*To|Transaction|Reference)\b)/i)[0]
+        .trim();
+      if (clean.length >= 2) details.payerName = clean;
+    }
+  }
+
+  if (!details.payeeName) {
+    const payeeMatch = text.match(
+      /(?:Paid\s*To|Payee(?:\s*Name)?|Receiver(?:\s*Name)?|Beneficiary(?:\s*Name)?|Credited\s*Customer)\s*[:#-][ \t]*([^\r\n]+)/i
+    );
+    if (payeeMatch) {
+      const clean = payeeMatch[1]
+        .split(/\s{2,}|(?:\s+(?:Account|Acc|Date|Amount|Transaction|Reference)\b)/i)[0]
+        .trim();
+      if (clean.length >= 2) details.payeeName = clean;
+    }
+  }
+
+  if (!details.payeeAccountNumber) {
+    const acctMatch = text.match(
+      /(?:Receiver\s*Account(?:\s*No\.?)?|Beneficiary\s*Account(?:\s*No\.?)?|To\s*Account(?:\s*No\.?)?|Account\s*No\.?)\s*[:#-]\s*(10\d{10,14}|\*{2,}\d{4}|10\d{2}\*+\d{4})/i
+    );
+    if (acctMatch) details.payeeAccountNumber = acctMatch[1].trim();
+  }
+
+  return details;
+}
+
+async function runClientOcrFallback(
+  imageDataUrl: string,
+  qrDetails?: FallbackReceiptDetails
+): Promise<FallbackReceiptDetails> {
+  try {
+    const { createWorker } = await import('tesseract.js');
+    const worker = await createWorker('eng');
+    try {
+      const result = await worker.recognize(imageDataUrl);
+      const ocrText = result?.data?.text || '';
+      return parseEthiopianReceiptTextToDetails(ocrText, qrDetails);
+    } finally {
+      await worker.terminate().catch(() => {});
+    }
+  } catch {
+    return qrDetails || {};
+  }
 }
 
 function extractFallbackDetailsFromQrText(qrText?: string): FallbackReceiptDetails {
@@ -914,66 +1124,19 @@ function extractFallbackDetailsFromQrText(qrText?: string): FallbackReceiptDetai
 }
 
 function extractFallbackDetailsFromPdfBytes(buffer: ArrayBuffer): FallbackReceiptDetails {
-  const details: FallbackReceiptDetails = {};
   try {
     const decoder = new TextDecoder('latin1');
     const text = decoder.decode(buffer.slice(0, 512 * 1024));
-
-    if (/commercial\s+bank\s+of\s+ethiopia|cbe\s+birr|apps\.cbe\.com\.et/i.test(text)) {
-      details.bankChannel = 'CBE';
-    } else if (/cooperative\s+bank\s+of\s+oromia|coopay/i.test(text)) {
-      details.bankChannel = 'Coop';
-    }
-
-    const ftMatch = text.match(/\b(FT[A-Z0-9]{6,22})\b/i);
-    if (ftMatch) {
-      details.transactionId = ftMatch[1].toUpperCase();
-    } else {
-      const refMatch = text.match(
-        /(?:Transaction\s*(?:ID|No\.?|Number)|Trx\s*(?:ID|No\.?)|Txn\s*ID|Reference\s*(?:No\.?|Number|ID)?(?:\s*\([^)]*\))?|Ref\.?\s*No\.?|Receipt\s*No\.?)\s*[:#-]?\s*([A-Z0-9-]{6,24})/i
-      );
-      if (
-        refMatch &&
-        !/^10\d{10,14}$/.test(refMatch[1]) &&
-        !/^(?:\+?251|0)?9\d{8}$/.test(refMatch[1])
-      ) {
-        details.transactionId = refMatch[1];
-      }
-    }
-
-    const amtMatch = text.match(
-      /(?:Transferred\s*Amount|Total\s*Amount|Amount|ETB|Birr)\s*[:#-]?\s*(?:ETB|Birr)?\s*([\d,]+\.\d{1,2}|\d[\d,]*)\b/i
-    );
-    if (amtMatch) {
-      details.amount = parseAmountCandidate(amtMatch[1]);
-    }
-
-    const dateMatch = text.match(
-      /(?:Payment\s*Date|Transaction\s*Date|Date)\s*[:#-]?\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})/i
-    );
-    if (dateMatch) {
-      const norm = normalizeReceiptDate(dateMatch[1]);
-      if (/^\d{4}-\d{2}-\d{2}$/.test(norm)) details.paymentDate = norm;
-    }
-
-    const payerMatch = text.match(
-      /(?:Payer|Sender|From\s*Account\s*Name|Debited\s*Customer)\s*[:#-]\s*([A-Za-z][A-Za-z\s.'-]{2,60})/i
-    );
-    if (payerMatch) details.payerName = payerMatch[1].trim();
-
-    const payeeMatch = text.match(
-      /(?:Payee|Receiver|Beneficiary|Credited\s*Customer)\s*[:#-]\s*([A-Za-z][A-Za-z\s.'-]{2,60})/i
-    );
-    if (payeeMatch) details.payeeName = payeeMatch[1].trim();
+    return parseEthiopianReceiptTextToDetails(text);
   } catch {
-    // Ignore fallback failure
+    return {};
   }
-  return details;
 }
 
 async function prepareReceiptPayload(file: File): Promise<{
   mimeType: string;
   base64Data: string;
+  previewDataUrl: string;
   qrHint?: string;
   qrDetails?: FallbackReceiptDetails;
   pdfDetails?: FallbackReceiptDetails;
@@ -1008,6 +1171,7 @@ async function prepareReceiptPayload(file: File): Promise<{
     return {
       mimeType: detectedMime,
       base64Data: rawBase64,
+      previewDataUrl: rawDataUrl,
       pdfDetails,
     };
   }
@@ -1034,7 +1198,7 @@ async function prepareReceiptPayload(file: File): Promise<{
 
       if (ctx) {
         ctx.drawImage(img, 0, 0, width, height);
-        const decodedText = scanQrMultiRegion(ctx, width, height);
+        const decodedText = await scanQrMultiEngine(img, canvas, width, height);
         if (decodedText) {
           qrHint = decodedText;
           qrDetails = extractFallbackDetailsFromQrText(qrHint);
@@ -1055,6 +1219,7 @@ async function prepareReceiptPayload(file: File): Promise<{
             return {
               mimeType: 'image/jpeg',
               base64Data: compressed.slice(cIdx + 1),
+              previewDataUrl: compressed,
               qrHint,
               qrDetails,
             };
@@ -1068,6 +1233,7 @@ async function prepareReceiptPayload(file: File): Promise<{
     return {
       mimeType: detectedMime,
       base64Data: rawBase64,
+      previewDataUrl: rawDataUrl,
       qrHint,
       qrDetails,
     };
@@ -1076,6 +1242,7 @@ async function prepareReceiptPayload(file: File): Promise<{
   return {
     mimeType: detectedMime,
     base64Data: rawBase64,
+    previewDataUrl: rawDataUrl,
   };
 }
 
@@ -1090,6 +1257,8 @@ function buildFallbackResult(
   const paymentDate = qrDetails?.paymentDate || pdfDetails?.paymentDate;
   const payerName = qrDetails?.payerName || pdfDetails?.payerName;
   const payeeName = qrDetails?.payeeName || pdfDetails?.payeeName;
+  const payeeAccountNumber =
+    qrDetails?.payeeAccountNumber || pdfDetails?.payeeAccountNumber;
   const bankChannel = qrDetails?.bankChannel || pdfDetails?.bankChannel;
 
   if (!tx && !amount && !paymentDate && !payerName && !payeeName) {
@@ -1105,6 +1274,7 @@ function buildFallbackResult(
     referenceNumber: tx,
     payerName,
     payeeName,
+    payeeAccountNumber,
     paymentDate,
     bankChannel,
   };
@@ -1116,12 +1286,16 @@ export async function extractReceiptFields(
   let qrDetails: FallbackReceiptDetails | undefined;
   let pdfDetails: FallbackReceiptDetails | undefined;
   let qrHint: string | undefined;
+  let mimeType = '';
+  let previewDataUrl = '';
 
   try {
     const payload = await prepareReceiptPayload(file);
     qrDetails = payload.qrDetails;
     pdfDetails = payload.pdfDetails;
     qrHint = payload.qrHint;
+    mimeType = payload.mimeType;
+    previewDataUrl = payload.previewDataUrl;
 
     const res = await fetch('/api/extract-receipt', {
       method: 'POST',
@@ -1137,6 +1311,12 @@ export async function extractReceiptFields(
 
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {
+      // If the API route itself isn't present on a static preview/CDN host (404/405), run real on-device QR + Tesseract OCR
+      if ((res.status === 404 || res.status === 405) && mimeType.startsWith('image/') && previewDataUrl) {
+        const ocrDetails = await runClientOcrFallback(previewDataUrl, qrDetails);
+        const ocrResult = buildFallbackResult(ocrDetails, pdfDetails);
+        if (ocrResult) return { ...ocrResult, scanMode: 'fallback' };
+      }
       const fallback = buildFallbackResult(qrDetails, pdfDetails);
       if (fallback) return { ...fallback, scanMode: 'fallback' };
       return {
@@ -1218,6 +1398,11 @@ export async function extractReceiptFields(
       scanMode,
     };
   } catch (err) {
+    if (mimeType.startsWith('image/') && previewDataUrl) {
+      const ocrDetails = await runClientOcrFallback(previewDataUrl, qrDetails);
+      const ocrResult = buildFallbackResult(ocrDetails, pdfDetails);
+      if (ocrResult) return { ...ocrResult, scanMode: 'fallback' };
+    }
     const fallback = buildFallbackResult(qrDetails, pdfDetails);
     if (fallback) return { ...fallback, scanMode: 'fallback' };
     return {
@@ -1318,9 +1503,14 @@ export async function extractReceiptFromDataUrl(
         });
         const data = (await apiRes.json().catch(() => ({}))) as Record<string, unknown>;
         if (!apiRes.ok) {
+          if ((apiRes.status === 404 || apiRes.status === 405) && mimeType.startsWith('image/')) {
+            const ocrDetails = await runClientOcrFallback(dataUrl);
+            const ocrResult = buildFallbackResult(ocrDetails);
+            if (ocrResult) return { ...ocrResult, scanMode: 'fallback' };
+          }
           return {
             ok: false,
-            error: typeof data.error === 'string' ? data.error : 'HD extraction failed.',
+            error: typeof data.error === 'string' ? data.error : `HD extraction failed (${apiRes.status}).`,
           };
         }
         return mapServerExtractionPayload(data);
@@ -1349,8 +1539,9 @@ export async function extractReceiptFromDataUrl(
       if (apiRes.ok) {
         return mapServerExtractionPayload(data);
       }
-      // If server fetch failed (e.g. non-HTTPS local URL), fall back to browser fetch below
-      if (!dataUrl.startsWith('http://')) {
+      // Only return immediately on real server errors (503 missing key, 502 Gemini error, 400 invalid payload);
+      // if 404/405 (route missing on static host) or local HTTP URL, continue to browser fallback below
+      if (!dataUrl.startsWith('http://') && apiRes.status !== 404 && apiRes.status !== 405) {
         return {
           ok: false,
           error:
@@ -1379,6 +1570,12 @@ export async function extractReceiptFromDataUrl(
     const file = new File([blob], fileName, { type: mime });
     return await extractReceiptFields(file);
   } catch (err) {
+    // If CORS blocks fetch() on an image URL and API returned 404, try loading image or Tesseract directly
+    if (!fileName.toLowerCase().endsWith('.pdf')) {
+      const ocrDetails = await runClientOcrFallback(dataUrl);
+      const ocrResult = buildFallbackResult(ocrDetails);
+      if (ocrResult) return { ...ocrResult, scanMode: 'fallback' };
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Failed to load receipt for HD scanning.',
