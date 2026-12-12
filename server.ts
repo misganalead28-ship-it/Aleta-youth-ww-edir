@@ -5,14 +5,8 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import zlib from 'zlib';
-import {
-  GoogleGenAI,
-  MediaResolution,
-  PartMediaResolutionLevel,
-  ThinkingLevel,
-  Type,
-  createPartFromBase64,
-} from '@google/genai';
+import { GoogleGenAI, PartMediaResolutionLevel, ThinkingLevel, Type, createPartFromBase64 } from '@google/genai';
+import net from 'net';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,7 +23,7 @@ const ALLOWED_MIME_TYPES = new Set([
 ]);
 
 function inferMimeTypeFromFileName(fileName: string): string | null {
-  const lower = fileName.trim().toLowerCase();
+  const lower = fileName.trim().toLowerCase().split('?')[0];
   if (lower.endsWith('.pdf')) return 'application/pdf';
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
@@ -38,6 +32,49 @@ function inferMimeTypeFromFileName(fileName: string): string | null {
   if (lower.endsWith('.heic')) return 'image/heic';
   if (lower.endsWith('.heif')) return 'image/heif';
   return null;
+}
+
+function inferMimeTypeFromBuffer(buf: Buffer): string | null {
+  if (buf.length < 4) return null;
+  if (buf.subarray(0, 5).toString('ascii') === '%PDF-') return 'application/pdf';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.subarray(0, 4).toString('ascii') === 'GIF8') return 'image/gif';
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function isDisallowedHostnameOrIp(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !h ||
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h === '::'
+  ) {
+    return true;
+  }
+  const ipType = net.isIP(h);
+  if (ipType === 4) {
+    const parts = h.split('.').map(Number);
+    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  } else if (ipType === 6) {
+    if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
+  }
+  return false;
 }
 
 function cleanExtractedId(val: unknown): string | undefined {
@@ -56,6 +93,29 @@ function cleanExtractedId(val: unknown): string | undefined {
     return undefined;
   }
   return trimmed;
+}
+
+function cleanTransactionCandidate(
+  val: unknown,
+  payeeAccountNumber?: string
+): string | undefined {
+  const raw = cleanExtractedId(val);
+  if (!raw) return undefined;
+  const compact = raw.replace(/\s+/g, '');
+  if (compact.length < 4) return undefined;
+  // Reject bank account numbers, masked accounts, or Ethiopian phone numbers mistakenly placed in FT
+  if (/^10\d{10,14}$/.test(compact) || /\*{2,}/.test(compact)) return undefined;
+  if (/^(?:\+?251|0)?9\d{8}$/.test(compact)) return undefined;
+  if (payeeAccountNumber) {
+    const acctDigits = payeeAccountNumber.replace(/\D+/g, '');
+    const idDigits = compact.replace(/\D+/g, '');
+    if (acctDigits.length >= 8 && idDigits === acctDigits) return undefined;
+  }
+  const ftInString = compact.match(/(FT[A-Z0-9]{6,22})/i);
+  if (ftInString && !/^https?:/i.test(raw)) {
+    return ftInString[1].toUpperCase();
+  }
+  return raw;
 }
 
 function normalizeExtractedDate(val: unknown): string | undefined {
@@ -130,11 +190,12 @@ function normalizeNonNegativeAmount(val: unknown): number | undefined {
 }
 
 function extractTextFromPdfBuffer(buffer: Buffer): string {
-  const chunks: string[] = [];
+  const decodedChunks: string[] = [];
+  const rawReadableChunks: string[] = [];
   try {
     const rawLatin = buffer.toString('latin1');
-    chunks.push(rawLatin.replace(/[^\x20-\x7E\r\n]+/g, ' '));
 
+    // Prioritize inflated PDF stream text literals & TJ arrays before any raw PDF bytes
     const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
     let match: RegExpExecArray | null;
     while ((match = streamRegex.exec(rawLatin)) !== null) {
@@ -151,28 +212,81 @@ function extractTextFromPdfBuffer(buffer: Buffer): string {
       }
       if (inflated) {
         const str = inflated.toString('latin1');
-        // Extract text inside PDF string literals (...) as well as readable runs
-        const literalMatches = str.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g);
+        // Handle PDF TJ arrays such as [(FT25344) -10 (K9L1M)] TJ cleanly without breaking IDs
+        const tjArrays = str.match(/\[(?:[^[\]]|\([^()\\]*(?:\\.[^()\\]*)*\))*\]\s*TJ/g);
+        if (tjArrays && tjArrays.length > 0) {
+          for (const tj of tjArrays) {
+            const parts = tj.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g);
+            if (parts && parts.length > 0) {
+              const joined = parts
+                .map((p) =>
+                  p
+                    .slice(1, -1)
+                    .replace(/\\([()\\])/g, '$1')
+                    .replace(/[^\x20-\x7E]/g, ' ')
+                )
+                .join('');
+              if (joined.trim()) decodedChunks.push(joined.trim());
+            }
+          }
+        }
+        const literalMatches = str.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*(?:Tj|'|")/g);
         if (literalMatches && literalMatches.length > 0) {
-          chunks.push(
+          decodedChunks.push(
             literalMatches
               .map((m) =>
                 m
+                  .replace(/\)\s*(?:Tj|'|")$/, ')')
                   .slice(1, -1)
                   .replace(/\\([()\\])/g, '$1')
                   .replace(/[^\x20-\x7E]/g, ' ')
               )
               .join(' ')
           );
+        } else {
+          const allLiterals = str.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g);
+          if (allLiterals && allLiterals.length > 0) {
+            decodedChunks.push(
+              allLiterals
+                .map((m) =>
+                  m
+                    .slice(1, -1)
+                    .replace(/\\([()\\])/g, '$1')
+                    .replace(/[^\x20-\x7E]/g, ' ')
+                )
+                .join(' ')
+            );
+          }
         }
-        chunks.push(str.replace(/[^\x20-\x7E\r\n]+/g, ' '));
       }
-      if (chunks.join('\n').length > 32000) break;
+      if (decodedChunks.join('\n').length > 24000) break;
+    }
+
+    // Also inspect uncompressed literal strings directly inside the PDF body
+    const rawLiterals = rawLatin.match(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*(?:Tj|TJ|'|")/g);
+    if (rawLiterals && rawLiterals.length > 0) {
+      rawReadableChunks.push(
+        rawLiterals
+          .map((m) =>
+            m
+              .replace(/\)\s*(?:Tj|TJ|'|")$/, ')')
+              .slice(1, -1)
+              .replace(/\\([()\\])/g, '$1')
+              .replace(/[^\x20-\x7E]/g, ' ')
+          )
+          .join(' ')
+      );
+    }
+    if (decodedChunks.length === 0 && rawReadableChunks.length === 0) {
+      rawReadableChunks.push(rawLatin.replace(/[^\x20-\x7E\r\n]+/g, ' ').slice(0, 12000));
     }
   } catch {
     // Ignore PDF stream decode issues
   }
-  return chunks.join('\n').replace(/[ \t]+/g, ' ').trim();
+  return [...decodedChunks, ...rawReadableChunks]
+    .join('\n')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
 }
 
 interface ParsedReceiptFallback {
@@ -229,7 +343,7 @@ function parseReceiptFallbackFromText(
     }
   }
 
-  // 2. FT / Reference patterns
+  // 2. FT / Reference patterns (CBE FT..., CBE Reference No. (VAT Invoice No), Telebirr, CBE Birr, Coopay)
   if (!out.transactionId) {
     const ftMatch = combined.match(/\b(FT[A-Z0-9]{6,22})\b/i);
     if (ftMatch) {
@@ -237,11 +351,14 @@ function parseReceiptFallbackFromText(
       out.referenceNumber = out.transactionId;
     } else {
       const refMatch = combined.match(
-        /(?:Transaction\s*ID|Trx\s*ID|Reference\s*No\.?|Ref\s*No\.?|Receipt\s*No\.?|Payment\s*Ref(?:erence)?)\s*[:=#-]?\s*([A-Z0-9-]{6,26})/i
+        /(?:Transaction\s*(?:ID|No\.?|Number|Code)|Trx\s*(?:ID|No\.?)|Txn\s*ID|Reference\s*(?:No\.?|Number|ID)?(?:\s*\([^)]*\))?|Ref\.?\s*(?:No\.?|ID)|Receipt\s*(?:No\.?|Number)|Payment\s*Ref(?:erence)?|Confirmation\s*(?:No\.?|Code)|RRN)\s*[:=#-]?\s*([A-Z0-9-]{6,28})/i
       );
       if (refMatch) {
-        out.transactionId = refMatch[1].trim();
-        out.referenceNumber = out.transactionId;
+        const candidate = cleanTransactionCandidate(refMatch[1]);
+        if (candidate) {
+          out.transactionId = candidate;
+          out.referenceNumber = candidate;
+        }
       }
     }
   }
@@ -324,18 +441,19 @@ function parseReceiptFallbackFromText(
   return out;
 }
 
-function isTransientGeminiError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
+function isFatalAuthOrPayloadError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
-    msg.includes('503') ||
-    msg.includes('429') ||
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('high demand') ||
-    msg.includes('RESOURCE_EXHAUSTED')
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid') ||
+    msg.includes('permission_denied') ||
+    msg.includes('401') ||
+    msg.includes('403')
   );
 }
 
 const MAX_BASE64_LENGTH = 14 * 1024 * 1024; // ~10.5 MB binary file
+const MAX_DOWNLOAD_BYTES = 10.5 * 1024 * 1024;
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -352,11 +470,56 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+async function fetchReceiptFromUrlSafely(
+  rawUrl: string
+): Promise<{ buffer: Buffer; mimeType: string | null }> {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid receipt attachment URL.');
+  }
+  if (parsedUrl.protocol !== 'https:' || isDisallowedHostnameOrIp(parsedUrl.hostname)) {
+    throw new Error('Only public HTTPS receipt URLs can be fetched on the server.');
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(parsedUrl.toString(), {
+      method: 'GET',
+      signal: controller.signal,
+      redirect: 'follow',
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to fetch stored receipt (${response.status}).`);
+    }
+    const contentLen = Number(response.headers.get('content-length') || '0');
+    if (Number.isFinite(contentLen) && contentLen > MAX_DOWNLOAD_BYTES) {
+      throw new Error('Stored receipt exceeds maximum size limit.');
+    }
+    const arrBuf = await response.arrayBuffer();
+    if (arrBuf.byteLength === 0 || arrBuf.byteLength > MAX_DOWNLOAD_BYTES) {
+      throw new Error('Stored receipt file is empty or exceeds maximum supported size.');
+    }
+    const headerMime = (response.headers.get('content-type') || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    return {
+      buffer: Buffer.from(arrBuf),
+      mimeType: ALLOWED_MIME_TYPES.has(headerMime) ? headerMime : null,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: '16mb' }));
+  app.use(express.json({ limit: '20mb' }));
 
   app.post('/api/extract-receipt', async (req, res) => {
     try {
@@ -369,12 +532,61 @@ async function startServer() {
       const rawMime = typeof body.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
       const rawFileName = typeof body.fileName === 'string' ? body.fileName : '';
       const rawBase64 = typeof body.base64Data === 'string' ? body.base64Data.trim() : '';
+      const rawFileUrl = typeof body.fileUrl === 'string' ? body.fileUrl.trim() : '';
       const rawQrHint = typeof body.qrHint === 'string' ? body.qrHint.trim() : '';
       const hdMode = body.hdMode !== false;
 
-      const candidateMime = ALLOWED_MIME_TYPES.has(rawMime)
-        ? rawMime
-        : inferMimeTypeFromFileName(rawFileName) || '';
+      let fileBuffer: Buffer;
+      let cleanBase64 = '';
+      let detectedUrlMime: string | null = null;
+
+      if (rawBase64) {
+        const inlineMimeMatch = rawBase64.match(/^data:([^;]+);base64,/i);
+        const inlineMime = inlineMimeMatch?.[1]?.trim().toLowerCase() || '';
+        cleanBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+        if (!cleanBase64 || cleanBase64.length > MAX_BASE64_LENGTH) {
+          res.status(400).json({
+            error: 'Receipt file is empty or exceeds the maximum supported size.',
+          });
+          return;
+        }
+        if (!/^[A-Za-z0-9+/=]+$/.test(cleanBase64)) {
+          res.status(400).json({ error: 'Invalid base64 receipt payload.' });
+          return;
+        }
+        fileBuffer = Buffer.from(cleanBase64, 'base64');
+        if (ALLOWED_MIME_TYPES.has(inlineMime)) {
+          detectedUrlMime = inlineMime;
+        }
+      } else if (rawFileUrl) {
+        try {
+          const downloaded = await fetchReceiptFromUrlSafely(rawFileUrl);
+          fileBuffer = downloaded.buffer;
+          detectedUrlMime = downloaded.mimeType || inferMimeTypeFromFileName(rawFileUrl);
+          cleanBase64 = fileBuffer.toString('base64');
+        } catch (fetchErr) {
+          res.status(400).json({
+            error:
+              fetchErr instanceof Error
+                ? fetchErr.message
+                : 'Unable to fetch stored receipt attachment.',
+          });
+          return;
+        }
+      } else {
+        res.status(400).json({
+          error: 'Receipt file is empty or missing.',
+        });
+        return;
+      }
+
+      const magicMime = inferMimeTypeFromBuffer(fileBuffer);
+      const candidateMime =
+        (ALLOWED_MIME_TYPES.has(rawMime) ? rawMime : '') ||
+        magicMime ||
+        detectedUrlMime ||
+        inferMimeTypeFromFileName(rawFileName) ||
+        '';
 
       if (!ALLOWED_MIME_TYPES.has(candidateMime)) {
         res.status(400).json({
@@ -384,24 +596,9 @@ async function startServer() {
       }
 
       const normalizedMime = candidateMime === 'image/jpg' ? 'image/jpeg' : candidateMime;
-      const cleanBase64 = rawBase64.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
-
-      if (!cleanBase64 || cleanBase64.length > MAX_BASE64_LENGTH) {
-        res.status(400).json({
-          error: 'Receipt file is empty or exceeds the maximum supported size.',
-        });
-        return;
-      }
-
-      if (!/^[A-Za-z0-9+/=]+$/.test(cleanBase64)) {
-        res.status(400).json({ error: 'Invalid base64 receipt payload.' });
-        return;
-      }
 
       const pdfExtractedText =
-        normalizedMime === 'application/pdf'
-          ? extractTextFromPdfBuffer(Buffer.from(cleanBase64, 'base64'))
-          : '';
+        normalizedMime === 'application/pdf' ? extractTextFromPdfBuffer(fileBuffer) : '';
       const fallback = parseReceiptFallbackFromText(pdfExtractedText, rawQrHint);
 
       const ai = getGeminiClient();
@@ -419,8 +616,8 @@ async function startServer() {
 
       const prompt = [
         'You are a high-precision HD Ethiopian bank & mobile money receipt OCR and verification parser (Commercial Bank of Ethiopia / CBE, Cooperative Bank of Oromia / Coopay, CBE Birr, Telebirr, Bank of Abyssinia, Dashen, Awash, Nib, Zemen, Wegagen, Hibret).',
-        'Inspect the entire high-resolution receipt image or PDF carefully—every header, table cell, stamp, QR code text, English label, and Amharic label (ትራንዛክሽን ID, ሪፈረንስ, የግብይት መለያ, ደረሰኝ ቁጥር, ከፋይ, ተከፋይ, ቀን, ኮሚሽን)—and extract EXACT values without guessing or swapping fields:',
-        '1. transactionId: Primary Transaction ID / FT number / Trx ID / Reference Code / Confirmation No (for example FT25344K9L1M, FT26..., COOP..., etc.). Prefer the FT... transaction code when both FT and another invoice/ref exist. Never return a bank account number (e.g. 1000...) or phone number as transactionId. If a QR URL contains ?id=FT..., extract that exact FT code.',
+        'Inspect the entire high-resolution receipt image or PDF carefully—every header, table row, small gray subtitle, stamp, footer, QR code text, English label, and Amharic label (ትራንዛክሽን ID, ሪፈረንስ, የግብይት መለያ, ደረሰኝ ቁጥር, ከፋይ, ተከፋይ, ቀን, ኮሚሽን)—and extract EXACT values without guessing or swapping fields:',
+        '1. transactionId: Primary Transaction ID / FT number / Trx ID / Reference Code / Confirmation No (for example FT25344K9L1M, FT26..., COOP..., Telebirr Transaction Number like BJE..., CBE Birr Txn ID, etc.). In CBE receipts, inspect "Reference No. (VAT Invoice No)" or "FT..." carefully! Prefer the FT... transaction code when both FT and another invoice/ref exist. Never return a bank account number (e.g. 1000...) or phone number (09...) as transactionId. If a QR URL contains ?id=FT..., extract that exact FT code.',
         '2. referenceNumber: Reference Number / Ref No / RRN / Payment Reference / VAT Invoice No printed on the receipt (or copy transactionId if only one transaction code is printed).',
         '3. amount: Total numeric amount debited from the payer account in ETB / Birr INCLUDING bank commission/service charge/VAT (number only, no commas; e.g. 505.75 or 500). Use 0 only if completely unreadable.',
         '4. transferredAmount: Numeric principal amount transferred to the beneficiary EXCLUDING bank commission/service charge/VAT (if itemized separately; else 0).',
@@ -488,32 +685,51 @@ async function startServer() {
       const attempts: {
         model: string;
         thinkingLevel: ThinkingLevel;
-        useHdPart: boolean;
+        partResolution?: PartMediaResolutionLevel;
       }[] = hdMode
         ? [
-            { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.MEDIUM, useHdPart: true },
-            { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, useHdPart: true },
-            { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, useHdPart: false },
-            { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, useHdPart: false },
+            {
+              model: 'gemini-4-hydrogen',
+              thinkingLevel: ThinkingLevel.MEDIUM,
+              partResolution: PartMediaResolutionLevel.MEDIA_RESOLUTION_ULTRA_HIGH,
+            },
+            {
+              model: 'gemini-3.5-flash-lite',
+              thinkingLevel: ThinkingLevel.LOW,
+              partResolution: PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
+            },
+            {
+              model: 'gemini-4-hydrogen',
+              thinkingLevel: ThinkingLevel.LOW,
+              partResolution: PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
+            },
+            {
+              model: 'gemini-3.5-flash-lite',
+              thinkingLevel: ThinkingLevel.LOW,
+            },
           ]
         : [
-            { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, useHdPart: false },
-            { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, useHdPart: false },
+            {
+              model: 'gemini-3.5-flash-lite',
+              thinkingLevel: ThinkingLevel.LOW,
+              partResolution: PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
+            },
+            {
+              model: 'gemini-4-hydrogen',
+              thinkingLevel: ThinkingLevel.LOW,
+            },
           ];
 
       let responseText: string | undefined;
       let lastError: unknown;
       let usedHdScan = false;
+      let successfulAttemptIndex = -1;
 
       for (let i = 0; i < attempts.length; i++) {
         const attempt = attempts[i];
         try {
-          const mediaPart = attempt.useHdPart
-            ? createPartFromBase64(
-                cleanBase64,
-                normalizedMime,
-                PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH
-              )
+          const mediaPart = attempt.partResolution
+            ? createPartFromBase64(cleanBase64, normalizedMime, attempt.partResolution)
             : {
                 inlineData: {
                   mimeType: normalizedMime,
@@ -528,35 +744,28 @@ async function startServer() {
             },
             config: {
               thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
-              ...(attempt.useHdPart
-                ? { mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH }
-                : {}),
               responseMimeType: 'application/json',
               responseSchema: extractionSchema,
             },
           });
-          responseText = response.text;
-          usedHdScan = attempt.useHdPart;
+          const candidateText = (response.text || '').trim();
+          if (!candidateText) {
+            throw new Error('Empty JSON response from receipt extraction model.');
+          }
+          responseText = candidateText;
+          usedHdScan = Boolean(attempt.partResolution);
+          successfulAttemptIndex = i;
           break;
         } catch (err) {
           lastError = err;
-          const errMsg = err instanceof Error ? err.message : String(err);
-          const isUnsupportedResParam =
-            attempt.useHdPart &&
-            (errMsg.includes('400') ||
-              errMsg.toLowerCase().includes('media_resolution') ||
-              errMsg.toLowerCase().includes('mediaresolution'));
-
-          if ((!isTransientGeminiError(err) && !isUnsupportedResParam) || i === attempts.length - 1) {
+          if (isFatalAuthOrPayloadError(err) || i === attempts.length - 1) {
             if (fallback.transactionId || fallback.amount) {
               res.json({ ...fallback, scanMode: 'fallback' });
               return;
             }
             throw err;
           }
-          if (!isUnsupportedResParam) {
-            await new Promise((r) => setTimeout(r, 300 * (i + 1)));
-          }
+          await new Promise((r) => setTimeout(r, 200 * (i + 1)));
         }
       }
 
@@ -588,6 +797,119 @@ async function startServer() {
         return;
       }
 
+      const payeeAccountNumber =
+        cleanExtractedId(parsed.payeeAccountNumber) || fallback.payeeAccountNumber;
+      let rawTxId = cleanTransactionCandidate(parsed.transactionId, payeeAccountNumber);
+      let rawRefNo = cleanTransactionCandidate(parsed.referenceNumber, payeeAccountNumber);
+
+      // Focused 2nd-Pass FT Hunt: if Pass 1 succeeded cleanly on amount/names/date
+      // but missed the FT / Transaction ID, run a dedicated high-detail OCR pass strictly for the transaction ID.
+      if (!rawTxId && !rawRefNo && !fallback.transactionId && hdMode) {
+        const ftHuntModels: {
+          model: string;
+          thinkingLevel: ThinkingLevel;
+          partResolution: PartMediaResolutionLevel;
+        }[] =
+          successfulAttemptIndex === 0
+            ? [
+                {
+                  model: 'gemini-3.5-flash-lite',
+                  thinkingLevel: ThinkingLevel.MEDIUM,
+                  partResolution: PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
+                },
+                {
+                  model: 'gemini-4-hydrogen',
+                  thinkingLevel: ThinkingLevel.MEDIUM,
+                  partResolution: PartMediaResolutionLevel.MEDIA_RESOLUTION_ULTRA_HIGH,
+                },
+              ]
+            : [
+                {
+                  model: 'gemini-4-hydrogen',
+                  thinkingLevel: ThinkingLevel.MEDIUM,
+                  partResolution: PartMediaResolutionLevel.MEDIA_RESOLUTION_ULTRA_HIGH,
+                },
+                {
+                  model: 'gemini-3.5-flash-lite',
+                  thinkingLevel: ThinkingLevel.MEDIUM,
+                  partResolution: PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
+                },
+              ];
+
+        const ftSchema = {
+          type: Type.OBJECT,
+          properties: {
+            transactionId: {
+              type: Type.STRING,
+              description:
+                'Exact FT number, Reference No (VAT Invoice No), Transaction Number, Txn ID, RRN, or Receipt ID.',
+            },
+            referenceNumber: {
+              type: Type.STRING,
+              description: 'Exact secondary reference/invoice code if different.',
+            },
+            rawCodeLines: {
+              type: Type.STRING,
+              description: 'Exact verbatim line(s) containing Reference No / Transaction ID / FT code.',
+            },
+          },
+        };
+
+        const ftPrompt = [
+          'FOCUS ONLY ON FINDING THE TRANSACTION ID / FT / REFERENCE NUMBER ON THIS RECEIPT.',
+          'Read EVERY small line, table cell, header, footer, watermark, QR URL text, and label on this Ethiopian bank/mobile-money receipt:',
+          '- CBE Mobile / Internet / Advice: look next to "Reference No.", "Reference No. (VAT Invoice No)", "Transaction Reference", or codes starting with FT... (e.g. FT25344K9L1M).',
+          '- Telebirr: look next to "Transaction Number", "Transaction ID", "Receipt No" (e.g. BJE..., CJK..., etc.).',
+          '- CBE Birr: look next to "Txn ID", "Transaction ID", "Receipt Number".',
+          '- Coopay / Cooperative Bank of Oromia / Abyssinia / Dashen / Awash / Hibret: look next to "Ref No", "FT", "Trx ID", "RRN", "Confirmation Code".',
+          '- Amharic labels: የግብይት መለያ, ትራንዛክሽን መለያ, ትራንዛክሽን ቁጥር, ሪፈረንስ ቁጥር, ደረሰኝ ቁጥር.',
+          '- NEVER return the bank account number (1000...) or phone number (09...). Transcribe every letter and digit of the FT / Transaction code accurately.',
+          rawQrHint ? `QR hint: ${rawQrHint}` : '',
+          pdfExtractedText ? `PDF text:\n${pdfExtractedText.slice(0, 3500)}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        for (const hunt of ftHuntModels) {
+          try {
+            const mediaPart = createPartFromBase64(
+              cleanBase64,
+              normalizedMime,
+              hunt.partResolution
+            );
+            const ftResp = await ai.models.generateContent({
+              model: hunt.model,
+              contents: {
+                parts: [mediaPart, { text: ftPrompt }],
+              },
+              config: {
+                thinkingConfig: { thinkingLevel: hunt.thinkingLevel },
+                responseMimeType: 'application/json',
+                responseSchema: ftSchema,
+              },
+            });
+            const ftJson = JSON.parse(
+              (ftResp.text || '{}')
+                .trim()
+                .replace(/^```(?:json)?\s*/i, '')
+                .replace(/```\s*$/i, '')
+                .trim()
+            ) as Record<string, unknown>;
+            const foundTx = cleanTransactionCandidate(ftJson.transactionId, payeeAccountNumber);
+            const foundRef = cleanTransactionCandidate(ftJson.referenceNumber, payeeAccountNumber);
+            const rawLineParsed =
+              typeof ftJson.rawCodeLines === 'string'
+                ? parseReceiptFallbackFromText(ftJson.rawCodeLines)
+                : {};
+            rawTxId = foundTx || rawLineParsed.transactionId;
+            rawRefNo = foundRef || rawLineParsed.referenceNumber;
+            if (rawTxId || rawRefNo) break;
+          } catch {
+            // Try next hunt model cleanly
+          }
+        }
+      }
+
       const rawTransferred =
         normalizeExtractedAmount(parsed.transferredAmount) ?? fallback.transferredAmount;
       let bankCommission =
@@ -600,7 +922,6 @@ async function startServer() {
         bankCommission > 0 &&
         (!amount || Math.abs(amount - rawTransferred) < 0.01)
       ) {
-        // Ensure total receipt amount reflects principal + commission when OCR only echoed principal into amount
         if (fallback.amount && fallback.amount > rawTransferred) {
           amount = fallback.amount;
         } else {
@@ -621,14 +942,10 @@ async function startServer() {
           ? Math.round((amount - bankCommission) * 100) / 100
           : undefined);
 
-      const rawTxId = cleanExtractedId(parsed.transactionId);
-      const rawRefNo = cleanExtractedId(parsed.referenceNumber);
       const transactionId = rawTxId || rawRefNo || fallback.transactionId;
       const referenceNumber = rawRefNo || rawTxId || fallback.referenceNumber;
       const payerName = cleanExtractedId(parsed.payerName) || fallback.payerName;
       const payeeName = cleanExtractedId(parsed.payeeName) || fallback.payeeName;
-      const payeeAccountNumber =
-        cleanExtractedId(parsed.payeeAccountNumber) || fallback.payeeAccountNumber;
       const paymentDate =
         normalizeExtractedDate(parsed.paymentDate) || fallback.paymentDate;
       const bankChannel =

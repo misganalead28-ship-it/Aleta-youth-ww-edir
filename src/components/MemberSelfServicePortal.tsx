@@ -61,6 +61,7 @@ import {
   ReceiptExtractionResult,
   computeFileSha256,
   extractReceiptFields,
+  extractReceiptFromDataUrl,
   findDuplicateReceipt,
   normalizeTransactionId,
   validateReceiptsCommissionRule,
@@ -180,6 +181,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
     extractedPaymentDate?: string;
     extracting: boolean;
     extractionOk?: boolean;
+    extractionError?: string;
     showEdit: boolean;
   }
 
@@ -706,6 +708,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
           ...item,
           extracting: false,
           extractionOk: extracted.ok,
+          extractionError: extracted.ok ? undefined : extracted.error,
           channel: extracted.bankChannel || item.channel,
           txIdInput: detectedTx || item.txIdInput,
           payDate: extracted.paymentDate || item.payDate,
@@ -731,10 +734,17 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
             setTimeout(() => autoAllocateReceiptAmount(principalTarget), 0);
           }
         }
+        const firstErr = next.find((d) => !d.extractionOk && d.extractionError)?.extractionError;
         const missingFt = next.some((d) => d.txIdInput.trim().length < 3);
         setExtractionStatus({
-          type: missingFt ? 'info' : 'success',
-          text: missingFt
+          type: missingFt || firstErr ? 'info' : 'success',
+          text: firstErr && missingFt
+            ? getText(
+                lang,
+                `የHD ንባብ ችግር አጋጥሟል (${firstErr})። «በHD በድጋሚ አንብብ» ይጫኑ ወይም FT በእጅ ያስገቡ።`,
+                `HD scan error (${firstErr}). Click "Re-scan HD" or enter FT manually.`
+              )
+            : missingFt
             ? getText(
                 lang,
                 `${next.length} ደረሰኝ(ኞች) በHD ተያይዘዋል፤ FT ያልተነበበበትን «በHD በድጋሚ አንብብ» ይጫኑ ወይም በእጅ ያስገቡ።`,
@@ -754,26 +764,37 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
 
   const retryExtractFtForDraft = async (draftId: string) => {
     const target = attachedReceipts.find((d) => d.id === draftId);
-    if (!target?.file || target.extracting || uploadingReceipt) return;
+    if (!target || (!target.file && !target.dataUrl) || target.extracting || uploadingReceipt) return;
     setPayError('');
     setAttachedReceipts((prev) =>
-      prev.map((d) => (d.id === draftId ? { ...d, extracting: true } : d))
+      prev.map((d) =>
+        d.id === draftId ? { ...d, extracting: true, extractionError: undefined } : d
+      )
     );
     try {
-      const extracted = await extractReceiptFields(target.file);
+      const extracted = target.file
+        ? await extractReceiptFields(target.file)
+        : await extractReceiptFromDataUrl(target.dataUrl, target.fileName);
       applyExtractionToDraft(draftId, extracted);
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
       setAttachedReceipts((prev) =>
         prev.map((d) =>
-          d.id === draftId ? { ...d, extracting: false, showEdit: true } : d
+          d.id === draftId
+            ? { ...d, extracting: false, extractionOk: false, extractionError: msg, showEdit: true }
+            : d
         )
       );
       setExtractionStatus({
         type: 'info',
         text: getText(
           lang,
-          'FT በድጋሚ ማንበብ አልተቻለም፤ እባክዎ በእጅ ያስገቡ።',
-          'Could not re-read FT automatically; please enter it manually.'
+          msg
+            ? `FT በድጋሚ ማንበብ አልተቻለም (${msg})፤ እባክዎ በእጅ ያስገቡ።`
+            : 'FT በድጋሚ ማንበብ አልተቻለም፤ እባክዎ በእጅ ያስገቡ።',
+          msg
+            ? `Could not re-read FT (${msg}); please enter it manually.`
+            : 'Could not re-read FT automatically; please enter it manually.'
         ),
       });
     }
@@ -2211,7 +2232,7 @@ export const MemberSelfServicePortal: React.FC<MemberSelfServicePortalProps> = (
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                            {att.file && (
+                            {(att.file || att.dataUrl) && (
                               <button
                                 type="button"
                                 onClick={() => void retryExtractFtForDraft(att.id)}

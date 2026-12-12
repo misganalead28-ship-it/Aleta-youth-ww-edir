@@ -95,6 +95,7 @@ export const ReceiptAttachmentsViewer: React.FC<ReceiptAttachmentsViewerProps> =
 
     try {
       let updatedCount = 0;
+      let firstError = '';
       const updated = await Promise.all(
         attachments.map(async (att) => {
           if (!att.dataUrl) return att;
@@ -102,7 +103,10 @@ export const ReceiptAttachmentsViewer: React.FC<ReceiptAttachmentsViewerProps> =
             att.dataUrl,
             att.fileName || 'receipt'
           );
-          if (!res.ok) return att;
+          if (!res.ok) {
+            if (!firstError && res.error) firstError = res.error;
+            return att;
+          }
           updatedCount += 1;
           const nextTx =
             res.transactionId ||
@@ -158,18 +162,23 @@ export const ReceiptAttachmentsViewer: React.FC<ReceiptAttachmentsViewerProps> =
           type: 'error',
           text: getText(
             lang,
-            'የHD ደረሰኝ ንባብ አልተሳካም፤ እባክዎ የደረሰኙን ምስል በአስፋ ይመልከቱ።',
-            'HD scan could not read fields from the attachment; inspect the image directly.'
+            firstError
+              ? `የHD ደረሰኝ ንባብ አልተሳካም (${firstError})።`
+              : 'የHD ደረሰኝ ንባብ አልተሳካም፤ እባክዎ የደረሰኙን ምስል በአስፋ ይመልከቱ።',
+            firstError
+              ? `HD scan failed: ${firstError}`
+              : 'HD scan could not read fields from the attachment; inspect the image directly.'
           ),
         });
       }
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
       setHdNotice({
         type: 'error',
         text: getText(
           lang,
-          'በHD ንባብ ወቅት ስህተት አጋጥሟል።',
-          'Error occurred while running HD scan.'
+          msg ? `በHD ንባብ ወቅት ስህተት አጋጥሟል (${msg})።` : 'በHD ንባብ ወቅት ስህተት አጋጥሟል።',
+          msg ? `Error running HD scan: ${msg}` : 'Error occurred while running HD scan.'
         ),
       });
     } finally {

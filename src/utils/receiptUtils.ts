@@ -782,16 +782,21 @@ function extractTransactionIdFromQrText(qrText: string): string | undefined {
     // Continue to regex checks
   }
 
-  // 2. Ethiopian bank FT / TT / COOP / Reference patterns inside QR payload
+  // 2. Ethiopian bank FT / TT / COOP / Telebirr / CBE Birr / Reference patterns inside QR payload
   const ftMatch = clean.match(/\b(FT[A-Z0-9]{6,22})\b/i);
   if (ftMatch) return ftMatch[1].toUpperCase();
 
   const labeledMatch = clean.match(
-    /(?:transaction\s*id|trx\s*id|ref(?:erence)?\s*(?:no|id|#)?|receipt\s*no)\s*[:=#-]?\s*([A-Z0-9-]{6,26})/i
+    /(?:transaction\s*(?:id|no\.?|number|code)|trx\s*(?:id|no\.?)|txn\s*id|ref(?:erence)?\s*(?:no\.?|id|number)?(?:\s*\([^)]*\))?|receipt\s*(?:no\.?|number)|rrn)\s*[:=#-]?\s*([A-Z0-9-]{6,26})/i
   );
-  if (labeledMatch) return labeledMatch[1].trim();
+  if (labeledMatch) {
+    const cand = labeledMatch[1].trim();
+    if (!/^10\d{10,14}$/.test(cand) && !/^(?:\+?251|0)?9\d{8}$/.test(cand)) {
+      return cand;
+    }
+  }
 
-  if (/^[A-Z0-9-]{6,24}$/i.test(clean)) {
+  if (/^[A-Z0-9-]{6,24}$/i.test(clean) && !/^10\d{10,14}$/.test(clean)) {
     return clean.toUpperCase();
   }
 
@@ -925,9 +930,15 @@ function extractFallbackDetailsFromPdfBytes(buffer: ArrayBuffer): FallbackReceip
       details.transactionId = ftMatch[1].toUpperCase();
     } else {
       const refMatch = text.match(
-        /(?:Transaction\s*ID|Reference\s*No\.?|Ref\s*No\.?|Receipt\s*No\.?)\s*[:#-]?\s*([A-Z0-9-]{6,24})/i
+        /(?:Transaction\s*(?:ID|No\.?|Number)|Trx\s*(?:ID|No\.?)|Txn\s*ID|Reference\s*(?:No\.?|Number|ID)?(?:\s*\([^)]*\))?|Ref\.?\s*No\.?|Receipt\s*No\.?)\s*[:#-]?\s*([A-Z0-9-]{6,24})/i
       );
-      if (refMatch) details.transactionId = refMatch[1];
+      if (
+        refMatch &&
+        !/^10\d{10,14}$/.test(refMatch[1]) &&
+        !/^(?:\+?251|0)?9\d{8}$/.test(refMatch[1])
+      ) {
+        details.transactionId = refMatch[1];
+      }
     }
 
     const amtMatch = text.match(
@@ -980,8 +991,16 @@ async function prepareReceiptPayload(file: File): Promise<{
   const commaIdx = rawDataUrl.indexOf(',');
   const header = commaIdx !== -1 ? rawDataUrl.slice(0, commaIdx) : '';
   const mimeMatch = header.match(/^data:([^;]+);base64$/i);
-  const detectedMime = inferReceiptMimeType(file, mimeMatch?.[1]);
   const rawBase64 = commaIdx !== -1 ? rawDataUrl.slice(commaIdx + 1) : rawDataUrl;
+  let detectedMime = inferReceiptMimeType(file, mimeMatch?.[1]);
+  if (!detectedMime || detectedMime === 'application/octet-stream') {
+    const prefix = rawBase64.slice(0, 16);
+    if (prefix.startsWith('JVBER')) detectedMime = 'application/pdf';
+    else if (prefix.startsWith('iVBOR')) detectedMime = 'image/png';
+    else if (prefix.startsWith('/9j/')) detectedMime = 'image/jpeg';
+    else if (prefix.startsWith('UklGR')) detectedMime = 'image/webp';
+    else if (prefix.startsWith('R0lGOD')) detectedMime = 'image/gif';
+  }
 
   if (detectedMime === 'application/pdf') {
     const buffer = await file.arrayBuffer().catch(() => null);
@@ -1208,6 +1227,58 @@ export async function extractReceiptFields(
   }
 }
 
+function mapServerExtractionPayload(
+  data: Record<string, unknown>
+): ReceiptExtractionResult {
+  const serverTx =
+    typeof data.transactionId === 'string' && data.transactionId.trim()
+      ? data.transactionId.trim()
+      : undefined;
+  const serverRef =
+    typeof data.referenceNumber === 'string' && data.referenceNumber.trim()
+      ? data.referenceNumber.trim()
+      : undefined;
+
+  return {
+    ok: true,
+    amount: typeof data.amount === 'number' && data.amount > 0 ? data.amount : undefined,
+    transferredAmount:
+      typeof data.transferredAmount === 'number' && data.transferredAmount > 0
+        ? data.transferredAmount
+        : undefined,
+    bankCommission:
+      typeof data.bankCommission === 'number' && data.bankCommission >= 0
+        ? data.bankCommission
+        : undefined,
+    transactionId: serverTx || serverRef,
+    referenceNumber: serverRef || serverTx,
+    payerName:
+      typeof data.payerName === 'string' && data.payerName.trim()
+        ? data.payerName.trim()
+        : undefined,
+    payeeName:
+      typeof data.payeeName === 'string' && data.payeeName.trim()
+        ? data.payeeName.trim()
+        : undefined,
+    payeeAccountNumber:
+      typeof data.payeeAccountNumber === 'string' && data.payeeAccountNumber.trim()
+        ? data.payeeAccountNumber.trim()
+        : undefined,
+    paymentDate:
+      typeof data.paymentDate === 'string' && data.paymentDate.trim()
+        ? normalizeReceiptDate(data.paymentDate)
+        : undefined,
+    bankChannel:
+      data.bankChannel === 'CBE' || data.bankChannel === 'Coop'
+        ? data.bankChannel
+        : undefined,
+    scanMode:
+      data.scanMode === 'hd' || data.scanMode === 'standard' || data.scanMode === 'fallback'
+        ? data.scanMode
+        : 'hd',
+  };
+}
+
 export async function extractReceiptFromDataUrl(
   dataUrl: string,
   fileName = 'receipt'
@@ -1215,28 +1286,35 @@ export async function extractReceiptFromDataUrl(
   if (!dataUrl) {
     return { ok: false, error: 'Missing receipt attachment source.' };
   }
-  try {
-    const res = await fetch(dataUrl);
-    const blob = await res.blob();
-    const mime =
-      blob.type && blob.type !== 'application/octet-stream'
-        ? blob.type
-        : dataUrl.startsWith('data:application/pdf') || fileName.toLowerCase().endsWith('.pdf')
-        ? 'application/pdf'
-        : 'image/png';
-    const file = new File([blob], fileName, { type: mime });
-    return await extractReceiptFields(file);
-  } catch (err) {
-    // Fallback for inline base64 data URLs if fetch fails
-    const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/i);
-    if (match) {
+
+  // 1. Inline data: URL — decode directly into a File so client QR + PDF + HD OCR all run cleanly
+  const inlineMatch = dataUrl.match(/^data:([^;]*);base64,(.+)$/i);
+  if (inlineMatch) {
+    try {
+      const mimeType =
+        (inlineMatch[1] || '').trim().toLowerCase() ||
+        (fileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/png');
+      const binStr = atob(inlineMatch[2].replace(/\s+/g, ''));
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) {
+        bytes[i] = binStr.charCodeAt(i);
+      }
+      const file = new File([bytes], fileName, { type: mimeType });
+      return await extractReceiptFields(file);
+    } catch {
+      // Fall back to direct API submission below
       try {
-        const mimeType = match[1].toLowerCase();
-        const base64Data = match[2];
+        const mimeType =
+          (inlineMatch[1] || '').trim().toLowerCase() || 'image/png';
         const apiRes = await fetch('/api/extract-receipt', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mimeType, base64Data, fileName, hdMode: true }),
+          body: JSON.stringify({
+            mimeType,
+            base64Data: inlineMatch[2],
+            fileName,
+            hdMode: true,
+          }),
         });
         const data = (await apiRes.json().catch(() => ({}))) as Record<string, unknown>;
         if (!apiRes.ok) {
@@ -1245,51 +1323,62 @@ export async function extractReceiptFromDataUrl(
             error: typeof data.error === 'string' ? data.error : 'HD extraction failed.',
           };
         }
+        return mapServerExtractionPayload(data);
+      } catch (err) {
         return {
-          ok: true,
-          amount: typeof data.amount === 'number' && data.amount > 0 ? data.amount : undefined,
-          transferredAmount:
-            typeof data.transferredAmount === 'number' && data.transferredAmount > 0
-              ? data.transferredAmount
-              : undefined,
-          bankCommission:
-            typeof data.bankCommission === 'number' && data.bankCommission >= 0
-              ? data.bankCommission
-              : undefined,
-          transactionId:
-            typeof data.transactionId === 'string' && data.transactionId.trim()
-              ? data.transactionId.trim()
-              : undefined,
-          referenceNumber:
-            typeof data.referenceNumber === 'string' && data.referenceNumber.trim()
-              ? data.referenceNumber.trim()
-              : undefined,
-          payerName:
-            typeof data.payerName === 'string' && data.payerName.trim()
-              ? data.payerName.trim()
-              : undefined,
-          payeeName:
-            typeof data.payeeName === 'string' && data.payeeName.trim()
-              ? data.payeeName.trim()
-              : undefined,
-          payeeAccountNumber:
-            typeof data.payeeAccountNumber === 'string' && data.payeeAccountNumber.trim()
-              ? data.payeeAccountNumber.trim()
-              : undefined,
-          paymentDate:
-            typeof data.paymentDate === 'string' && data.paymentDate.trim()
-              ? normalizeReceiptDate(data.paymentDate)
-              : undefined,
-          bankChannel:
-            data.bankChannel === 'CBE' || data.bankChannel === 'Coop'
-              ? data.bankChannel
-              : undefined,
-          scanMode: 'hd',
+          ok: false,
+          error: err instanceof Error ? err.message : 'HD extraction failed.',
         };
-      } catch {
-        // ignore and return error below
       }
     }
+  }
+
+  // 2. Remote HTTPS URL (e.g. Firebase Storage download URL) — fetch via server proxy route to avoid CORS blocks
+  if (/^https?:\/\//i.test(dataUrl)) {
+    try {
+      const apiRes = await fetch('/api/extract-receipt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileUrl: dataUrl,
+          fileName,
+          hdMode: true,
+        }),
+      });
+      const data = (await apiRes.json().catch(() => ({}))) as Record<string, unknown>;
+      if (apiRes.ok) {
+        return mapServerExtractionPayload(data);
+      }
+      // If server fetch failed (e.g. non-HTTPS local URL), fall back to browser fetch below
+      if (!dataUrl.startsWith('http://')) {
+        return {
+          ok: false,
+          error:
+            typeof data.error === 'string'
+              ? data.error
+              : `HD extraction failed (${apiRes.status}).`,
+        };
+      }
+    } catch {
+      // Continue to browser fetch fallback below
+    }
+  }
+
+  try {
+    const res = await fetch(dataUrl);
+    if (!res.ok) {
+      return { ok: false, error: `Failed to fetch receipt attachment (${res.status}).` };
+    }
+    const blob = await res.blob();
+    const mime =
+      blob.type && blob.type !== 'application/octet-stream'
+        ? blob.type
+        : fileName.toLowerCase().endsWith('.pdf')
+        ? 'application/pdf'
+        : 'image/png';
+    const file = new File([blob], fileName, { type: mime });
+    return await extractReceiptFields(file);
+  } catch (err) {
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Failed to load receipt for HD scanning.',
